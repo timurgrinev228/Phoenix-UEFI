@@ -1006,7 +1006,7 @@ pub fn run_linux_image(
     cpu.registers.set(Register::VBAR_EL1, 0, 0xffff_8000_80c5_7000);
 
     if !crate::host::linux_mmu_ready()
-        && !unsafe { crate::host::install_linux_mmu(con, boot.ram_base, boot.ram_size) }
+        && !unsafe { crate::host::install_linux_mmu(con, boot.ram_base, boot.ram_size, boot.dtb) }
     {
         con.puts(b"LINUX MMU install failed\r\n");
         return 0x8000_0000_0000_0002;

@@ -246,6 +246,9 @@ impl Devices for LinuxDevices {
 const HIGH_VA: u64 = 0xffff_8000_0000_0000;
 #[cfg(feature = "linux-boot")]
 const TWO_MIB: u64 = 2 * 1024 * 1024;
+/// `FIX_FDT` for this kernel: `FIXADDR_TOP - FIX_FDT * PAGE_SIZE`.
+#[cfg(feature = "linux-boot")]
+const FIX_FDT_VA: u64 = 0xffff_ffff_ff5f_e000;
 #[cfg(feature = "linux-boot")]
 const UART_BLOCK_OFFSET: usize = 96 * 4096;
 const GICR_BLOCK_OFFSET: usize = 64 * 4096;
@@ -312,7 +315,12 @@ unsafe fn init_device_bounce(base: *mut u8) {
 /// Install an x86 mapping for the ARM kernel's high-half linear window.
 /// Returns false (leaving CR3 untouched) if UEFI cannot supply the pages.
 #[cfg(feature = "linux-boot")]
-pub unsafe fn install_linux_mmu(con: &Con, ram_base: u64, ram_size: usize) -> bool {
+pub unsafe fn install_linux_mmu(
+    con: &Con,
+    ram_base: u64,
+    ram_size: usize,
+    dtb_phys: u64,
+) -> bool {
     let bs_ptr = HOST_BOOT_SERVICES.load(Ordering::Relaxed);
     if bs_ptr == 0 {
         con.puts(b"LINUX MMU: no BootServices\r\n");
@@ -396,6 +404,36 @@ pub unsafe fn install_linux_mmu(con: &Con, ram_base: u64, ram_size: usize) -> bo
         for i in 0..512usize {
             set(table, i, backing | 0x7);
         }
+    }
+    // Pre-seed the DTB fixmap slot. The guest installs the same PTE when it
+    // calls `fixmap_remap_fdt`, but if that write is lost or not mirrored in
+    // time the native read of the FDT header must still reach our staged DTB.
+    let fdt_slot = (((FIX_FDT_VA >> 21) & 0x1ff) as usize).saturating_sub(FIX_PD_FIRST);
+    if fdt_slot < HOST_FIXMAP_PTS.len() {
+        let table = HOST_FIXMAP_PTS[fdt_slot].load(Ordering::Relaxed) as u64;
+        let index = ((FIX_FDT_VA >> 12) & 0x1ff) as usize;
+        // The full-FDT remap spans `offset + size` bytes, so cover the next
+        // page too; both point at the staged/patched DTB in guest RAM.
+        for page in 0..2usize {
+            set(
+                table,
+                index + page,
+                dtb_phys.wrapping_add(page as u64 * 4096) | 0x7,
+            );
+        }
+        let magic = core::ptr::read_volatile(dtb_phys as *const u32);
+        crate::thunks::slog(b"DTB-HDR phys=");
+        crate::thunks::slog_u64(dtb_phys);
+        crate::thunks::slog(b" magic=");
+        crate::thunks::slog_u64(magic as u64);
+        let total = core::ptr::read_volatile((dtb_phys + 4) as *const u32);
+        crate::thunks::slog(b" total=");
+        crate::thunks::slog_u64(total.swap_bytes() as u64);
+        crate::thunks::slog(b" slot=");
+        crate::thunks::slog_u64(fdt_slot as u64);
+        crate::thunks::slog(b" pte=");
+        crate::thunks::slog_u64(index as u64);
+        crate::thunks::slog(b"\n");
     }
     let ram_pages = (ram_size.max(0x0400_0000) as u64).div_ceil(TWO_MIB);
     for i in 0..ram_pages {
@@ -820,6 +858,8 @@ impl Host for UefiHost {
                     *return_address,
                     0xffff_8000_8003_b918
                         | 0xffff_8000_8003_b920
+                        | 0xffff_8000_8003_b924
+                        | 0xffff_8000_8003_b928
                         | 0xffff_8000_8003_b92c
                 )
             {
@@ -832,6 +872,8 @@ impl Host for UefiHost {
                 // so supplying it here needs no function pointer in [sp+104].
                 let resume = match *return_address {
                     0xffff_8000_8003_b918 => 0xffff_8000_8003_b68c, // P4D
+                    0xffff_8000_8003_b924 => 0xffff_8000_8003_b70c, // bad PMD check
+                    0xffff_8000_8003_b928 => 0xffff_8000_8003_b758, // bad PMD check
                     0xffff_8000_8003_b92c => 0xffff_8000_8003_b57c, // PMD
                     _ => 0xffff_8000_8003_b42c,                     // PUD
                 };
