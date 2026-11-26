@@ -1069,6 +1069,10 @@ pub fn run_linux_image(
         return 0x8000_0000_0000_0002;
     }
     crate::host::set_con(con);
+    // Our PML4 no longer maps firmware's ConOut. Any later console write
+    // would jump through an unmapped pointer; route all post-MMU output to
+    // COM1 through slog instead.
+    let con = crate::host::con();
     let host = crate::host::UefiHost::new(code_base, code_bytes, tsc_hz);
     let devices = crate::host::LinuxDevices::new();
     let mut machine = Machine::new(cpu, host, devices, profile, target);

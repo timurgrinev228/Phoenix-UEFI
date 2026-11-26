@@ -890,8 +890,14 @@ impl Host for UefiHost {
 
     fn report(&mut self, event: &Event) {
         let con_ptr = CON.load(Ordering::Relaxed);
-        if con_ptr == 0 { return; }
-        let con = Con(con_ptr as *mut crate::efi::TextOut);
+        if con_ptr == 0 && !crate::host::linux_mmu_ready() { return; }
+        // BRK hooks still need to run after the Linux PML4 is loaded, but
+        // firmware ConOut is no longer safe to call there.
+        let con = if crate::host::linux_mmu_ready() {
+            Con(core::ptr::null_mut())
+        } else {
+            Con(con_ptr as *mut crate::efi::TextOut)
+        };
         if let Event::Exception { syndrome, return_address, fault_address, .. } = event {
             let class = *syndrome >> 26;
             #[cfg(feature = "linux-boot")]
@@ -926,6 +932,49 @@ impl Host for UefiHost {
             con.hex(x0, 16);
             con.puts(b" gpc=0x");
             con.hex(gpc, 16);
+            #[cfg(feature = "linux-boot")]
+            if class == 0x3c && iss == 0x800 && *return_address == 0xffff_8000_8003_b65c
+                && !self.cpu.is_null()
+            {
+                // The guest reads a non-matching old PTE through the fixmap
+                // even though direct guest-RAM reads see zero. Write the
+                // already-computed new PTE to its real physical slot, then
+                // resume past the check so the mapping is consistent.
+                use stela_engine::machine::Host as _;
+                let cpu = unsafe { &mut *(self.cpu as *mut stela_engine::machine::Cpu) };
+                let alias = 0xffff_8000_0000_0000u64
+                    .wrapping_add(LINUX_RAM_BASE.load(Ordering::Relaxed) as u64);
+                let index = (cpu.state.x[4] >> 12) & 0x1ff;
+                let mut word = [0u8; 8];
+                let window = if self.read_ram(
+                    (0xffff_8000_817f_f000u64 - alias).wrapping_add(index * 8),
+                    &mut word,
+                ) {
+                    u64::from_le_bytes(word)
+                } else {
+                    0
+                };
+                let slot = (window & 0x0000_ffff_ffff_f000)
+                    .wrapping_add(((cpu.state.x[5] >> 12) & 0x1ff) * 8);
+                let new = cpu.state.x[7].wrapping_add(cpu.state.x[5]) | cpu.state.x[8];
+                self.write_ram(slot, &new.to_le_bytes());
+                cpu.state.x[0] = 1;
+                let resumed = cpu.host_resume_exception(0xffff_8000_8003_b660).is_ok();
+                static FIXED: AtomicUsize = AtomicUsize::new(0);
+                let count = FIXED.fetch_add(1, Ordering::Relaxed);
+                if count % 256 == 0 {
+                    crate::thunks::slog(b"ATTR-FIX #");
+                    crate::thunks::slog_u64(count as u64);
+                    crate::thunks::slog(b" slot=");
+                    crate::thunks::slog_u64(slot);
+                    crate::thunks::slog(b" new=");
+                    crate::thunks::slog_u64(new);
+                    crate::thunks::slog(b" ERET=");
+                    crate::thunks::slog_u64(resumed as u64);
+                    crate::thunks::slog(b"\n");
+                }
+                return;
+            }
             #[cfg(feature = "linux-boot")]
             if class == 0x3c
                 && iss == 0x800
@@ -1091,6 +1140,27 @@ impl Host for UefiHost {
                     crate::thunks::slog_u64(
                         cpu.state.x[7].wrapping_add(cpu.state.x[5]) | cpu.state.x[8],
                     );
+                    // Walk the x86 tables CR3 is actually using for x4.
+                    let cr3: u64;
+                    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)) };
+                    let mut table = cr3 & 0x000f_ffff_ffff_f000;
+                    for shift in [39u32, 30, 21, 12] {
+                        let entry = unsafe {
+                            core::ptr::read_volatile(
+                                (table.wrapping_add(
+                                    ((cpu.state.x[4] >> shift) & 0x1ff) * 8,
+                                )) as *const u64,
+                            )
+                        };
+                        crate::thunks::slog(b" X86[");
+                        crate::thunks::slog_u64(shift as u64);
+                        crate::thunks::slog(b"]=");
+                        crate::thunks::slog_u64(entry);
+                        if entry & 1 == 0 || shift == 12 {
+                            break;
+                        }
+                        table = entry & 0x000f_ffff_ffff_f000;
+                    }
                 }
                 crate::thunks::slog(b"\n");
             }

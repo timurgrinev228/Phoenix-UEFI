@@ -217,6 +217,9 @@ impl Con {
     }
 
     pub fn hex(&self, value: u64, digits: usize) {
+        if self.0.is_null() {
+            return;
+        }
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let digits = core::cmp::min(digits, 16);
         let mut buf = [0u16; 17];
@@ -229,6 +232,9 @@ impl Con {
     }
 
     pub fn u64dec(&self, value: u64) {
+        if self.0.is_null() {
+            return;
+        }
         let mut tmp = [0u8; 20];
         let mut n = 0;
         let mut v = value;
