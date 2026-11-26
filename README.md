@@ -45,11 +45,16 @@ vendored crates.
   SimpleFileSystem, File, BlockIo, GOP, LoadedImage, LoadFile2, device paths.
   Each thunk encodes its slot in an `svc` immediate and bridges AAPCS64 to
   Win64 (Microsoft x64) ABI.
-- **rEFInd 0.14.2 ARM64 boots graphically** in QEMU/OVMF with real icons,
-  full tool row, and working Esc refresh. Screenshot: `docs/refind-main.png`,
-  `docs/refind-about.png`; video: `docs/demo.mp4`.
+## Screenshots and demo
 
-<video src="docs/demo.mp4" controls width="800"></video>
+ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
+
+![rEFInd ARM64 main menu](docs/refind-main.png)
+
+![rEFInd ARM64 about dialog](docs/refind-about.png)
+
+[Download / watch the QEMU demo video (MP4)](docs/demo.mp4)
+
 - **Linux handoff**: rEFInd selects the Alpine entry, the loader defers the
   boot out of the nested machine, and the raw ARM64 Image is placed at
   `0x40000000` with DTB/initramfs. Serial output shows:
