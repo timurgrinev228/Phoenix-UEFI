@@ -112,6 +112,15 @@ pub(super) fn requires_atomic_load16(
     // Keep the snapshot only when the 8-byte access crosses the baseline
     // 8-byte block. Narrower loads keep the old conservative requirement.
     if bytes == QWORD_BYTES {
+        // Only a checked, aligned SP fixes the address's residue from the
+        // displacement. A generic base (or an unchecked SP) has an unknown
+        // residue: a 16-byte snapshot for it would take MOVDQA at an address
+        // that can straddle a page, faulting a legal guest acquire. An
+        // ordinary 8-byte load is already atomic and ordered on x86-64, so
+        // leave the whole baseline alone and take the plain load.
+        if base != Register::Sp || !checks.stack_alignment {
+            return false;
+        }
         let offset = displacement.rem_euclid(i32::from(ATOMIC_QUANTITY_BYTES)) as usize;
         let last = offset + usize::from(bytes) - 1;
         let inside_quantity = offset / usize::from(ATOMIC_QUANTITY_BYTES)
@@ -271,7 +280,13 @@ fn sign_extend(code: &mut Code, bytes: u8, width: Width, operand: Rm) {
 
 /// A legal ordered access is contained inside 16 bytes. Exact reads contained inside eight bytes
 /// use the baseline guarantee; only the crossing path reads the containing 16 bytes.
+///
+/// The residue is taken modulo eight (the baseline single-copy-atomic block).
+/// The caller's granule dispatch has already excluded residues of eight or
+/// more for a snapshot: those accesses either lie inside one 8-byte block or
+/// take the crossing path. That also keeps the variable SHRD count below 64.
 fn acquire_snapshot(code: &mut Code, bytes: u8, extension: LoadExtension, target: TargetCpu) {
+    debug_assert!(matches!(bytes, HALFWORD_BYTES | DWORD_BYTES | QWORD_BYTES));
     let mut asm = code.asm();
     asm.mov(Size::Dword, Gpr::Rcx, Gpr::Rdx);
     asm.alu_imm8(Alu::And, Size::Dword, Gpr::Rcx, BASELINE_ATOMIC_MASK as i8);
@@ -286,6 +301,12 @@ fn acquire_snapshot(code: &mut Code, bytes: u8, extension: LoadExtension, target
 
 /// A known SP residue avoids a runtime boundary branch and variable shift setup.
 /// Generic crossings keep their established CL recipe and output bytes.
+///
+/// SHRD masks its count to six bits for a quadword, so a count of 64 or more
+/// would silently wrap and extract the wrong bytes. Both callers pass the
+/// residue inside the aligned 8-byte block, in `0..=7`, multiplied by eight:
+/// the granule dispatch keeps a snapshot inside one 16-byte granule, and only
+/// an access crossing the 8-byte block reaches this path.
 fn snapshot_value(
     code: &mut Code,
     bytes: u8,
@@ -293,6 +314,9 @@ fn snapshot_value(
     shift: Option<u8>,
     target: TargetCpu,
 ) {
+    debug_assert!(shift.is_none_or(|shift| {
+        shift % (1 << BITS_PER_BYTE_SHIFT) == 0 && shift <= 7 << BITS_PER_BYTE_SHIFT
+    }));
     let mut asm = code.asm();
     if shift.is_none() {
         asm.shift_imm(ShiftOp::Shl, Size::Dword, Gpr::Rcx, BITS_PER_BYTE_SHIFT);
@@ -510,6 +534,143 @@ mod tests {
         ));
         let inside = emitted(Kind::Release, Register::Sp, 4, relaxed);
         assert!(!has(&inside, &within) && !has(&inside, &[0x0f, 0xae, 0xf0]));
+    }
+
+    #[test]
+    fn eight_byte_acquires_with_an_unknown_residue_never_take_a_16_byte_snapshot() {
+        let target = TargetCpu::AtomicLoad16;
+        let has =
+            |code: &[u8], bytes: &[u8]| code.windows(bytes.len()).any(|window| window == bytes);
+        for kind in [Kind::Acquire, Kind::AcquirePc] {
+            for (base, checks) in [
+                (Register::X(2), MemoryChecks::DEFAULT),
+                (Register::X(30), MemoryChecks::DEFAULT),
+                // An unchecked SP has no known residue either.
+                (Register::Sp, UNCHECKED),
+            ] {
+                for displacement in [-8, -7, -1, 0, 1, 4, 7, 8, 15] {
+                    let operand = Operand::Transfer {
+                        feature: crate::aarch64::ordered::Feature::Base,
+                        kind,
+                        bytes: QWORD_BYTES,
+                        data: Register::X(1),
+                        base,
+                        displacement,
+                        extension: LoadExtension::Zero,
+                    };
+                    assert!(
+                        !requires_atomic_load16(&operand, target, checks),
+                        "{kind:?} {base:?} {displacement}"
+                    );
+                    let mut code = Code::new();
+                    emit(&mut code, &operand, target, checks);
+                    assert!(
+                        !has(&code, MOVDQA_XMM0_RDX),
+                        "{kind:?} {base:?} {displacement}"
+                    );
+                }
+            }
+        }
+        // A checked SP still knows its residue and keeps the snapshot when the
+        // eight-byte access crosses the baseline block.
+        let operand = Operand::Transfer {
+            feature: crate::aarch64::ordered::Feature::Base,
+            kind: Kind::Acquire,
+            bytes: QWORD_BYTES,
+            data: Register::X(1),
+            base: Register::Sp,
+            displacement: 4,
+            extension: LoadExtension::Zero,
+        };
+        assert!(requires_atomic_load16(&operand, target, MemoryChecks::DEFAULT));
+        let mut code = Code::new();
+        emit(&mut code, &operand, target, MemoryChecks::DEFAULT);
+        assert!(has(&code, MOVDQA_XMM0_RDX));
+        // SHRD's immediate count is the known residue in bits.
+        for shift in 0..=7u8 {
+            let mut code = Code::new();
+            snapshot_value(
+                &mut code,
+                QWORD_BYTES,
+                LoadExtension::Zero,
+                Some(shift << BITS_PER_BYTE_SHIFT),
+                target,
+            );
+            assert!(has(
+                &code,
+                &[0x4c, 0x0f, 0xac, 0xc0, shift << BITS_PER_BYTE_SHIFT]
+            ));
+        }
+        // The variable path scales a mod-8 residue into the same range; both
+        // counts stay below SHRD's six-bit mask.
+        let operand = Operand::Transfer {
+            feature: crate::aarch64::ordered::Feature::Rcpc,
+            kind: Kind::AcquirePc,
+            bytes: DWORD_BYTES,
+            data: Register::X(1),
+            base: Register::X(2),
+            displacement: 4,
+            extension: LoadExtension::Zero,
+        };
+        let mut code = Code::new();
+        emit(&mut code, &operand, target, MemoryChecks::DEFAULT);
+        assert!(has(&code, &[0xc1, 0xe1, 0x03]));
+        assert!(has(&code, &[0x4c, 0x0f, 0xad, 0xc0]));
+        assert!(has(&code, MOVDQA_XMM0_RDX));
+    }
+
+    #[test]
+    fn crossing_paths_keep_the_granule_check_and_the_store_fence_apart() {
+        const UD2: [u8; 2] = [0x0f, 0x0b];
+        let target = TargetCpu::AtomicLoad16;
+        let has =
+            |code: &[u8], bytes: &[u8]| code.windows(bytes.len()).any(|window| window == bytes);
+        let within = |bytes: u8| [0x89, 0xd0, 0x83, 0xe0, 0x0f, 0x3c, 16 - bytes, 0x76];
+        let emit = |kind, base, displacement, checks| {
+            let mut code = Code::new();
+            let operand = Operand::Transfer {
+                feature: crate::aarch64::ordered::Feature::Base,
+                kind,
+                bytes: DWORD_BYTES,
+                data: Register::X(1),
+                base,
+                displacement,
+                extension: LoadExtension::Zero,
+            };
+            emit(&mut code, &operand, target, checks);
+            code
+        };
+        let relaxed = MemoryChecks {
+            ordered_granule: false,
+            ..MemoryChecks::DEFAULT
+        };
+        // Unknown residue: the run-time granule test chooses between the
+        // locked release and the plain store plus MFENCE.
+        let code = emit(Kind::Release, Register::X(2), 0, relaxed);
+        assert!(has(&code, &within(DWORD_BYTES)) && has(&code, MFENCE));
+        assert!(has(&code, &[0x87, 0x0a]) && !has(&code, &UD2));
+        // With the granule check the crossing cannot occur: no branch, no
+        // fence, and a faulting access still raises UD2 in address_offset.
+        let code = emit(Kind::Release, Register::X(2), 0, MemoryChecks::DEFAULT);
+        assert!(!has(&code, &within(DWORD_BYTES)) && !has(&code, MFENCE));
+        assert!(has(&code, &UD2) && has(&code, &[0x87, 0x0a]));
+        // A known SP residue settles the choice without a branch.
+        let code = emit(Kind::Release, Register::Sp, 14, relaxed);
+        assert!(!has(&code, &within(DWORD_BYTES)) && has(&code, MFENCE));
+        assert!(has(&code, &[0x89, 0x0a]) && !has(&code, &[0x87, 0x0a]));
+        let code = emit(Kind::Release, Register::Sp, 4, relaxed);
+        assert!(!has(&code, &within(DWORD_BYTES)) && !has(&code, MFENCE));
+        assert!(has(&code, &[0x87, 0x0a]));
+        // Loads take a plain load on the crossing path and the 16-byte
+        // snapshot on the within-granule path, never a fence.
+        for kind in [Kind::Acquire, Kind::AcquirePc] {
+            let code = emit(kind, Register::X(2), 4, relaxed);
+            assert!(has(&code, &within(DWORD_BYTES)) && has(&code, MOVDQA_XMM0_RDX));
+            assert!(!has(&code, MFENCE) && !has(&code, &UD2));
+            let code = emit(kind, Register::Sp, 14, relaxed);
+            assert!(!has(&code, &within(DWORD_BYTES)) && !has(&code, MOVDQA_XMM0_RDX));
+            assert!(!has(&code, MFENCE));
+        }
     }
 
     #[test]
