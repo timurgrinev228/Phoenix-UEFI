@@ -1451,6 +1451,52 @@ pub fn run_linux_image(
                 KLOG_CURSOR.store(cursor, core::sync::atomic::Ordering::Relaxed);
             }
         }
+        // `setup_arch` spins at 0x1437bac after `early_init_dt_scan` rejects
+        // the DTB: it calls `_printk` at 0xc2fc0c with the "invalid device
+        // tree blob" format at 0xeeb8f8, then `yield`s forever. x0 holds the
+        // 203-byte formatted message length.
+        #[cfg(target_os = "uefi")]
+        {
+            use stela_engine::machine::Host as _;
+            static WAIT_HB: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let pc = machine.cpu.pc;
+            if (0x8143_7ba0..0x8143_7bc0).contains(&(pc & 0xffff_ffff)) {
+                let n = WAIT_HB.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if n % 4 == 0 {
+                    let x = machine.cpu.state.x;
+                    let mut read = |address: u64| -> u64 {
+                        let mut bytes = [0u8; 8];
+                        if machine.host.read_ram(address, &mut bytes) {
+                            u64::from_le_bytes(bytes)
+                        } else {
+                            u64::MAX
+                        }
+                    };
+                    crate::thunks::slog(b"WAIT-HB pc=");
+                    crate::thunks::slog_u64(pc);
+                    crate::thunks::slog(b" x0=");
+                    crate::thunks::slog_u64(x[0]);
+                    crate::thunks::slog(b" x1=");
+                    crate::thunks::slog_u64(x[1]);
+                    crate::thunks::slog(b" x2=");
+                    crate::thunks::slog_u64(x[2]);
+                    crate::thunks::slog(b" x23=");
+                    crate::thunks::slog_u64(x[23]);
+                    crate::thunks::slog(b" w0=");
+                    crate::thunks::slog_u64(x[0] & 0xffff_ffff);
+                    crate::thunks::slog(b" [x0]=");
+                    crate::thunks::slog_u64(read(x[0]));
+                    crate::thunks::slog(b" [x1]=");
+                    crate::thunks::slog_u64(read(x[1]));
+                    crate::thunks::slog(b" [x23]=");
+                    crate::thunks::slog_u64(read(x[23]));
+                    crate::thunks::slog(b" blocks=");
+                    crate::thunks::slog_u64(machine.statistics.blocks);
+                    crate::thunks::slog(b"\n");
+                }
+            }
+        }
         match stop {
             Stop::Breakpoint(pc) if pc == SENTINEL_PC => {
                 con.puts(b"LINUX MACHINE sentinel\r\n");
