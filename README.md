@@ -14,6 +14,9 @@ x86-64 UEFI firmware
 This is a research/compatibility layer, not a production bootloader. It is
 being developed on QEMU/OVMF first; the real-hardware slice is experimental.
 
+Current state: the rEFInd chain works and Linux reaches its boot banner; an
+early-boot fixmap/pgtable fault is still unresolved. See `docs/STATUS.md`.
+
 ## Translator: Stela — authorship and licence
 
 The ARM64 -> x86-64 JIT/AOT translator is **Stela** by **Tyler Smith**
@@ -45,14 +48,39 @@ vendored crates.
   SimpleFileSystem, File, BlockIo, GOP, LoadedImage, LoadFile2, device paths.
   Each thunk encodes its slot in an `svc` immediate and bridges AAPCS64 to
   Win64 (Microsoft x64) ABI.
-- **Linux handoff**: rEFInd selects the Alpine entry, the loader defers the
-  boot out of the nested machine, and the raw ARM64 Image is placed at
-  `0x40000000` with DTB/initramfs. Serial output shows:
+- **rEFInd chain**: the staged ARM64 rEFInd 0.14.2 image is loaded through the
+  synthetic firmware (icons and `refind.conf` resolve from its own directory).
+  Selecting the Alpine entry defers the boot out of the nested machine; the
+  raw ARM64 Image is staged with DTB/initramfs and placed at `0x40000000`.
+  Boot arguments are patched into the DTB as
+  `console=ttyAMA0,115200 loglevel=4 nosmp` (uniprocessor boot, synchronous
+  printk on the emulated PL011).
+- **Linux banner**: serial output reaches
 
   ```
   Linux version 6.12.115-0-virt (buildozer@build-3-22-aarch64) ...
   ```
 
+- **Early-boot fixes** (all on the `linux-boot` path):
+  - **Guest counter**: `mrs cntvct_el0` is decoded as `CounterRead` and
+    completed inline from a host TSC-backed count. The native reader uses its
+    own zeroed `Count` state (`Clock::advance`,
+    `detach_shared_for_native`, `clear_native_clamp`) and the mirrored CNTVCT
+    cell opens from the alias offset unconditionally, so `__delay_cycles` no
+    longer stalls on a stale or clamped count.
+  - **BRK shim**: the `brk #0x800` fault from `early_pgtable_alloc` is
+    intercepted and resumed through a hand-written 64-byte allocator at
+    `0x4144_2dfc` that returns distinct zeroed pages from a reserved pool at
+    `0x43000000` (`BRK-PATCH #` diagnostic).
+  - **Fixmap / high-half alias**: `install_linux_mmu()` copies the firmware
+    PML4, maps the ARM linear window `0xffff8000...` over guest RAM, bounces
+    GICD/GICR/PL011 MMIO to a serviced RAM area, and points the fixmap pdpt
+    slot 511 at 8 MiB of zeroed scratch outside guest RAM so fixmap stores
+    cannot clobber kernel data (`LINUX MMU alias=` diagnostic).
+  - **CR3 / ConOut**: the new PML4 is loaded into CR3; once it is live,
+    `con()` returns a null ConOut because that table no longer maps the
+    firmware high half. Diagnostics go to COM1 via `slog`, and kernel PL011
+    writes are drained from the bounce DR by `flush_linux_uart()`.
 - **No Apple AIC/ISP/SMC/DCP/AGX emulation**: only ACPI/SMBIOS nameplate
   spoofing (`Apple Inc.`, `MacBookPro18,4`, `Apple M1 Pro`), 4 KiB pages.
 - Builds and tests: `cargo test` (4 passed), `cargo test --features linux-boot`
@@ -70,10 +98,11 @@ ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
 
 ## What does **not** work yet
 
-- Linux stops in early boot after the banner: the `brk #0x800` /
-  `__create_pgd_mapping_locked` fault is bypassed, but the virtual counter
-  (`mrs cntvct_el0`) stalls `__delay_cycles`, so the kernel has not reached
-  `Freeing unused kernel memory`, `/init` or a getty. Boot is slow and fragile.
+- Linux still stops in early boot after the banner: the frozen-counter stall
+  and the `brk #0x800` fault are bypassed, but an early fixmap/pgtable fault
+  remains unresolved. The kernel has not reached `Freeing unused kernel
+  memory`, `/init` or a getty. Boot is slow and fragile; `HB`, `LOGBUF` and
+  `PANIC-STR` diagnostics go to COM1.
 - No guest GIC distributor/redistributor/ITS model and no xHCI passthrough:
   `stela-engine` only models the CPU-side ICC virtual interface. The Linux
   device model here is a minimal PL011/GIC/timer shim (`src/host.rs`).
@@ -90,7 +119,7 @@ ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
 - `crates/` — vendored Stela runtime and compiler.
 - `dts/` — device tree source for the virtual board.
 - `esp/` — local QEMU test ESP (rEFInd, ARM64 Linux, icons).
-- `docs/` — screenshots and demo.
+- `docs/` — screenshots, demo, and `STATUS.md` (boot-status snapshot).
 
 ## Build
 
@@ -106,7 +135,7 @@ feature sets: `BOOTX64.EFI`, `BOOTX64-LINUX.EFI`, `BOOTX64-HW.EFI`.
 ## QEMU run (Linux chain)
 
 ```bash
-cd uefi-boot
+# run from the repository root
 cp target/x86_64-unknown-uefi/release/phoenix-uefi-boot.efi \
    ./chain-esp-now/EFI/BOOT/BOOTX64.EFI
 qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -m 2048 \

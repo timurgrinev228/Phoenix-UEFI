@@ -2,5 +2,5 @@
 /OVMF_*.fd
 /esp/
 /dist/
+# rEFInd, the ARM64 kernel/initramfs and built EFI binaries are test payloads, not source.
 *.efi
-!arm64-hello/*.efi

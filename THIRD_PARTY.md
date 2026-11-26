@@ -9,8 +9,11 @@
 - Used crates: `stela-engine`, `stela-compiler`, `stela-contracts`,
   `stela-crypto`, `stela-formats`, `stela-fingerprint`.
 - These crates are vendored under `crates/` with local modifications for the
-  UEFI host path. The translator design, decoder, code generator and machine
-  model are the original work of the Stela author.
+  UEFI host path: inline `MRS CNTVCT_EL0` completion (`CounterRead` /
+  `emit_count`), per-PE native clock publication and boot diagnostics in
+  `stela-engine`, and `CNTVCT_EL0` added to the inline mirrored reads. The
+  translator design, decoder, code generator and machine model are the
+  original work of the Stela author and remain under the licence above.
 
 ## rEFInd
 

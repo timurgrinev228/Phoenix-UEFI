@@ -3,14 +3,12 @@ name = "phoenix-uefi-boot"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Draft x86_64 UEFI loader that hands an ARM64 PE image to a JIT/AOT engine"
+description = "x86-64 UEFI loader that translates ARM64 rEFInd and chains an ARM64 Linux kernel"
 
 [features]
 hw-real = []
 linux-boot = []
 diag = []
-
-[dependencies]
 
 [target.'cfg(target_os = "uefi")'.dependencies]
 stela-engine = { path = "crates/stela-engine", default-features = false }
