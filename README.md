@@ -45,16 +45,6 @@ vendored crates.
   SimpleFileSystem, File, BlockIo, GOP, LoadedImage, LoadFile2, device paths.
   Each thunk encodes its slot in an `svc` immediate and bridges AAPCS64 to
   Win64 (Microsoft x64) ABI.
-## Screenshots and demo
-
-ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
-
-![rEFInd ARM64 main menu](docs/refind-main.png)
-
-![rEFInd ARM64 about dialog](docs/refind-about.png)
-
-[Download / watch the QEMU demo video (MP4)](docs/demo.mp4)
-
 - **Linux handoff**: rEFInd selects the Alpine entry, the loader defers the
   boot out of the nested machine, and the raw ARM64 Image is placed at
   `0x40000000` with DTB/initramfs. Serial output shows:
@@ -67,6 +57,16 @@ ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
   spoofing (`Apple Inc.`, `MacBookPro18,4`, `Apple M1 Pro`), 4 KiB pages.
 - Builds and tests: `cargo test` (4 passed), `cargo test --features linux-boot`
   (7 passed), release builds for `default`, `linux-boot`, `diag`, `hw-real`.
+
+## Screenshots and demo
+
+ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
+
+![rEFInd ARM64 main menu](docs/refind-main.png)
+
+![rEFInd ARM64 about dialog](docs/refind-about.png)
+
+[Download / watch the QEMU demo video (MP4)](docs/demo.mp4)
 
 ## What does **not** work yet
 
