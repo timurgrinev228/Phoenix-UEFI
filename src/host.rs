@@ -245,6 +245,12 @@ impl Devices for LinuxDevices {
 #[cfg(feature = "linux-boot")]
 const HIGH_VA: u64 = 0xffff_8000_0000_0000;
 #[cfg(feature = "linux-boot")]
+fn linux_linear_phys(va: u64) -> Option<u64> {
+    let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
+    let offset = HIGH_VA.wrapping_add(base);
+    (va >= offset).then_some(va - offset)
+}
+#[cfg(feature = "linux-boot")]
 const TWO_MIB: u64 = 2 * 1024 * 1024;
 /// `FIX_FDT` for this kernel: `FIXADDR_TOP - FIX_FDT * PAGE_SIZE`.
 #[cfg(feature = "linux-boot")]
@@ -260,6 +266,8 @@ static HOST_BOOT_SERVICES: AtomicUsize = AtomicUsize::new(0);
 static BOUNCE_PTR: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "linux-boot")]
 static LINUX_MMU_READY: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "linux-boot")]
+static LINUX_RAM_BASE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "linux-boot")]
 /// Host 4 KiB tables and guest `bm_pte` tables for the three 2 MiB blocks
 /// that hold the arm64 fixmap (`pd_fix` indices 506..508).
@@ -357,6 +365,7 @@ pub unsafe fn install_linux_mmu(
     core::ptr::copy_nonoverlapping(old_pml4 as *const u8, pml4 as *mut u8, 4096);
 
     let va_offset = HIGH_VA.wrapping_add(ram_base);
+    LINUX_RAM_BASE.store(ram_base as usize, Ordering::Relaxed);
     let va_ram = va_offset.wrapping_add(ram_base);
     let va_gic = va_offset.wrapping_add(0x0800_0000);
     let va_uart = va_offset.wrapping_add(0x0900_0000);
@@ -508,18 +517,8 @@ impl UefiHost {
                 }
                 table = entry & 0x0000_ffff_ffff_f000;
             }
-            // The guest tears down the FDT fixmap slot (and its PMD) after
-            // reading the header; keep the last table we saw so the page-table
-            // fixmap slots stay mirrored.
             if table != 0 {
                 GUEST_FIXMAP_PTES[slot].store(table as usize, Ordering::Relaxed);
-            }
-            if slot == 0 || table != 0 {
-                crate::thunks::slog(b"FIXMAP slot=");
-                crate::thunks::slog_u64(slot as u64);
-                crate::thunks::slog(b" pte=");
-                crate::thunks::slog_u64(table);
-                crate::thunks::slog(b"\n");
             }
         }
     }
@@ -530,13 +529,21 @@ impl UefiHost {
     /// kernel if it replaces `swapper_pg_dir` during boot.
     #[cfg(feature = "linux-boot")]
     pub fn sync_fixmap(&mut self) {
+        self.sync_fixmap_slots(&[0, 1, 2]);
+    }
+
+    /// Mirror only the requested fixmap blocks. Page-table code writes one
+    /// block at a time, so a full three-block refresh on every native block
+    /// would cost far more than it buys.
+    #[cfg(feature = "linux-boot")]
+    pub fn sync_fixmap_slots(&mut self, slots: &[usize]) {
         use stela_engine::machine::Host as _;
         if self.cpu.is_null() {
             return;
         }
         let cpu = unsafe { &*(self.cpu as *const stela_engine::machine::Cpu) };
         let ttbr = cpu.registers.get(Register::TTBR1_EL1, 0) & 0x0000_ffff_ffff_f000;
-        for slot in 0..3usize {
+        for &slot in slots {
             let host = HOST_FIXMAP_PTS[slot].load(Ordering::Relaxed) as u64;
             if host == 0 {
                 continue;
@@ -559,12 +566,13 @@ impl UefiHost {
             }
             if table == 0 {
                 // The kernel drops the FDT fixmap PMD after reading the DTB;
-                // keep mirroring the table we discovered at the first BRK.
+                // keep mirroring the last table discovered for this block.
                 table = GUEST_FIXMAP_PTES[slot].load(Ordering::Relaxed) as u64;
             }
             if table == 0 {
                 continue;
             }
+            GUEST_FIXMAP_PTES[slot].store(table as usize, Ordering::Relaxed);
             for i in 0..512usize {
                 let mut word = [0u8; 8];
                 if !self.read_ram(table.wrapping_add(i as u64 * 8), &mut word) {
@@ -580,9 +588,8 @@ impl UefiHost {
         }
     }
 
-    /// Walk the guest's TTBR1 table for the linear VA of a fallback page and
-    /// log each descriptor. A zero or non-table descriptor at any level means
-    /// the guest cannot reach the page through its own stage 1.
+    /// Walk the guest's stage-1 table for a fallback page and log each
+    /// descriptor. A zero descriptor means the guest cannot reach the page.
     #[cfg(feature = "linux-boot")]
     fn log_pool_stage1(&mut self, cpu: &stela_engine::machine::Cpu, phys: u64) {
         use stela_engine::machine::Host as _;
@@ -590,7 +597,7 @@ impl UefiHost {
         let mut table = cpu.registers.get(Register::TTBR1_EL1, 0) & 0x0000_ffff_ffff_f000;
         crate::thunks::slog(b"PGMAP va=");
         crate::thunks::slog_u64(va);
-        for &(shift, label) in &[(39u32, b"PGD"), (30, b"PUD"), (21, b"PMD")] {
+        for &(shift, label) in &[(39u32, b"PGD" as &[u8]), (30, b"PUD"), (21, b"PMD")] {
             let mut word = [0u8; 8];
             if !self.read_ram(table.wrapping_add(((va >> shift) & 0x1ff) * 8), &mut word) {
                 crate::thunks::slog(b" unreadable\n");
@@ -742,6 +749,42 @@ impl Host for UefiHost {
         {
             let cpu = self.cpu;
             let pc = if cpu.is_null() { 0 } else { unsafe { (*cpu).pc } };
+            static KPTI_LOG: AtomicUsize = AtomicUsize::new(0);
+            if ((0xffff_8000_8003_b2a8..0xffff_8000_8003_b420).contains(&pc)
+                || (0xffff_8000_8143_aa00..0xffff_8000_8143_aa40).contains(&pc))
+                && KPTI_LOG.fetch_add(1, Ordering::Relaxed) < 64
+            {
+                use stela_engine::machine::Host as _;
+                crate::thunks::slog(b"KPTI pc=");
+                crate::thunks::slog_u64(pc);
+                crate::thunks::slog(b" x0=");
+                crate::thunks::slog_u64(guest.x[0]);
+                crate::thunks::slog(b" x1=");
+                crate::thunks::slog_u64(guest.x[1]);
+                crate::thunks::slog(b" x2=");
+                crate::thunks::slog_u64(guest.x[2]);
+                crate::thunks::slog(b" x3=");
+                crate::thunks::slog_u64(guest.x[3]);
+                crate::thunks::slog(b" x4=");
+                crate::thunks::slog_u64(guest.x[4]);
+                crate::thunks::slog(b" x5=");
+                crate::thunks::slog_u64(guest.x[5]);
+                crate::thunks::slog(b" x6=");
+                crate::thunks::slog_u64(guest.x[6]);
+                crate::thunks::slog(b" sp=");
+                crate::thunks::slog_u64(guest.sp);
+                if let Some(physical) = linux_linear_phys(guest.sp) {
+                    let mut word = [0u8; 8];
+                    let callback = if self.read_ram(physical + 104, &mut word) {
+                        u64::from_le_bytes(word)
+                    } else {
+                        u64::MAX
+                    };
+                    crate::thunks::slog(b" slot=");
+                    crate::thunks::slog_u64(callback);
+                }
+                crate::thunks::slog(b"\n");
+            }
             static DELAY_LOG: AtomicUsize = AtomicUsize::new(0);
             if (pc == 0xffff_8000_80bf_5c2c || pc == 0xffff_8000_80bf_5ce0 || pc == 0xffff_8000_80bf_5dc0)
                 && DELAY_LOG.fetch_add(1, Ordering::Relaxed) < 20
@@ -809,6 +852,22 @@ impl Host for UefiHost {
                 }
             }
         }
+        // The guest can rewrite a fixmap PTE and read through it inside one
+        // chained native block. Mirroring only between `Machine::run` slices
+        // leaves the host x86 table stale long enough for page-table walks
+        // (notably `init_pte` in `paging_init`) to read an old PTE.
+        #[cfg(feature = "linux-boot")]
+        {
+            let cpu = self.cpu;
+            let pc = if cpu.is_null() { 0 } else { unsafe { (*cpu).pc } };
+            // `__create_pgd_mapping_locked` reads PTEs through the `pte_set_fixmap`
+            // window (block 506) immediately after writing them.
+            if crate::host::linux_mmu_ready()
+                && (0xffff_8000_8003_b000..0xffff_8000_8003_ba00).contains(&pc)
+            {
+                self.sync_fixmap_slots(&[0]);
+            }
+        }
         let exit = unsafe { uefi_enter_block(guest, code.0) };
         NativeExit::Exit { next_pc: exit.next_pc, kind: exit.kind }
     }
@@ -862,20 +921,22 @@ impl Host for UefiHost {
                         | 0xffff_8000_8003_b928
                         | 0xffff_8000_8003_b92c
                 )
+                && !self.cpu.is_null()
             {
                 use stela_engine::machine::Host as _;
                 static PAGES: AtomicUsize = AtomicUsize::new(0);
                 let count = PAGES.fetch_add(1, Ordering::Relaxed);
                 let cpu = unsafe { &mut *(self.cpu as *mut stela_engine::machine::Cpu) };
-                // Resume just after the indirect allocator call: the guest has
-                // already loaded the missing page into x0 on the normal path,
-                // so supplying it here needs no function pointer in [sp+104].
+                // Resume just after the indirect allocator call: x0 already
+                // holds the page we supply, so no callback in [sp+104] is
+                // needed. Page pools are zeroed before the run loop starts.
                 let resume = match *return_address {
-                    0xffff_8000_8003_b918 => 0xffff_8000_8003_b68c, // P4D
-                    0xffff_8000_8003_b924 => 0xffff_8000_8003_b70c, // bad PMD check
-                    0xffff_8000_8003_b928 => 0xffff_8000_8003_b758, // bad PMD check
-                    0xffff_8000_8003_b92c => 0xffff_8000_8003_b57c, // PMD
-                    _ => 0xffff_8000_8003_b42c,                     // PUD
+                    0xffff_8000_8003_b918 => 0xffff_8000_8003_b68c, // PUD level
+                    0xffff_8000_8003_b920 => 0xffff_8000_8003_b42c, // PMD level
+                    0xffff_8000_8003_b924 => 0xffff_8000_8003_b70c, // bad PUD
+                    0xffff_8000_8003_b928 => 0xffff_8000_8003_b758, // bad PMD
+                    0xffff_8000_8003_b92c => 0xffff_8000_8003_b57c, // PTE level
+                    _ => 0xffff_8000_8003_b42c,
                 };
                 let base = crate::linux::pgtable_hook_base();
                 let page = base.wrapping_add((count as u64 % 16) * 4096);
@@ -884,22 +945,83 @@ impl Host for UefiHost {
                 self.log_pool_stage1(cpu, page);
                 self.discover_fixmap(cpu);
                 self.sync_fixmap();
-                let old_elr = cpu.registers.get(Register::ELR_EL1, 0);
                 let resumed = cpu.host_resume_exception(resume).is_ok();
                 con.puts(b"BRK-PAGE #");
                 con.u64dec(count as u64);
-                con.puts(b" page=");
+                con.puts(b" pc=0x");
+                con.hex(*return_address, 16);
+                con.puts(b" page=0x");
                 con.hex(page, 16);
                 con.puts(b" write=");
                 con.hex(ok as u64, 1);
                 con.puts(b" ERET=");
                 con.hex(resumed as u64, 1);
-                con.puts(b" old_elr=");
-                con.hex(old_elr, 16);
-                con.puts(b" elr=");
-                con.hex(cpu.registers.get(Register::ELR_EL1, 0), 16);
                 con.puts(b"\r\n");
+                return;
             }
+            #[cfg(feature = "linux-boot")]
+            if class == 0x3c && iss == 0x800 && !self.cpu.is_null() {
+                use stela_engine::machine::Host as _;
+                let cpu = unsafe { &*self.cpu };
+                crate::thunks::slog(b"BRK-DIAG vbar=");
+                crate::thunks::slog_u64(cpu.registers.get(Register::VBAR_EL1, 0));
+                crate::thunks::slog(b" sp=");
+                crate::thunks::slog_u64(cpu.state.sp);
+                for (index, value) in cpu.state.x.iter().enumerate() {
+                    crate::thunks::slog(b" x");
+                    crate::thunks::slog_u64(index as u64);
+                    crate::thunks::slog(b"=");
+                    crate::thunks::slog_u64(*value);
+                }
+                if let Some(physical) = linux_linear_phys(cpu.state.sp) {
+                    let mut word = [0u8; 8];
+                    let callback = if self.read_ram(physical + 104, &mut word) {
+                        u64::from_le_bytes(word)
+                    } else {
+                        u64::MAX
+                    };
+                    crate::thunks::slog(b" callback_slot=");
+                    crate::thunks::slog_u64(callback);
+                } else {
+                    crate::thunks::slog(b" callback_slot=unmapped");
+                }
+                // Kallsyms of this kernel: swapper_pg_dir, bm_pud, bm_pmd and
+                // bm_pte. Dump the guest's own fixmap descriptors; the BUG is
+                // `BUG_ON(!pgtable_alloc)` because one of them is absent.
+                let alias = 0xffff_8000_0000_0000u64.wrapping_add(
+                    LINUX_RAM_BASE.load(Ordering::Relaxed) as u64,
+                );
+                let sym = |va: u64| va.wrapping_sub(alias);
+                let mut entry = |va: u64| -> u64 {
+                    let mut word = [0u8; 8];
+                    if self.read_ram(sym(va), &mut word) {
+                        u64::from_le_bytes(word)
+                    } else {
+                        u64::MAX
+                    }
+                };
+                crate::thunks::slog(b" pgd511=");
+                crate::thunks::slog_u64(entry(0xffff_8000_8142_b000 + 511 * 8));
+                crate::thunks::slog(b" bm_pud511=");
+                crate::thunks::slog_u64(entry(0xffff_8000_817f_d000 + 511 * 8));
+                crate::thunks::slog(b" bm_pmd1fa=");
+                crate::thunks::slog_u64(entry(0xffff_8000_817f_e000 + 0x1fa * 8));
+                if *return_address == 0xffff_8000_8003_b65c {
+                    crate::thunks::slog(b" ATTR ptep=");
+                    crate::thunks::slog_u64(cpu.state.x[4]);
+                    crate::thunks::slog(b" new=");
+                    crate::thunks::slog_u64(cpu.state.x[8]);
+                    crate::thunks::slog(b" pte=");
+                    // x4 is a guest fixmap VA; the host's mirrored fixmap
+                    // tables let us read it directly.
+                    crate::thunks::slog_u64(unsafe {
+                        core::ptr::read_volatile(cpu.state.x[4] as *const u64)
+                    });
+                }
+                crate::thunks::slog(b"\n");
+            }
+            // All other BRK #0x800 traps are genuine kernel BUG()s and reach
+            // Linux's own vector handler.
             if class == 0x15 {
                 con.puts(b" unhandled svc slot=");
                 con.u64dec((*syndrome >> 5) & 0xffff);

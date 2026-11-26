@@ -200,7 +200,7 @@ fn log_linux_handoff(con: &Con, boot: &linux::LinuxBoot, code_base: u64, code_by
 /// must stay inside the existing NUL-terminated string: overwriting past it
 /// would corrupt following DTB tokens. Malformed strings are left untouched.
 #[cfg(feature = "linux-boot")]
-const CHAIN_BOOTARGS: &[u8] = b"console=ttyAMA0,115200 loglevel=4 nosmp";
+const CHAIN_BOOTARGS: &[u8] = b"console=ttyAMA0,115200 loglevel=4 nosmp kpti=off";
 #[cfg(feature = "linux-boot")]
 const CHAIN_BOOTARGS_MAX: usize = 256;
 

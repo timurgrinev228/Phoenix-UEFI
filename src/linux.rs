@@ -27,27 +27,15 @@ const PLACEMENT_ALIGN: usize = 2 * 1024 * 1024;
 const STACK_SLACK: usize = 64 * 1024 * 1024;
 const MIN_RAM: usize = 256 * 1024 * 1024;
 
-/// The guest image is never modified on disk. This is the in-RAM address of
-/// `early_pgtable_alloc()` in the decompressed kernel: its prologue ends at
-/// +0x40, where the handoff shim replaces the memblock call.
-#[cfg(target_os = "uefi")]
-const EARLY_PGTABLE_ALLOC: u64 = 0x4144_2dfc;
-#[cfg(target_os = "uefi")]
-const PGTABLE_COUNTER: u64 = 0x4140_0040;
-#[cfg(target_os = "uefi")]
-const PGTABLE_POOL_PAGES: u64 = 16;
-/// Offset of the shim's pool inside the guest RAM window.
-#[cfg(target_os = "uefi")]
-const PGTABLE_SHIM_POOL_OFFSET: u64 = 0x0300_0000;
-/// Separate range for pages handed out directly by the BRK exception hook.
-#[cfg(target_os = "uefi")]
+/// Separate zeroed page pool used by the BRK exception hook when the kernel
+/// needs a page-table page from `create_mapping_noalloc()` (its allocator is
+/// NULL there). The pages live inside the guest RAM window already covered
+/// by the high-linear alias.
 const PGTABLE_HOOK_POOL_OFFSET: u64 = 0x0380_0000;
 #[cfg(target_os = "uefi")]
 static PGTABLE_HOOK_BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// Physical base of the BRK hook's zeroed page pool, published by
-/// `run_linux_image` so the fault hook can hand out pages from the same RAM
-/// window the high alias covers.
+/// Physical base of the BRK hook's zeroed page pool.
 #[cfg(target_os = "uefi")]
 pub fn pgtable_hook_base() -> u64 {
     PGTABLE_HOOK_BASE.load(Ordering::Relaxed) as u64
@@ -60,6 +48,7 @@ const REQUIRED_BOOTARGS: &[&[u8]] = &[
     b"console=ttyAMA0,115200",
     b"loglevel=4",
     b"nosmp",
+    b"kpti=off",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +146,9 @@ pub fn load_linux_image_detailed(
             initrd,
         },
     )?;
+    // Keep the BRK hook's page-table pool out of memblock's free list.
+    let hook_pool = base.wrapping_add(PGTABLE_HOOK_POOL_OFFSET);
+    let patched = fdt_reserve_memory(&patched, &[(hook_pool, 16 * 4096)])?;
 
     unsafe {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), image_addr as *mut u8, bytes.len());
@@ -866,6 +858,54 @@ fn patch_bootargs(
     }
 }
 
+/// Insert `/memreserve/` entries into an assembled DTB. The kernel processes
+/// these before `paging_init`, so page-table pages handed out by the BRK hook
+/// are never also allocated by memblock.
+fn fdt_reserve_memory(dtb: &[u8], ranges: &[(u64, u64)]) -> Result<Vec<u8>, LinuxError> {
+    let rsvmap = be32(dtb, 16)? as usize;
+    let struct_off = be32(dtb, 8)? as usize;
+    if rsvmap >= struct_off || rsvmap.saturating_add(16) > struct_off {
+        // Malformed reserve map: never rewrite offsets we cannot validate.
+        return Ok(dtb.to_vec());
+    }
+    let mut cursor = rsvmap;
+    loop {
+        let address = be64(dtb, cursor)?;
+        let size = be64(dtb, cursor + 8)?;
+        if address == 0 && size == 0 {
+            break;
+        }
+        cursor = cursor.checked_add(16).ok_or(LinuxError::DtbTruncated)?;
+        if cursor >= struct_off || cursor.saturating_add(16) > struct_off {
+            return Ok(dtb.to_vec());
+        }
+    }
+    let added = ranges.len() * 16;
+    let mut out = Vec::with_capacity(dtb.len() + added);
+    out.extend_from_slice(&dtb[..cursor]);
+    for &(address, size) in ranges {
+        out.extend_from_slice(&address.to_be_bytes());
+        out.extend_from_slice(&size.to_be_bytes());
+    }
+    out.extend_from_slice(&dtb[cursor..]);
+    let total = out.len() as u32;
+    put_be32(&mut out, 4, total);
+    for field in [8usize, 12, 16] {
+        let offset = be32(dtb, field)? as usize;
+        if offset >= cursor {
+            put_be32(&mut out, field, (offset + added) as u32);
+        }
+    }
+    Ok(out)
+}
+
+fn be64(bytes: &[u8], offset: usize) -> Result<u64, LinuxError> {
+    let word = bytes
+        .get(offset..offset + 8)
+        .ok_or(LinuxError::DtbTruncated)?;
+    Ok(u64::from_be_bytes(word.try_into().unwrap()))
+}
+
 /// Apply all DTB fixups needed by the guest before it sees the blob.
 pub(crate) fn fdt_patch(dtb: &[u8], options: FdtPatchOptions) -> Result<Vec<u8>, LinuxError> {
     let info = fdt_info(dtb)?;
@@ -935,6 +975,13 @@ const ICH_VMCR_EL2: stela_engine::machine::registers::encodings::Encoding =
 const ICH_LR0_EL2: stela_engine::machine::registers::encodings::Encoding =
     stela_engine::machine::registers::encodings::Encoding::new(3, 4, 12, 12, 0);
 
+/// Guest RAM as seen by the host translator. The kernel's own page tables
+/// alias it into the high half; the host reads the physical copy directly.
+#[cfg(target_os = "uefi")]
+fn boot_ram_slice(boot: &LinuxBoot) -> &[u8] {
+    unsafe { core::slice::from_raw_parts(boot.ram_base as *const u8, boot.ram_size) }
+}
+
 /// Start the placed kernel through the same engine used by the PE path.
 #[cfg(target_os = "uefi")]
 pub fn run_linux_image(
@@ -960,6 +1007,16 @@ pub fn run_linux_image(
     con.puts(b" dtb=");
     con.hex(boot.dtb, 16);
     con.puts(b"\r\n");
+    #[cfg(target_os = "uefi")]
+    {
+        let base = unsafe { core::ptr::read_volatile((boot.dtb.wrapping_add(40)) as *const u64) };
+        let size = unsafe { core::ptr::read_volatile((boot.dtb.wrapping_add(48)) as *const u64) };
+        crate::thunks::slog(b"DTB-RESERVE ");
+        crate::thunks::slog_u64(base.to_be());
+        crate::thunks::slog(b" +");
+        crate::thunks::slog_u64(size.to_be());
+        crate::thunks::slog(b"\n");
+    }
 
     let chip = Chip::DEFAULT;
     let target = TargetCpu::Baseline;
@@ -1017,46 +1074,25 @@ pub fn run_linux_image(
     let mut machine = Machine::new(cpu, host, devices, profile, target);
     let cpu_ptr: *const Cpu = &machine.cpu;
     machine.host.cpu = cpu_ptr;
-    // Handoff allocator. `create_mapping_noalloc()` calls the mapping walker
-    // with a NULL `pgtable_alloc`, so the kernel's own allocator can never
-    // supply a table page there. Replace the body of `early_pgtable_alloc()`
-    // after its stack-protector prologue with a tiny allocator that returns
-    // distinct zeroed pages from a pool inside the guest RAM window already
-    // covered by the high-linear alias.
+    // `create_mapping_noalloc()` passes a NULL allocator while remapping the
+    // FDT fixmap; the kernel BUGs if a table level is missing. Hand out zeroed
+    // pages from a dedicated RAM pool when the BRK hook fires.
     {
         use stela_engine::machine::Host as _;
-        const SHIM: &[u8] = &[
-            0x10, 0x02, 0x00, 0x58, 0x00, 0x02, 0x40, 0xb9,
-            0x00, 0x04, 0x00, 0x11, 0x00, 0x02, 0x00, 0xb9,
-            0x01, 0x60, 0xa8, 0xd2, 0x00, 0xcc, 0x74, 0xd3,
-            0x00, 0x00, 0x01, 0x8b, 0x81, 0x82, 0x42, 0xf9,
-            0x33, 0x4c, 0xd3, 0xca, 0x93, 0x82, 0x02, 0xf9,
-            0xf3, 0x53, 0x41, 0xa9, 0xfd, 0x7b, 0xc2, 0xa8,
-            0xbf, 0x23, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6,
-            0x1f, 0x20, 0x03, 0xd5, 0x1f, 0x20, 0x03, 0xd5,
-            0x40, 0x00, 0x40, 0x41, 0x00, 0x00, 0x00, 0x00,
-        ];
-        machine.host.write_ram(EARLY_PGTABLE_ALLOC, SHIM);
-        let zeroes = [0u8; 8];
-        machine.host.write_ram(PGTABLE_COUNTER, &zeroes);
-
-        let shim_pool = boot.ram_base.wrapping_add(PGTABLE_SHIM_POOL_OFFSET);
         let hook_pool = boot.ram_base.wrapping_add(PGTABLE_HOOK_POOL_OFFSET);
         PGTABLE_HOOK_BASE.store(hook_pool as usize, Ordering::Relaxed);
-        let zeroes = [0u8; 4096];
-        for n in 0..PGTABLE_POOL_PAGES {
-            machine.host.write_ram(shim_pool.wrapping_add(n * 4096), &zeroes);
-            machine.host.write_ram(hook_pool.wrapping_add(n * 4096), &zeroes);
+        for n in 0..16 {
+            machine.host.write_ram(hook_pool.wrapping_add(n * 4096), &[0u8; 4096]);
         }
-        con.puts(b"LINUX pgtable pools shim=");
-        con.hex(shim_pool, 16);
-        con.puts(b" hook=");
-        con.hex(hook_pool, 16);
-        con.puts(b"\r\n");
     }
+    // Keep the decompressed kernel byte-for-byte intact. An earlier handoff
+    // shim replaced early_pgtable_alloc() with pages from an unreserved RAM
+    // pool. Linux later handed those pages back to the buddy allocator, so
+    // KPTI's temporary hierarchy observed stale PTEs and hit BUG_ON traps.
+    // The kernel's memblock allocator is authoritative and needs no shim.
     // Bound native chaining so the host regains control at the early
     // pgtable walk instead of losing the slice inside one long chain.
-    machine.set_max_chain(512);
+    machine.set_max_chain(16);
     machine.set_breakpoints(&[SENTINEL_PC]);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
@@ -1077,7 +1113,7 @@ pub fn run_linux_image(
     let period = (ticks_per_second / 100).max(1);
     let mut next_tick = crate::clock::rdtsc().wrapping_add(period);
     #[cfg(not(feature = "diag"))]
-    let mut block_limit = 0x400u64;
+    let mut block_limit = 0x4000u64;
     #[cfg(feature = "diag")]
     let mut next_limit = 512u64;
 
@@ -1109,6 +1145,44 @@ pub fn run_linux_image(
         let stop = machine.run(next_limit);
         #[cfg(not(feature = "diag"))]
         let stop = machine.run(block_limit);
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        {
+            // `__delay_cycles`, `__delay`, `__const_udelay` and `__udelay`
+            // occupy 0xffff800080bf5c20..0xffff800080bf5e10 in the staged
+            // kernel's kallsyms. LR is unreliable inside chained native
+            // blocks, so sample the guest stack and decode the return
+            // addresses offline against the same symbol table.
+            static DELAY_CALLS: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let pc = machine.cpu.pc;
+            if (0xffff_8000_80bf_5c20..0xffff_8000_80bf_5e10).contains(&pc) {
+                let sample = DELAY_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if sample < 32 {
+                    use stela_engine::machine::Host as _;
+                    let sp = machine.cpu.state.sp;
+                    let alias = 0xffff_8000_0000_0000u64.wrapping_add(boot.ram_base);
+                    let physical = sp.wrapping_sub(alias);
+                    crate::thunks::slog(b"DELAY-SAMPLE pc=");
+                    crate::thunks::slog_u64(pc);
+                    crate::thunks::slog(b" lr=");
+                    crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                    crate::thunks::slog(b" sp=");
+                    crate::thunks::slog_u64(sp);
+                    crate::thunks::slog(b" stack=");
+                    for offset in [0u64, 8, 16, 24, 32, 40, 48, 56] {
+                        let mut word = [0u8; 8];
+                        let value = if machine.host.read_ram(physical.wrapping_add(offset), &mut word) {
+                            u64::from_le_bytes(word)
+                        } else {
+                            0
+                        };
+                        crate::thunks::slog_u64(value);
+                        crate::thunks::slog(b",");
+                    }
+                    crate::thunks::slog(b"\n");
+                }
+            }
+        }
         #[cfg(not(feature = "diag"))]
         {
             static HB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -1166,8 +1240,8 @@ pub fn run_linux_image(
         #[cfg(not(feature = "diag"))]
         {
             block_limit = core::cmp::max(
-                block_limit.wrapping_add(0x400),
-                machine.statistics.blocks.wrapping_add(0x400),
+                block_limit.wrapping_add(0x4000),
+                machine.statistics.blocks.wrapping_add(0x4000),
             );
         }
         // Scoped COM1 heartbeat for the early pgtable walk. ConOut is null
@@ -1369,6 +1443,50 @@ pub fn run_linux_image(
                 }
             }
         }
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        {
+            // The staged kernel's kallsyms fixes the physical addresses of its
+            // printk ring: primary_entry is boot.entry, so every symbol's
+            // physical address is boot.entry + (symbol_va - primary_entry_va).
+            // Nothing here guesses a log_buf address; both offsets come from
+            // the symbol table of this exact 6.12.115-0-virt build.
+            const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_8142_70a0;
+            const PRINTK_LOG_BUF_VA: u64 = 0xffff_8000_8187_a000;
+            const PRINTK_LOG_BUF_LEN: usize = 0x2_0000;
+            static DUMPED_LOG_BUF: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            if DUMPED_LOG_BUF.fetch_add(1, core::sync::atomic::Ordering::Relaxed) == 400 {
+                let log_phys = boot.entry.wrapping_add(PRINTK_LOG_BUF_VA.wrapping_sub(PRIMARY_ENTRY_VA));
+                let start = (log_phys.wrapping_sub(boot.ram_base)) as usize;
+                if let Some(region) = boot.ram_size.checked_sub(start).and_then(|len| {
+                    boot_ram_slice(boot).get(start..start + len.min(PRINTK_LOG_BUF_LEN))
+                }) {
+                    crate::thunks::slog(b"KALLSYMS-LOG buf=0x");
+                    crate::thunks::slog_u64(log_phys);
+                    crate::thunks::slog(b"\n");
+                    let mut emitted = 0;
+                    let mut run_start = 0usize;
+                    for cursor in 0..=region.len() {
+                        let printable = cursor < region.len()
+                            && (region[cursor].is_ascii_graphic() || region[cursor] == b' ');
+                        if printable {
+                            continue;
+                        }
+                        let run = &region[run_start..cursor];
+                        if (8..240).contains(&run.len()) {
+                            crate::thunks::slog(b"KLOG ");
+                            crate::thunks::slog(run);
+                            crate::thunks::slog(b"\n");
+                            emitted += 1;
+                            if emitted >= 512 {
+                                break;
+                            }
+                        }
+                        run_start = cursor + 1;
+                    }
+                }
+            }
+        }
         #[cfg(feature = "linux-boot")]
         {
             static LAST_PC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -1463,6 +1581,21 @@ pub fn run_linux_image(
                 crate::thunks::slog_u64(blocks);
                 crate::thunks::slog(b" pc=");
                 crate::thunks::slog_u64(machine.cpu.pc);
+                crate::thunks::slog(b" x0=");
+                crate::thunks::slog_u64(machine.cpu.state.x[0]);
+                let cnt = machine.debug_counter_state();
+                let cv = machine.cpu.registers.get(
+                    stela_engine::machine::system::Register::CNTVOFF_EL2,
+                    0,
+                );
+                crate::thunks::slog(b" cnt=");
+                crate::thunks::slog_u64(machine.cpu.read(
+                    stela_engine::machine::system::Register::CNTVCT_EL0,
+                ));
+                crate::thunks::slog(b" mirror=");
+                crate::thunks::slog_u64(cnt.4);
+                crate::thunks::slog(b" off=");
+                crate::thunks::slog_u64(cv);
                 crate::thunks::slog(b"\n");
             }
         }
@@ -2036,9 +2169,9 @@ mod tests {
         let patched = fdt_patch(&builder.finish(), FdtPatchOptions::default()).unwrap();
         let info = fdt_info(&patched).unwrap();
         let scan = scan_fdt(&patched, &info).unwrap();
-        let mut expected = canonical_args();
-        expected.push(b' ');
-        expected.push(0);
+        // The input ends in a space, so adding the only missing required
+        // argument (`kpti=off`) leaves a double separator before it.
+        let expected = b"console=ttyAMA0,115200 loglevel=4 nosmp  kpti=off\0";
         assert_eq!(
             prop_value(&patched, find_prop(&scan, b"/chosen", b"bootargs").unwrap()),
             expected
