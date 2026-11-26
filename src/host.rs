@@ -543,6 +543,7 @@ impl UefiHost {
         }
         let cpu = unsafe { &*(self.cpu as *const stela_engine::machine::Cpu) };
         let ttbr = cpu.registers.get(Register::TTBR1_EL1, 0) & 0x0000_ffff_ffff_f000;
+        let mut rewrote = false;
         for &slot in slots {
             let host = HOST_FIXMAP_PTS[slot].load(Ordering::Relaxed) as u64;
             if host == 0 {
@@ -583,7 +584,22 @@ impl UefiHost {
                     continue;
                 }
                 let phys = arm & 0x0000_ffff_ffff_f000;
-                unsafe { core::ptr::write((host as *mut u64).add(i), phys | 0x7) };
+                let host_pte = unsafe { (host as *mut u64).add(i) };
+                let desired = phys | 0x7;
+                if unsafe { core::ptr::read_volatile(host_pte) } != desired {
+                    unsafe { core::ptr::write_volatile(host_pte, desired) };
+                    rewrote = true;
+                }
+            }
+        }
+        if rewrote {
+            // A rewritten x86 PTE is invisible until the translation is
+            // flushed. A CR3 reload is coarse but reliable inside a native
+            // chain, where no other safe flush point exists.
+            unsafe {
+                let cr3: u64;
+                core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack));
+                core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack));
             }
         }
     }
@@ -940,7 +956,13 @@ impl Host for UefiHost {
                 };
                 let base = crate::linux::pgtable_hook_base();
                 let page = base.wrapping_add((count as u64 % 16) * 4096);
-                let ok = self.write_ram(page, &[0u8; 4096]);
+                // The pool lives at RAM+0x3800000, well past the kernel's
+                // swapper/bm_p*/text tables near RAM+0x14..0x18 MiB.
+                let zeroes = [0u8; 4096];
+                let ok = self.write_ram(page, &zeroes);
+                let mut check = [0u8; 8];
+                let clean = self.read_ram(page, &mut check)
+                    && check.iter().all(|&byte| byte == 0);
                 cpu.state.x[0] = page;
                 self.log_pool_stage1(cpu, page);
                 self.discover_fixmap(cpu);
@@ -954,6 +976,8 @@ impl Host for UefiHost {
                 con.hex(page, 16);
                 con.puts(b" write=");
                 con.hex(ok as u64, 1);
+                con.puts(b" zero=");
+                con.hex(clean as u64, 1);
                 con.puts(b" ERET=");
                 con.hex(resumed as u64, 1);
                 con.puts(b"\r\n");
@@ -1013,13 +1037,60 @@ impl Host for UefiHost {
                     crate::thunks::slog_u64(cpu.state.x[8]);
                     crate::thunks::slog(b" pte=");
                     let index = (cpu.state.x[4] >> 12) & 0x1ff;
-                    let bm_pte = (0xffff_8000_817f_f000u64 - alias) + index * 8;
-                    let mut pte_word = [0u8; 8];
-                    crate::thunks::slog_u64(if self.read_ram(bm_pte, &mut pte_word) {
-                        u64::from_le_bytes(pte_word)
+                    // Read the PTE the guest sees through the fixmap window,
+                    // then the host x86 PTE we mirror for the same slot.
+                    let guest_pte = unsafe { core::ptr::read_volatile(cpu.state.x[4] as *const u64) };
+                    let host_pt = HOST_FIXMAP_PTS[0].load(Ordering::Relaxed) as u64;
+                    let host_pte = unsafe {
+                        core::ptr::read_volatile((host_pt.wrapping_add(index * 8)) as *const u64)
+                    };
+                    crate::thunks::slog_u64(guest_pte);
+                    crate::thunks::slog(b" host=");
+                    crate::thunks::slog_u64(host_pte);
+                    // Re-walk the guest's stage-1 fixmap table: the host may
+                    // be mirroring a table the kernel has since replaced.
+                    let mut table = cpu.registers.get(Register::TTBR1_EL1, 0)
+                        & 0x0000_ffff_ffff_f000;
+                    for shift in [39u32, 30, 21] {
+                        let mut word = [0u8; 8];
+                        if !self.read_ram(
+                            table.wrapping_add(((cpu.state.x[4] >> shift) & 0x1ff) * 8),
+                            &mut word,
+                        ) {
+                            break;
+                        }
+                        let descriptor = u64::from_le_bytes(word);
+                        if descriptor & 3 != 3 {
+                            break;
+                        }
+                        table = descriptor & 0x0000_ffff_ffff_f000;
+                    }
+                    let mut guest_word = [0u8; 8];
+                    crate::thunks::slog(b" walk=");
+                    crate::thunks::slog_u64(table);
+                    crate::thunks::slog(b" val=");
+                    let window = if self.read_ram(
+                        table.wrapping_add(index * 8),
+                        &mut guest_word,
+                    ) {
+                        u64::from_le_bytes(guest_word)
+                    } else {
+                        0
+                    };
+                    crate::thunks::slog_u64(window);
+                    let pte_phys = (window & 0x0000_ffff_ffff_f000)
+                        .wrapping_add(((cpu.state.x[5] >> 12) & 0x1ff) * 8);
+                    let mut old_word = [0u8; 8];
+                    crate::thunks::slog(b" old=");
+                    crate::thunks::slog_u64(if self.read_ram(pte_phys, &mut old_word) {
+                        u64::from_le_bytes(old_word)
                     } else {
                         0
                     });
+                    crate::thunks::slog(b" new=");
+                    crate::thunks::slog_u64(
+                        cpu.state.x[7].wrapping_add(cpu.state.x[5]) | cpu.state.x[8],
+                    );
                 }
                 crate::thunks::slog(b"\n");
             }
