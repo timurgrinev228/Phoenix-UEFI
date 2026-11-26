@@ -431,6 +431,35 @@ impl UefiHost {
     pub fn new(exec_base: usize, code_bytes: usize, tsc_hz: u64) -> Self {
         Self { exec_base, code_bytes, tsc_hz, cpu: core::ptr::null() }
     }
+
+    /// Walk the guest's TTBR1 table for the linear VA of a fallback page and
+    /// log each descriptor. A zero or non-table descriptor at any level means
+    /// the guest cannot reach the page through its own stage 1.
+    #[cfg(feature = "linux-boot")]
+    fn log_pool_stage1(&mut self, cpu: &stela_engine::machine::Cpu, phys: u64) {
+        use stela_engine::machine::Host as _;
+        let va = 0xffff_8000_0000_0000u64 | phys;
+        let mut table = cpu.registers.get(Register::TTBR1_EL1, 0) & 0x0000_ffff_ffff_f000;
+        crate::thunks::slog(b"PGMAP va=");
+        crate::thunks::slog_u64(va);
+        for &(shift, label) in &[(39u32, b"PGD"), (30, b"PUD"), (21, b"PMD")] {
+            let mut word = [0u8; 8];
+            if !self.read_ram(table.wrapping_add(((va >> shift) & 0x1ff) * 8), &mut word) {
+                crate::thunks::slog(b" unreadable\n");
+                return;
+            }
+            let entry = u64::from_le_bytes(word);
+            crate::thunks::slog(b" ");
+            crate::thunks::slog(label);
+            crate::thunks::slog(b"=");
+            crate::thunks::slog_u64(entry);
+            if entry & 3 != 3 {
+                break;
+            }
+            table = entry & 0x0000_ffff_ffff_f000;
+        }
+        crate::thunks::slog(b"\n");
+    }
 }
 
 impl Host for UefiHost {
@@ -675,39 +704,44 @@ impl Host for UefiHost {
             con.puts(b" gpc=0x");
             con.hex(gpc, 16);
             #[cfg(feature = "linux-boot")]
-            if class == 0x3c && iss == 0x800 && *return_address == 0xffff_8000_8003_b920 {
+            if class == 0x3c
+                && iss == 0x800
+                && matches!(
+                    *return_address,
+                    0xffff_8000_8003_b918
+                        | 0xffff_8000_8003_b920
+                        | 0xffff_8000_8003_b92c
+                )
+            {
                 use stela_engine::machine::Host as _;
-                static PATCHES: AtomicUsize = AtomicUsize::new(0);
-                let count = PATCHES.fetch_add(1, Ordering::Relaxed);
+                static PAGES: AtomicUsize = AtomicUsize::new(0);
+                let count = PAGES.fetch_add(1, Ordering::Relaxed);
                 let cpu = unsafe { &mut *(self.cpu as *mut stela_engine::machine::Cpu) };
-                let sp = cpu.state.sp;
-                let alloc = 0xffff_8000_8144_2dbcu64;
-                let resume = 0xffff_8000_8003_b418u64;
-                let mut bytes = [0u8; 8];
-                let old = if self.read_ram(sp + 104, &mut bytes) {
-                    u64::from_le_bytes(bytes)
-                } else { 0xdead };
-                let ok = self.write_ram(sp + 104, &alloc.to_le_bytes());
-                cpu.state.x[0] = alloc;
-                cpu.state.x[5] = alloc;
+                // Resume just after the indirect allocator call: the guest has
+                // already loaded the missing page into x0 on the normal path,
+                // so supplying it here needs no function pointer in [sp+104].
+                let resume = match *return_address {
+                    0xffff_8000_8003_b918 => 0xffff_8000_8003_b68c, // P4D
+                    0xffff_8000_8003_b92c => 0xffff_8000_8003_b57c, // PMD
+                    _ => 0xffff_8000_8003_b42c,                     // PUD
+                };
+                let base = crate::linux::pgtable_hook_base();
+                let page = base.wrapping_add((count as u64 % 16) * 4096);
+                let ok = self.write_ram(page, &[0u8; 4096]);
+                cpu.state.x[0] = page;
+                self.log_pool_stage1(cpu, page);
                 let old_elr = cpu.registers.get(Register::ELR_EL1, 0);
                 let resumed = cpu.host_resume_exception(resume).is_ok();
-                con.puts(b" ERET=");
-                con.hex(resumed as u64, 1);
-                con.puts(b"BRK-PATCH #");
+                con.puts(b"BRK-PAGE #");
                 con.u64dec(count as u64);
-                con.puts(b" slot=");
-                con.hex(sp + 104, 16);
-                con.puts(b" old=");
-                con.hex(old, 16);
-                con.puts(b" alloc=");
-                con.hex(alloc, 16);
+                con.puts(b" page=");
+                con.hex(page, 16);
                 con.puts(b" write=");
                 con.hex(ok as u64, 1);
+                con.puts(b" ERET=");
+                con.hex(resumed as u64, 1);
                 con.puts(b" old_elr=");
                 con.hex(old_elr, 16);
-                con.puts(b" pc=");
-                con.hex(cpu.pc, 16);
                 con.puts(b" elr=");
                 con.hex(cpu.registers.get(Register::ELR_EL1, 0), 16);
                 con.puts(b"\r\n");

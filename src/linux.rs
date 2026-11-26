@@ -27,6 +27,32 @@ const PLACEMENT_ALIGN: usize = 2 * 1024 * 1024;
 const STACK_SLACK: usize = 64 * 1024 * 1024;
 const MIN_RAM: usize = 256 * 1024 * 1024;
 
+/// The guest image is never modified on disk. This is the in-RAM address of
+/// `early_pgtable_alloc()` in the decompressed kernel: its prologue ends at
+/// +0x40, where the handoff shim replaces the memblock call.
+#[cfg(target_os = "uefi")]
+const EARLY_PGTABLE_ALLOC: u64 = 0x4144_2dfc;
+#[cfg(target_os = "uefi")]
+const PGTABLE_COUNTER: u64 = 0x4140_0040;
+#[cfg(target_os = "uefi")]
+const PGTABLE_POOL_PAGES: u64 = 16;
+/// Offset of the shim's pool inside the guest RAM window.
+#[cfg(target_os = "uefi")]
+const PGTABLE_SHIM_POOL_OFFSET: u64 = 0x0300_0000;
+/// Separate range for pages handed out directly by the BRK exception hook.
+#[cfg(target_os = "uefi")]
+const PGTABLE_HOOK_POOL_OFFSET: u64 = 0x0380_0000;
+#[cfg(target_os = "uefi")]
+static PGTABLE_HOOK_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Physical base of the BRK hook's zeroed page pool, published by
+/// `run_linux_image` so the fault hook can hand out pages from the same RAM
+/// window the high alias covers.
+#[cfg(target_os = "uefi")]
+pub fn pgtable_hook_base() -> u64 {
+    PGTABLE_HOOK_BASE.load(Ordering::Relaxed) as u64
+}
+
 /// Value published in `CNTFRQ_EL0`. The DTB timer node is aligned to it.
 const CNTFRQ_HZ: u64 = 1_000_000;
 /// Boot arguments the emulated machine cannot boot without.
@@ -991,14 +1017,12 @@ pub fn run_linux_image(
     let mut machine = Machine::new(cpu, host, devices, profile, target);
     let cpu_ptr: *const Cpu = &machine.cpu;
     machine.host.cpu = cpu_ptr;
-    #[cfg(target_os = "uefi")]
-    #[cfg(target_os = "uefi")]
-    machine.set_breakpoints(&[SENTINEL_PC]);
-    #[cfg(not(target_os = "uefi"))]
-    // Handoff shim: replace the body of early_pgtable_alloc after its
-    // prologue with a small allocator that returns distinct zeroed pages
-    // from a reserved pool (0x43000000 + n*4096).
-    #[cfg(target_os = "uefi")]
+    // Handoff allocator. `create_mapping_noalloc()` calls the mapping walker
+    // with a NULL `pgtable_alloc`, so the kernel's own allocator can never
+    // supply a table page there. Replace the body of `early_pgtable_alloc()`
+    // after its stack-protector prologue with a tiny allocator that returns
+    // distinct zeroed pages from a pool inside the guest RAM window already
+    // covered by the high-linear alias.
     {
         use stela_engine::machine::Host as _;
         const SHIM: &[u8] = &[
@@ -1012,16 +1036,24 @@ pub fn run_linux_image(
             0x1f, 0x20, 0x03, 0xd5, 0x1f, 0x20, 0x03, 0xd5,
             0x40, 0x00, 0x40, 0x41, 0x00, 0x00, 0x00, 0x00,
         ];
-        machine.host.write_ram(0x4144_2dfc, SHIM);
-        let mut q = [0u8; 8];
-        machine.host.write_ram(0x4140_0040, &q);
+        machine.host.write_ram(EARLY_PGTABLE_ALLOC, SHIM);
+        let zeroes = [0u8; 8];
+        machine.host.write_ram(PGTABLE_COUNTER, &zeroes);
+
+        let shim_pool = boot.ram_base.wrapping_add(PGTABLE_SHIM_POOL_OFFSET);
+        let hook_pool = boot.ram_base.wrapping_add(PGTABLE_HOOK_POOL_OFFSET);
+        PGTABLE_HOOK_BASE.store(hook_pool as usize, Ordering::Relaxed);
         let zeroes = [0u8; 4096];
-        for n in 0..16u64 {
-            machine.host.write_ram(0x4300_0000 + n * 4096, &zeroes);
+        for n in 0..PGTABLE_POOL_PAGES {
+            machine.host.write_ram(shim_pool.wrapping_add(n * 4096), &zeroes);
+            machine.host.write_ram(hook_pool.wrapping_add(n * 4096), &zeroes);
         }
+        con.puts(b"LINUX pgtable pools shim=");
+        con.hex(shim_pool, 16);
+        con.puts(b" hook=");
+        con.hex(hook_pool, 16);
+        con.puts(b"\r\n");
     }
-    machine.set_breakpoints(&[SENTINEL_PC]);
-    #[cfg(not(target_os = "uefi"))]
     machine.set_breakpoints(&[SENTINEL_PC]);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
