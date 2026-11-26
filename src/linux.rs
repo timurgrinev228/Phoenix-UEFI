@@ -27,6 +27,15 @@ const PLACEMENT_ALIGN: usize = 2 * 1024 * 1024;
 const STACK_SLACK: usize = 64 * 1024 * 1024;
 const MIN_RAM: usize = 256 * 1024 * 1024;
 
+/// Value published in `CNTFRQ_EL0`. The DTB timer node is aligned to it.
+const CNTFRQ_HZ: u64 = 1_000_000;
+/// Boot arguments the emulated machine cannot boot without.
+const REQUIRED_BOOTARGS: &[&[u8]] = &[
+    b"console=ttyAMA0,115200",
+    b"loglevel=4",
+    b"nosmp",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinuxError {
     TooShort,
@@ -112,19 +121,16 @@ pub fn load_linux_image_detailed(
     } else {
         None
     };
-    let patched = match (initramfs, initrd_addr) {
-        (Some(initrd), Some(address)) => fdt_patch_initrd(
-            dtb,
-            address,
-            address.wrapping_add(initrd.len() as u64),
-        )?,
-        _ => {
-            let info = fdt_info(dtb)?;
-            dtb.get(..info.total)
-                .ok_or(LinuxError::DtbTruncated)?
-                .to_vec()
-        }
-    };
+    let initrd = initrd_addr
+        .map(|address| (address, address.wrapping_add(initrd_len as u64)));
+    let patched = fdt_patch(
+        dtb,
+        FdtPatchOptions {
+            ram_base: base,
+            ram_size,
+            initrd,
+        },
+    )?;
 
     unsafe {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), image_addr as *mut u8, bytes.len());
@@ -383,61 +389,470 @@ fn find_chosen(dtb: &[u8], info: &FdtInfo) -> Result<ChosenInfo, LinuxError> {
     })
 }
 
-fn fdt_patch_initrd(dtb: &[u8], start: u64, end: u64) -> Result<Vec<u8>, LinuxError> {
-    let info = fdt_info(dtb)?;
-    let chosen = find_chosen(dtb, &info)?;
-    let mut out = dtb[..info.total].to_vec();
+/// In-memory FDT fixups. All edits are applied to a fresh byte vector; the
+/// staged DTB is never mutated in place, so a rejected patch leaves the
+/// caller's buffer intact.
+#[derive(Clone, Copy)]
+pub(crate) struct FdtPatchOptions {
+    pub ram_base: u64,
+    pub ram_size: usize,
+    pub initrd: Option<(u64, u64)>,
+}
 
-    if let (Some(start_at), Some(end_at)) = (chosen.start_prop, chosen.end_prop) {
-        if start_at + 8 > info.total || end_at + 8 > info.total {
-            return Err(LinuxError::DtbBadProperty);
+impl Default for FdtPatchOptions {
+    fn default() -> Self {
+        Self {
+            ram_base: 0,
+            ram_size: 0,
+            initrd: None,
         }
-        put_be64(&mut out, start_at, start);
-        put_be64(&mut out, end_at, end);
-        return Ok(out);
     }
-    if chosen.start_prop.is_some() || chosen.end_prop.is_some() {
+}
+
+/// Legacy entry point kept for the original initrd-only call sites.
+fn fdt_patch_initrd(dtb: &[u8], start: u64, end: u64) -> Result<Vec<u8>, LinuxError> {
+    fdt_patch(
+        dtb,
+        FdtPatchOptions {
+            initrd: Some((start, end)),
+            ..FdtPatchOptions::default()
+        },
+    )
+}
+
+#[derive(Clone)]
+struct FdtNodeInfo {
+    path: Vec<u8>,
+    end_at: usize,
+}
+
+#[derive(Clone)]
+struct FdtPropInfo {
+    node: Vec<u8>,
+    name: Vec<u8>,
+    nameoff: u32,
+    token_at: usize,
+    data: usize,
+    len: usize,
+}
+
+struct FdtScan {
+    nodes: Vec<FdtNodeInfo>,
+    props: Vec<FdtPropInfo>,
+}
+
+/// Walk the whole structure block, recording every node path and property.
+/// Every offset is bounds-checked against the declared structure size, so a
+/// malformed DTB is rejected before any edit is built.
+fn scan_fdt(dtb: &[u8], info: &FdtInfo) -> Result<FdtScan, LinuxError> {
+    let end = info
+        .struct_off
+        .checked_add(info.struct_size)
+        .ok_or(LinuxError::DtbBadHeader)?;
+    let mut cursor = info.struct_off;
+    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut nodes = Vec::new();
+    let mut props = Vec::new();
+
+    loop {
+        if cursor > end.saturating_sub(4) {
+            return Err(LinuxError::DtbBadToken);
+        }
+        match be32(dtb, cursor)? {
+            FDT_BEGIN_NODE => {
+                let mut name_end = cursor + 4;
+                while name_end < end && dtb[name_end] != 0 {
+                    name_end += 1;
+                }
+                if name_end >= end {
+                    return Err(LinuxError::DtbTruncated);
+                }
+                let name = &dtb[cursor + 4..name_end];
+                let path = match stack.last() {
+                    None => {
+                        let mut path = Vec::with_capacity(name.len() + 1);
+                        path.push(b'/');
+                        path.extend_from_slice(name);
+                        path
+                    }
+                    Some(parent) => {
+                        let mut path = parent.clone();
+                        if path.last() != Some(&b'/') {
+                            path.push(b'/');
+                        }
+                        path.extend_from_slice(name);
+                        path
+                    }
+                };
+                stack.push(path);
+                cursor = align_up(name_end + 1, 4);
+            }
+            FDT_END_NODE => {
+                let path = stack.pop().ok_or(LinuxError::DtbBadToken)?;
+                nodes.push(FdtNodeInfo {
+                    path,
+                    end_at: cursor,
+                });
+                cursor += 4;
+            }
+            FDT_PROP => {
+                if cursor + 12 > end {
+                    return Err(LinuxError::DtbTruncated);
+                }
+                let len = be32(dtb, cursor + 4)? as usize;
+                let nameoff = be32(dtb, cursor + 8)?;
+                let data = cursor + 12;
+                let next = align_up(data.saturating_add(len), 4);
+                if next > end {
+                    return Err(LinuxError::DtbTruncated);
+                }
+                let name = fdt_name(dtb, info, nameoff)?.to_vec();
+                let node = stack.last().cloned().ok_or(LinuxError::DtbBadToken)?;
+                props.push(FdtPropInfo {
+                    node,
+                    name,
+                    nameoff,
+                    token_at: cursor,
+                    data,
+                    len,
+                });
+                cursor = next;
+            }
+            FDT_NOP => cursor += 4,
+            FDT_END => break,
+            _ => return Err(LinuxError::DtbBadToken),
+        }
+        if cursor > end {
+            return Err(LinuxError::DtbBadToken);
+        }
+    }
+    if !stack.is_empty() {
+        return Err(LinuxError::DtbBadToken);
+    }
+    Ok(FdtScan { nodes, props })
+}
+
+fn find_prop<'a>(scan: &'a FdtScan, node: &[u8], name: &[u8]) -> Option<&'a FdtPropInfo> {
+    scan.props
+        .iter()
+        .find(|prop| prop.node.as_slice() == node && prop.name.as_slice() == name)
+}
+
+fn has_node(scan: &FdtScan, path: &[u8]) -> bool {
+    scan.nodes.iter().any(|node| node.path.as_slice() == path)
+}
+
+/// The property-name block with names interned on demand. Names already
+/// present in the original DTB are reused; new ones are appended once.
+struct StringTable<'a> {
+    original: &'a [u8],
+    added: Vec<u8>,
+}
+
+impl<'a> StringTable<'a> {
+    fn new(original: &'a [u8]) -> Self {
+        Self {
+            original,
+            added: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, name: &[u8]) -> Result<u32, LinuxError> {
+        for (base, bytes) in [
+            (0usize, self.original),
+            (self.original.len(), self.added.as_slice()),
+        ] {
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let end = bytes[offset..]
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .ok_or(LinuxError::DtbBadHeader)?
+                    + offset;
+                if &bytes[offset..end] == name {
+                    return checked_u32((base + offset) as i64);
+                }
+                offset = end + 1;
+            }
+        }
+        let offset = checked_u32((self.original.len() + self.added.len()) as i64)? as usize;
+        self.added.extend_from_slice(name);
+        self.added.push(0);
+        Ok(offset as u32)
+    }
+}
+
+struct FdtEdit {
+    offset: usize,
+    old_len: usize,
+    new: Vec<u8>,
+}
+
+struct FdtEditor<'a> {
+    dtb: &'a [u8],
+    info: FdtInfo,
+    scan: FdtScan,
+    edits: Vec<FdtEdit>,
+}
+
+impl<'a> FdtEditor<'a> {
+    fn new(dtb: &'a [u8], info: FdtInfo, scan: FdtScan) -> Self {
+        Self {
+            dtb,
+            info,
+            scan,
+            edits: Vec::new(),
+        }
+    }
+
+    /// Replace a whole property, including its length field, correcting the
+    /// length when the old value had the wrong width.
+    fn replace_prop(&mut self, prop: &FdtPropInfo, value: &[u8]) -> Result<(), LinuxError> {
+        let bytes = prop_bytes(prop.nameoff, value)?;
+        let old_len = 12 + align_up(prop.len, 4);
+        self.edits.push(FdtEdit {
+            offset: prop.token_at,
+            old_len,
+            new: bytes,
+        });
+        Ok(())
+    }
+
+    /// Append a property just before its node's `FDT_END_NODE` token. Multiple
+    /// insertions at the same node are merged into a single edit.
+    fn insert_prop(
+        &mut self,
+        node: &[u8],
+        name: &[u8],
+        value: &[u8],
+        strings: &mut StringTable,
+    ) -> Result<(), LinuxError> {
+        let offset = self
+            .scan
+            .nodes
+            .iter()
+            .find(|entry| entry.path.as_slice() == node)
+            .map(|entry| entry.end_at)
+            .ok_or(LinuxError::DtbMissingChosen)?;
+        let bytes = prop_bytes(strings.intern(name)?, value)?;
+        if let Some(edit) = self
+            .edits
+            .iter_mut()
+            .find(|edit| edit.offset == offset && edit.old_len == 0)
+        {
+            edit.new.extend_from_slice(&bytes);
+        } else {
+            self.edits.push(FdtEdit {
+                offset,
+                old_len: 0,
+                new: bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Apply every edit in structure order and rewrite the header sizes.
+    fn finish(self, strings: &StringTable<'_>) -> Result<Vec<u8>, LinuxError> {
+        let mut edits = self.edits;
+        edits.sort_by_key(|edit| edit.offset);
+        let src = &self.dtb[..self.info.total];
+        let mut out = Vec::with_capacity(src.len());
+        let mut original = 0usize;
+        let mut struct_delta = 0i64;
+
+        for edit in &edits {
+            if edit.offset < original || edit.offset + edit.old_len > src.len() {
+                return Err(LinuxError::DtbBadHeader);
+            }
+            out.extend_from_slice(&src[original..edit.offset]);
+            out.extend_from_slice(&edit.new);
+            struct_delta += edit.new.len() as i64 - edit.old_len as i64;
+            original = edit.offset + edit.old_len;
+        }
+        out.extend_from_slice(&src[original..]);
+
+        let strings_at = usize::try_from(
+            self.info.strings_off as i64 + self.info.strings_size as i64 + struct_delta,
+        )
+        .map_err(|_| LinuxError::DtbBadHeader)?;
+        if strings_at > out.len() {
+            return Err(LinuxError::DtbBadHeader);
+        }
+        let mut final_dtb = Vec::with_capacity(out.len() + strings.added.len());
+        final_dtb.extend_from_slice(&out[..strings_at]);
+        final_dtb.extend_from_slice(&strings.added);
+        final_dtb.extend_from_slice(&out[strings_at..]);
+
+        let strings_delta = strings.added.len() as i64;
+        let total = checked_u32(final_dtb.len() as i64)?;
+        put_be32(&mut final_dtb, 4, total);
+        put_be32(
+            &mut final_dtb,
+            12,
+            checked_u32(self.info.strings_off as i64 + struct_delta)?,
+        );
+        if self.info.version >= 17 {
+            put_be32(
+                &mut final_dtb,
+                32,
+                checked_u32(self.info.strings_size as i64 + strings_delta)?,
+            );
+            put_be32(
+                &mut final_dtb,
+                36,
+                checked_u32(self.info.struct_size as i64 + struct_delta)?,
+            );
+        }
+        Ok(final_dtb)
+    }
+}
+
+fn checked_u32(value: i64) -> Result<u32, LinuxError> {
+    if value < 0 || value > u32::MAX as i64 {
+        Err(LinuxError::DtbBadHeader)
+    } else {
+        Ok(value as u32)
+    }
+}
+
+fn prop_bytes(nameoff: u32, value: &[u8]) -> Result<Vec<u8>, LinuxError> {
+    let len = checked_u32(value.len() as i64)?;
+    let mut bytes = Vec::with_capacity(12 + align_up(value.len(), 4));
+    bytes.extend_from_slice(&FDT_PROP.to_be_bytes());
+    bytes.extend_from_slice(&len.to_be_bytes());
+    bytes.extend_from_slice(&nameoff.to_be_bytes());
+    bytes.extend_from_slice(value);
+    bytes.resize(12 + align_up(value.len(), 4), 0);
+    Ok(bytes)
+}
+
+fn patch_initrd(
+    editor: &mut FdtEditor<'_>,
+    strings: &mut StringTable<'_>,
+    start: u64,
+    end: u64,
+) -> Result<(), LinuxError> {
+    if start >= end {
         return Err(LinuxError::DtbBadProperty);
     }
-
-    const NAME_START: &[u8] = b"linux,initrd-start\0";
-    const NAME_END: &[u8] = b"linux,initrd-end\0";
-    let name0_off = info.strings_size as u32;
-    let name1_off = info.strings_size as u32 + NAME_START.len() as u32;
-    let prop_bytes = 12 + 8;
-    let insert_len = prop_bytes * 2;
-    let new_total = info.total + insert_len + NAME_START.len() + NAME_END.len();
-    let mut grown = alloc::vec![0u8; new_total];
-    grown[..chosen.insert_at].copy_from_slice(&dtb[..chosen.insert_at]);
-    grown[chosen.insert_at + insert_len..info.total + insert_len]
-        .copy_from_slice(&dtb[chosen.insert_at..info.total]);
-
-    let mut cursor = chosen.insert_at;
-    put_be32(&mut grown, cursor, FDT_PROP);
-    put_be32(&mut grown, cursor + 4, 8);
-    put_be32(&mut grown, cursor + 8, name0_off);
-    put_be64(&mut grown, cursor + 12, start);
-    cursor += prop_bytes;
-    put_be32(&mut grown, cursor, FDT_PROP);
-    put_be32(&mut grown, cursor + 4, 8);
-    put_be32(&mut grown, cursor + 8, name1_off);
-    put_be64(&mut grown, cursor + 12, end);
-
-    let strings_end = info.strings_off + info.strings_size + insert_len;
-    grown[strings_end..strings_end + NAME_START.len()].copy_from_slice(NAME_START);
-    grown[strings_end + NAME_START.len()..].copy_from_slice(NAME_END);
-
-    put_be32(&mut grown, 4, new_total as u32);
-    put_be32(&mut grown, 12, (info.strings_off + insert_len) as u32);
-    if info.version >= 17 {
-        put_be32(
-            &mut grown,
-            32,
-            (info.strings_size + NAME_START.len() + NAME_END.len()) as u32,
-        );
-        put_be32(&mut grown, 36, (info.struct_size + insert_len) as u32);
+    const CHOSEN: &[u8] = b"/chosen";
+    let start_prop = find_prop(&editor.scan, CHOSEN, b"linux,initrd-start").cloned();
+    let end_prop = find_prop(&editor.scan, CHOSEN, b"linux,initrd-end").cloned();
+    match (start_prop, end_prop) {
+        (Some(start_at), Some(end_at)) => {
+            editor.replace_prop(&start_at, &start.to_be_bytes())?;
+            editor.replace_prop(&end_at, &end.to_be_bytes())?;
+        }
+        (None, None) => {
+            editor.insert_prop(CHOSEN, b"linux,initrd-start", &start.to_be_bytes(), strings)?;
+            editor.insert_prop(CHOSEN, b"linux,initrd-end", &end.to_be_bytes(), strings)?;
+        }
+        _ => return Err(LinuxError::DtbBadProperty),
     }
-    Ok(grown)
+    Ok(())
+}
+
+fn patch_memory(editor: &mut FdtEditor<'_>, base: u64, size: usize) -> Result<(), LinuxError> {
+    if size == 0 {
+        return Ok(());
+    }
+    let node = editor
+        .scan
+        .nodes
+        .iter()
+        .find(|node| node.path.as_slice() == &b"/memory@40000000"[..])
+        .or_else(|| {
+            editor
+                .scan
+                .nodes
+                .iter()
+                .find(|node| node.path.starts_with(b"/memory@"))
+        })
+        .cloned();
+    let Some(node) = node else {
+        return Ok(());
+    };
+    let Some(reg) = find_prop(&editor.scan, &node.path, b"reg").cloned() else {
+        return Ok(());
+    };
+    // The shipped DTB uses two address cells and two size cells. Other
+    // layouts are left alone rather than guessed at.
+    if reg.len < 16 {
+        return Ok(());
+    }
+    let mut value = [0u8; 16];
+    value[0..4].copy_from_slice(&((base >> 32) as u32).to_be_bytes());
+    value[4..8].copy_from_slice(&(base as u32).to_be_bytes());
+    value[8..12].copy_from_slice(&((size >> 32) as u32).to_be_bytes());
+    value[12..16].copy_from_slice(&(size as u32).to_be_bytes());
+    editor.replace_prop(&reg, &value)
+}
+
+fn patch_timer(editor: &mut FdtEditor<'_>, strings: &mut StringTable<'_>) -> Result<(), LinuxError> {
+    const TIMER: &[u8] = b"/timer";
+    if !has_node(&editor.scan, TIMER) {
+        return Ok(());
+    }
+    let value = CNTFRQ_HZ.to_be_bytes();
+    match find_prop(&editor.scan, TIMER, b"clock-frequency").cloned() {
+        Some(prop) => editor.replace_prop(&prop, &value)?,
+        None => editor.insert_prop(TIMER, b"clock-frequency", &value, strings)?,
+    }
+    Ok(())
+}
+
+fn append_required_args(args: &mut Vec<u8>) {
+    for required in REQUIRED_BOOTARGS {
+        if args.split(|&byte| byte == b' ').any(|word| word == *required) {
+            continue;
+        }
+        if !args.is_empty() {
+            args.push(b' ');
+        }
+        args.extend_from_slice(required);
+    }
+}
+
+fn patch_bootargs(
+    editor: &mut FdtEditor<'_>,
+    strings: &mut StringTable<'_>,
+) -> Result<(), LinuxError> {
+    const CHOSEN: &[u8] = b"/chosen";
+    if let Some(prop) = find_prop(&editor.scan, CHOSEN, b"bootargs").cloned() {
+        let data = editor
+            .dtb
+            .get(prop.data..prop.data + prop.len)
+            .ok_or(LinuxError::DtbBadProperty)?;
+        // The NUL search is bounded by the declared property length; a
+        // missing terminator means the whole value is the string.
+        let end = data.iter().position(|&byte| byte == 0).unwrap_or(data.len());
+        let mut args = data[..end].to_vec();
+        append_required_args(&mut args);
+        args.push(0);
+        editor.replace_prop(&prop, &args)
+    } else if has_node(&editor.scan, CHOSEN) {
+        let mut args = Vec::new();
+        append_required_args(&mut args);
+        args.push(0);
+        editor.insert_prop(CHOSEN, b"bootargs", &args, strings)
+    } else {
+        Ok(())
+    }
+}
+
+/// Apply all DTB fixups needed by the guest before it sees the blob.
+pub(crate) fn fdt_patch(dtb: &[u8], options: FdtPatchOptions) -> Result<Vec<u8>, LinuxError> {
+    let info = fdt_info(dtb)?;
+    let scan = scan_fdt(dtb, &info)?;
+    let mut strings = StringTable::new(&dtb[info.strings_off..info.strings_off + info.strings_size]);
+    let mut editor = FdtEditor::new(dtb, info, scan);
+    if let Some((start, end)) = options.initrd {
+        patch_initrd(&mut editor, &mut strings, start, end)?;
+    }
+    patch_memory(&mut editor, options.ram_base, options.ram_size)?;
+    patch_timer(&mut editor, &mut strings)?;
+    patch_bootargs(&mut editor, &mut strings)?;
+    editor.finish(&strings)
 }
 
 #[cfg(target_os = "uefi")]
@@ -558,7 +973,7 @@ pub fn run_linux_image(
         .wrapping_add(boot.ram_size as u64)
         .wrapping_sub(16);
     cpu.pstate.daif = 0; // unmask D/A/I/F from the first instruction
-    cpu.registers.set(Register::CNTFRQ_EL0, 0, 1_000_000);
+    cpu.registers.set(Register::CNTFRQ_EL0, 0, CNTFRQ_HZ);
     cpu.registers.set(Register::CNTHCTL_EL2, 0, 0b11);
     cpu.registers.set(Register::HCR_EL2, 0, 0);
     cpu.registers.set(Register::MPIDR_EL1, 0, 0);
@@ -1087,10 +1502,16 @@ pub fn boot_from_loaded_kernel(
     };
     let Some((dtb_addr, dtb_capacity)) = stage(dtb, 4096) else { return FAIL };
     let Some((initrd_addr, _)) = stage(initrd, 0) else { return FAIL };
-    let patched = match fdt_patch_initrd(
+    let patched = match fdt_patch(
         dtb,
-        initrd_addr,
-        initrd_addr.wrapping_add(initrd.len() as u64),
+        FdtPatchOptions {
+            ram_base: RAM_BASE,
+            ram_size: RAM_SIZE,
+            initrd: Some((
+                initrd_addr,
+                initrd_addr.wrapping_add(initrd.len() as u64),
+            )),
+        },
     ) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1249,5 +1670,273 @@ mod tests {
         assert_eq!(boot.dtb, boot.ram_base + 0x20_0000);
         assert_eq!(boot.initramfs.unwrap().1, initrd.len());
         assert!(boot.ram_size >= MIN_RAM);
+    }
+
+    fn be_cells(values: &[u32]) -> Vec<u8> {
+        let mut cells = Vec::with_capacity(values.len() * 4);
+        for value in values {
+            cells.extend_from_slice(&value.to_be_bytes());
+        }
+        cells
+    }
+
+    fn canonical_args() -> Vec<u8> {
+        let mut args = Vec::new();
+        for required in REQUIRED_BOOTARGS {
+            if !args.is_empty() {
+                args.push(b' ');
+            }
+            args.extend_from_slice(required);
+        }
+        args
+    }
+
+    /// Minimal DTB writer used to feed the patcher realistic trees without a
+    /// device-tree compiler.
+    struct TestDtb {
+        structure: Vec<u8>,
+        strings: Vec<u8>,
+    }
+
+    impl TestDtb {
+        fn new() -> Self {
+            Self {
+                structure: Vec::new(),
+                strings: Vec::new(),
+            }
+        }
+
+        fn nameoff(&mut self, name: &[u8]) -> u32 {
+            let mut offset = 0usize;
+            while offset < self.strings.len() {
+                let end = self.strings[offset..]
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .unwrap()
+                    + offset;
+                if &self.strings[offset..end] == name {
+                    return offset as u32;
+                }
+                offset = end + 1;
+            }
+            let offset = self.strings.len() as u32;
+            self.strings.extend_from_slice(name);
+            self.strings.push(0);
+            offset
+        }
+
+        fn begin_node(&mut self, name: &[u8]) {
+            self.structure
+                .extend_from_slice(&FDT_BEGIN_NODE.to_be_bytes());
+            self.structure.extend_from_slice(name);
+            self.structure.push(0);
+            while self.structure.len() % 4 != 0 {
+                self.structure.push(0);
+            }
+        }
+
+        fn end_node(&mut self) {
+            self.structure.extend_from_slice(&FDT_END_NODE.to_be_bytes());
+        }
+
+        fn prop(&mut self, name: &[u8], value: &[u8]) {
+            let nameoff = self.nameoff(name);
+            self.structure.extend_from_slice(&FDT_PROP.to_be_bytes());
+            self.structure
+                .extend_from_slice(&(value.len() as u32).to_be_bytes());
+            self.structure.extend_from_slice(&nameoff.to_be_bytes());
+            self.structure.extend_from_slice(value);
+            while self.structure.len() % 4 != 0 {
+                self.structure.push(0);
+            }
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.structure.extend_from_slice(&FDT_END.to_be_bytes());
+            let struct_off = 0x48usize;
+            let strings_off = struct_off + self.structure.len();
+            let total = strings_off + self.strings.len();
+            let mut dtb = alloc::vec![0u8; total];
+            put_be32(&mut dtb, 0, FDT_MAGIC);
+            put_be32(&mut dtb, 4, total as u32);
+            put_be32(&mut dtb, 8, struct_off as u32);
+            put_be32(&mut dtb, 12, strings_off as u32);
+            put_be32(&mut dtb, 16, 0x38);
+            put_be32(&mut dtb, 20, 17);
+            put_be32(&mut dtb, 24, 16);
+            put_be32(&mut dtb, 28, 0);
+            put_be32(&mut dtb, 32, self.strings.len() as u32);
+            put_be32(&mut dtb, 36, self.structure.len() as u32);
+            dtb[struct_off..strings_off].copy_from_slice(&self.structure);
+            dtb[strings_off..].copy_from_slice(&self.strings);
+            dtb
+        }
+    }
+
+    fn realistic_dtb() -> Vec<u8> {
+        let mut dtb = TestDtb::new();
+        dtb.begin_node(b"");
+        dtb.prop(b"#address-cells", &be_cells(&[2]));
+        dtb.prop(b"#size-cells", &be_cells(&[2]));
+        dtb.begin_node(b"chosen");
+        dtb.prop(b"bootargs", b"console=ttyAMA0,115200\0");
+        dtb.prop(b"stdout-path", b"/serial@9000000\0");
+        dtb.end_node();
+        dtb.begin_node(b"memory@40000000");
+        dtb.prop(b"device_type", b"memory\0");
+        dtb.prop(b"reg", &be_cells(&[0, 0x4000_0000, 0, 0x1000]));
+        dtb.end_node();
+        dtb.begin_node(b"timer");
+        dtb.prop(b"clock-frequency", &24_000_000u32.to_be_bytes());
+        dtb.end_node();
+        dtb.end_node();
+        dtb.finish()
+    }
+
+    fn prop_value<'a>(dtb: &'a [u8], prop: &FdtPropInfo) -> &'a [u8] {
+        &dtb[prop.data..prop.data + prop.len]
+    }
+
+    #[test]
+    fn fdt_patch_fixes_memory_timer_bootargs_and_initrd() {
+        let dtb = realistic_dtb();
+        let options = FdtPatchOptions {
+            ram_base: 0x4000_0000,
+            ram_size: 0x1000_0000,
+            initrd: Some((0x4100_0000, 0x4110_0000)),
+        };
+        let patched = fdt_patch(&dtb, options).unwrap();
+        let info = fdt_info(&patched).unwrap();
+        let scan = scan_fdt(&patched, &info).unwrap();
+        assert_eq!(be32(&patched, 4).unwrap() as usize, patched.len());
+        assert_eq!(info.total, patched.len());
+
+        let reg = find_prop(&scan, b"/memory@40000000", b"reg").unwrap();
+        assert_eq!(reg.len, 16);
+        assert_eq!(
+            prop_value(&patched, reg),
+            be_cells(&[0, 0x4000_0000, 0, 0x1000_0000])
+        );
+
+        let timer = find_prop(&scan, b"/timer", b"clock-frequency").unwrap();
+        assert_eq!(prop_value(&patched, timer), CNTFRQ_HZ.to_be_bytes());
+
+        let bootargs = find_prop(&scan, b"/chosen", b"bootargs").unwrap();
+        let mut expected = canonical_args();
+        expected.push(0);
+        assert_eq!(prop_value(&patched, bootargs), expected);
+
+        let start = find_prop(&scan, b"/chosen", b"linux,initrd-start").unwrap();
+        let end = find_prop(&scan, b"/chosen", b"linux,initrd-end").unwrap();
+        assert_eq!(prop_value(&patched, start), 0x4100_0000u64.to_be_bytes());
+        assert_eq!(prop_value(&patched, end), 0x4110_0000u64.to_be_bytes());
+
+        // Unrelated properties survive the rebuild and a second pass is a no-op.
+        assert!(find_prop(&scan, b"/chosen", b"stdout-path").is_some());
+        assert_eq!(fdt_patch(&patched, options).unwrap(), patched);
+    }
+
+    #[test]
+    fn fdt_patch_inserts_missing_properties() {
+        let mut builder = TestDtb::new();
+        builder.begin_node(b"");
+        builder.begin_node(b"chosen");
+        builder.end_node();
+        builder.begin_node(b"timer");
+        builder.end_node();
+        builder.begin_node(b"memory@40000000");
+        builder.prop(b"reg", &be_cells(&[0, 0x4000_0000, 0, 0x1000]));
+        builder.end_node();
+        builder.end_node();
+
+        let patched = fdt_patch(
+            &builder.finish(),
+            FdtPatchOptions {
+                ram_base: 0x4000_0000,
+                ram_size: 0x0800_0000,
+                initrd: None,
+            },
+        )
+        .unwrap();
+        let info = fdt_info(&patched).unwrap();
+        let scan = scan_fdt(&patched, &info).unwrap();
+        let mut expected = canonical_args();
+        expected.push(0);
+        assert_eq!(
+            prop_value(&patched, find_prop(&scan, b"/chosen", b"bootargs").unwrap()),
+            expected
+        );
+        assert_eq!(
+            prop_value(
+                &patched,
+                find_prop(&scan, b"/timer", b"clock-frequency").unwrap()
+            ),
+            CNTFRQ_HZ.to_be_bytes()
+        );
+        let reg = find_prop(&scan, b"/memory@40000000", b"reg").unwrap();
+        assert_eq!(
+            prop_value(&patched, reg),
+            be_cells(&[0, 0x4000_0000, 0, 0x0800_0000])
+        );
+        assert_eq!(be32(&patched, 4).unwrap() as usize, patched.len());
+    }
+
+    #[test]
+    fn fdt_patch_bootargs_bounded_nul_search() {
+        let mut builder = TestDtb::new();
+        builder.begin_node(b"");
+        builder.begin_node(b"chosen");
+        // Exactly 40 bytes with no terminator inside the property: the
+        // bounded search must stop at the property boundary.
+        builder.prop(
+            b"bootargs",
+            b"console=ttyAMA0,115200 loglevel=4 nosmp ",
+        );
+        builder.prop(b"stdout-path", b"/serial@9000000\0");
+        builder.end_node();
+        builder.end_node();
+
+        let patched = fdt_patch(&builder.finish(), FdtPatchOptions::default()).unwrap();
+        let info = fdt_info(&patched).unwrap();
+        let scan = scan_fdt(&patched, &info).unwrap();
+        let mut expected = canonical_args();
+        expected.push(b' ');
+        expected.push(0);
+        assert_eq!(
+            prop_value(&patched, find_prop(&scan, b"/chosen", b"bootargs").unwrap()),
+            expected
+        );
+        assert!(find_prop(&scan, b"/chosen", b"stdout-path").is_some());
+    }
+
+    #[test]
+    fn fdt_patch_bootargs_stops_at_first_nul() {
+        let mut builder = TestDtb::new();
+        builder.begin_node(b"");
+        builder.begin_node(b"chosen");
+        builder.prop(
+            b"bootargs",
+            b"console=ttyAMA0,115200\0trailing-garbage",
+        );
+        builder.end_node();
+        builder.end_node();
+
+        let patched = fdt_patch(&builder.finish(), FdtPatchOptions::default()).unwrap();
+        let info = fdt_info(&patched).unwrap();
+        let scan = scan_fdt(&patched, &info).unwrap();
+        let mut expected = canonical_args();
+        expected.push(0);
+        assert_eq!(
+            prop_value(&patched, find_prop(&scan, b"/chosen", b"bootargs").unwrap()),
+            expected
+        );
+    }
+
+    #[test]
+    fn fdt_patch_rejects_truncated_structure() {
+        let mut dtb = realistic_dtb();
+        let info = fdt_info(&dtb).unwrap();
+        put_be32(&mut dtb, 36, (info.struct_size - 4) as u32);
+        assert!(fdt_patch(&dtb, FdtPatchOptions::default()).is_err());
     }
 }
