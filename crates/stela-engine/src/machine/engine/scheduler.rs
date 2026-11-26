@@ -34,6 +34,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             }
         }
         let offset = registers::count_alias_offset(&self.cpu);
+        self.clock.advance(|| self.host.counter());
         self.mirrors.refresh_count(offset);
     }
 

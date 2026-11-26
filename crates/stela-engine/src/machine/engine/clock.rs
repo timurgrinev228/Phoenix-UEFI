@@ -1399,6 +1399,13 @@ impl Clock {
         };
     }
 
+    /// Advance the last published guest count from the host counter without
+    /// rebasing the native reader.
+    pub(super) fn advance(&mut self, counter: impl Counter) {
+        let value = self.read(counter);
+        self.count.last = value.max(self.count.last);
+    }
+
     /// The last count read.
     pub(super) fn last(&self) -> u64 {
         self.count.last
