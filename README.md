@@ -48,6 +48,8 @@ vendored crates.
 - **rEFInd 0.14.2 ARM64 boots graphically** in QEMU/OVMF with real icons,
   full tool row, and working Esc refresh. Screenshot: `docs/refind-main.png`,
   `docs/refind-about.png`; video: `docs/demo.mp4`.
+
+<video src="docs/demo.mp4" controls width="800"></video>
 - **Linux handoff**: rEFInd selects the Alpine entry, the loader defers the
   boot out of the nested machine, and the raw ARM64 Image is placed at
   `0x40000000` with DTB/initramfs. Serial output shows:
