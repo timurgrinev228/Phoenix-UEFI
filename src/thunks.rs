@@ -40,9 +40,14 @@ struct FileMap {
     host: usize,
 }
 
-const EFI_UNSUPPORTED: u64 = 0x8000_0000_0000_0002;
+const EFI_UNSUPPORTED: u64 = 0x8000_0000_0000_0003;
 const EFI_NOT_FOUND: u64 = 0x8000_0000_0000_000E;
 const EFI_BUFFER_TOO_SMALL: u64 = 0x8000_0000_0000_0005;
+const EFI_NOT_READY: u64 = 0x8000_0000_0000_0006;
+/// BootServices slot for WaitForEvent. Slot 10 is SetTimer and must never be
+/// hijacked or have its third argument (FireTriggerTime) dereferenced.
+const WAIT_FOR_EVENT_SLOT: usize = 11;
+const EXIT_BOOT_SERVICES_SLOT: usize = 27;
 const LOAD_FILE2_GUID: Guid = Guid {
     data1: 0x4006_c0c1,
     data2: 0xfcb3,
@@ -272,6 +277,32 @@ pub fn slog_u64(mut value: u64) {
     slog(&bytes);
 }
 
+/// The LoadFile2 SVC slot and guest interface addresses live in globals. They
+/// point into the guest arena, so they must be rebuilt with it and must not
+/// survive a nested StartImage that reuses the same arena.
+#[cfg(feature = "linux-boot")]
+fn load_file2_state() -> (usize, usize, usize) {
+    (
+        LOAD_FILE2_SLOT.load(Ordering::Relaxed),
+        LF2_IFACE.load(Ordering::Relaxed),
+        LAST_LOADED_IFACE.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(feature = "linux-boot")]
+fn reset_load_file2_state() {
+    LOAD_FILE2_SLOT.store(0, Ordering::Relaxed);
+    LF2_IFACE.store(0, Ordering::Relaxed);
+    LAST_LOADED_IFACE.store(0, Ordering::Relaxed);
+}
+
+#[cfg(feature = "linux-boot")]
+fn restore_load_file2_state(state: (usize, usize, usize)) {
+    LOAD_FILE2_SLOT.store(state.0, Ordering::Relaxed);
+    LF2_IFACE.store(state.1, Ordering::Relaxed);
+    LAST_LOADED_IFACE.store(state.2, Ordering::Relaxed);
+}
+
 fn log(msg: &[u8]) {
     let p = CON.load(Ordering::Relaxed);
     if p == 0 { return; }
@@ -440,6 +471,11 @@ pub unsafe fn build(native: &SystemTable, arena: *mut u8, conin_event: usize) ->
     crate::uefi_alloc::BUILD_MARK.store(1, core::sync::atomic::Ordering::Relaxed);
     core::ptr::write_bytes(arena, 0, ARENA_BYTES);
     snap(1);
+    #[cfg(feature = "linux-boot")]
+    {
+        reset_load_file2_state();
+        AUTO_KEY_USED.store(0, Ordering::Relaxed);
+    }
 
     for i in 0..MAX_SLOTS {
         core::ptr::copy_nonoverlapping(thunk_bytes(i + 1).as_ptr(), arena.add(i * 8), 8);
@@ -847,22 +883,30 @@ impl GuestTables {
 
     /// LocateProtocol/HandleProtocol/OpenProtocol return a host interface.
     /// Replace it with a synthetic ARM64-visible one when we know the GUID.
-    /// Returns EFI_UNSUPPORTED when a needed wrap could not be allocated.
-    unsafe fn wrap_protocol_result(&mut self, slot: usize, args: &[u64; 8], status: u64) -> u64 {
+    /// `None` means no wrap was attempted; `Some(0)` means the output now holds
+    /// a guest wrapper; `Some(err)` means the output was cleared on failure.
+    unsafe fn wrap_protocol_result(
+        &mut self,
+        slot: usize,
+        args: &[u64; 8],
+        status: u64,
+    ) -> Option<u64> {
         let (guid_idx, out_idx) = match slot {
             17 | 33 => (1usize, 2usize), // HandleProtocol / OpenProtocol
             38 => (0usize, 2usize),      // LocateProtocol
-            _ => return 0,
+            _ => return None,
         };
         if status != 0 {
             // Failed call: never re-wrap a stale guest output buffer.
-            return 0;
+            return None;
         }
-        let g = &*(args[guid_idx] as *const Guid);
+        let gp = args[guid_idx] as *const Guid;
+        if gp.is_null() { return None; }
+        let g = &*gp;
         let out = args[out_idx] as *mut u64;
-        if out.is_null() { return 0; }
+        if out.is_null() { return None; }
         let host = *out as *mut core::ffi::c_void;
-        if host.is_null() { return 0; }
+        if host.is_null() { return None; }
         let wrapped = if cfg!(feature = "linux-boot") && guid_eq(g, &LOAD_FILE2_GUID) {
             self.wrap_load_file2(host)
         } else if guid_eq(g, &efi::BLOCK_IO) {
@@ -872,11 +916,11 @@ impl GuestTables {
         } else if let Some((count, child, data_words)) = protocol_info(g) {
             self.wrap_protocol(host, count, child, data_words)
         } else {
-            return 0;
+            return None;
         };
         match wrapped {
-            Some(guest) => { *out = guest; 0 }
-            None => { *out = 0; EFI_UNSUPPORTED }
+            Some(guest) => { *out = guest; Some(0) }
+            None => { *out = 0; Some(EFI_UNSUPPORTED) }
         }
     }
 
@@ -1056,32 +1100,74 @@ impl GuestTables {
 }
 
 #[cfg(feature = "linux-boot")]
+/// Walk every node of an EFI device path and concatenate the FILE_PATH nodes.
+/// Firmware splits long names across several nodes, so inspecting only the
+/// first node loses filenames such as `\EFI\arm64\vmlinuz-virt`.
 unsafe fn device_path_filename(dp: *const u8, out: &mut [u8]) -> usize {
     if dp.is_null() {
         return 0;
     }
-    let node = dp;
-    if *node != 0x04 || *node.add(1) != 0x04 {
+    let mut p = dp;
+    let mut budget = 4096usize;
+    let mut count = 0usize;
+    loop {
+        if budget < 4 {
+            break;
+        }
+        let ty = *p;
+        let sub = *p.add(1);
+        let len = u16::from_le_bytes([*p.add(2), *p.add(3)]) as usize;
+        if len < 4 || len > budget {
+            break;
+        }
+        if ty == 0x04 && sub == 0x04 {
+            for i in 0..(len - 4) / 2 {
+                if count >= out.len() {
+                    return count;
+                }
+                let c = u16::from_le_bytes([*p.add(4 + i * 2), *p.add(5 + i * 2)]);
+                if c == 0 {
+                    break;
+                }
+                out[count] = match c {
+                    0x5c | 0x2f => b'\\',
+                    0x20..=0x7e => c as u8,
+                    _ => b'?',
+                };
+                count += 1;
+            }
+        }
+        if ty == 0x7f && sub == 0xff {
+            break;
+        }
+        p = p.add(len);
+        budget -= len;
+    }
+    count
+}
+
+#[cfg(feature = "linux-boot")]
+unsafe fn utf16_text(src: *const u16, out: &mut [u8]) -> usize {
+    if src.is_null() {
         return 0;
     }
-    let node_len = u16::from_le_bytes([*node.add(2), *node.add(3)]) as usize;
-    if node_len < 4 || node_len > 4096 {
-        return 0;
-    }
-    let words = (node_len - 4) / 2;
-    let mut count = 0;
-    while count < words && count < out.len() {
-        let c = u16::from_le_bytes([
-            *node.add(4 + count * 2),
-            *node.add(5 + count * 2),
-        ]);
+    let mut n = 0usize;
+    while n < out.len() {
+        let c = *src.add(n);
         if c == 0 {
             break;
         }
-        out[count] = if c < 128 { c as u8 } else { b'?' };
-        count += 1;
+        out[n] = if c < 128 { c as u8 } else { b'?' };
+        n += 1;
     }
-    count
+    n
+}
+
+#[cfg(feature = "linux-boot")]
+/// True for the raw ARM64 Linux Image, whatever directory it was loaded from.
+fn is_raw_image_path(name: &[u8]) -> bool {
+    let component = name.rsplit(|&b| b == b'\\').next().unwrap_or(name);
+    component.eq_ignore_ascii_case(b"image")
 }
 
 /// BootServices.LoadImage hook. The native x86 firmware refuses ARM64 PE
@@ -1132,7 +1218,7 @@ unsafe fn load_image(args: &[u64; 8]) -> u64 {
         } else {
             None
         };
-        if name[..name_len].ends_with(b"\\Image") {
+        if is_raw_image_path(&name[..name_len]) {
             log(b"LoadImage: skip raw Image\r\n");
             return EFI_NOT_FOUND;
         }
@@ -1232,6 +1318,8 @@ unsafe fn start_image(tables: &mut GuestTables, args: &[u64; 8]) -> u64 {
         return EFI_UNSUPPORTED;
     }
     let f: StartImageFn = core::mem::transmute::<usize, StartImageFn>(cb);
+    #[cfg(feature = "linux-boot")]
+    let lf2_state = load_file2_state();
 
     // A child image re-enters run_image with the same GuestTables and arena.
     // Snapshot both so the parent resumes with its own thunk slots intact.
@@ -1278,7 +1366,7 @@ unsafe fn start_image(tables: &mut GuestTables, args: &[u64; 8]) -> u64 {
         }
 
         #[cfg(feature = "linux-boot")]
-        LAST_LOADED_IFACE.store(0, Ordering::Relaxed);
+        reset_load_file2_state();
         let ret = f(tables, rec);
 
         core::ptr::copy_nonoverlapping(buf.add(gt_bytes), tables.arena, ARENA_BYTES);
@@ -1292,6 +1380,8 @@ unsafe fn start_image(tables: &mut GuestTables, args: &[u64; 8]) -> u64 {
             Ordering::Relaxed,
         );
         core::ptr::write(tables as *mut GuestTables, saved_tables);
+        #[cfg(feature = "linux-boot")]
+        restore_load_file2_state(lf2_state);
         dealloc(buf, layout);
         START_DEPTH.fetch_sub(1, Ordering::Relaxed);
         ret
@@ -1430,19 +1520,16 @@ unsafe fn load_file2(args: &[u64; 8]) -> u64 {
     let wants_dtb = if path.is_null() {
         false
     } else {
-        let mut text = [0u8; 128];
-        let w = path.cast::<u16>();
-        let mut n = 0;
-        while n < text.len() {
-            let c = *w.add(n);
-            if c == 0 {
-                break;
-            }
-            text[n] = if c < 128 { c as u8 } else { b'?' };
-            n += 1;
+        // LoadFile2 receives an EFI_DEVICE_PATH, not a bare UTF-16 string.
+        // FILE_PATH nodes may be split and preceded by media nodes.
+        let mut text = [0u8; 256];
+        let mut n = device_path_filename(path, &mut text);
+        if n == 0 {
+            // Tolerate callers that pass the name directly.
+            n = utf16_text(path.cast::<u16>(), &mut text);
         }
         let needle = b".dtb";
-        (0..=n.saturating_sub(needle.len())).any(|i| &text[i..i + needle.len()] == needle)
+        text[..n].windows(needle.len()).any(|w| w == needle)
     };
     let data = if wants_dtb { dtb } else { initrd };
     log(b"LoadFile2 ");
@@ -1470,6 +1557,7 @@ unsafe fn load_file2(args: &[u64; 8]) -> u64 {
 /// real ARM64 Image into guest RAM. Hand that image and the staged files to
 /// the direct Linux path instead of letting the host firmware exit services.
 unsafe fn exit_boot_services(tables: &mut GuestTables) -> u64 {
+    CHAIN_ACTIVE.store(0, Ordering::Relaxed);
     log(b"LINUX chain: ExitBootServices hook\r\n");
     slog(b"CHAIN ExitBootServices hook\n");
     let (dtb, initrd) = match staged_linux_files() {
@@ -1572,7 +1660,9 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
             slog(b"\n");
         }
         if slot == 21 {
-            let g = &*(args[0] as *const Guid);
+            let gp = args[0] as *const Guid;
+            if gp.is_null() { return EFI_UNSUPPORTED; }
+            let g = &*gp;
             if guid_eq(g, &LOAD_FILE2_GUID) || guid_eq(g, &INITRD_MEDIA_GUID) {
                 log(b"LocateDevicePath LoadFile2\r\n");
                 slog(b"CHAIN LocateDevicePath LoadFile2\n");
@@ -1609,17 +1699,37 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
         let mut iface: *mut core::ffi::c_void = core::ptr::null_mut();
         let ret = f(&guid, core::ptr::null_mut(), &mut iface);
         let out = args[2] as *mut u64;
-        if ret != efi::SUCCESS || out.is_null() { return ret as u64; }
+        if out.is_null() { return EFI_UNSUPPORTED; }
+        if ret != efi::SUCCESS || iface.is_null() {
+            *out = 0;
+            return ret as u64;
+        }
         *out = iface as u64;
         let forwarded = [args[0], args[1], out as u64, 0, 0, 0, 0, 0];
-        let wr = tables.wrap_protocol_result(slot, &forwarded, ret as u64);
-        let wc = tables.wrap_returned_child(slot, &forwarded, ret as u64);
-        if wr != 0 { return wr; }
-        if wc != 0 { return wc; }
-        return ret as u64;
+        match tables.wrap_protocol_result(slot, &forwarded, ret as u64) {
+            Some(err) => {
+                if err != 0 { return err; }
+                // The wrapper must replace the native pointer, never expose it.
+                if *out == iface as u64 {
+                    *out = 0;
+                    return EFI_NOT_FOUND;
+                }
+                let wc = tables.wrap_returned_child(slot, &forwarded, ret as u64);
+                if wc != 0 { return wc; }
+                return ret as u64;
+            }
+            None => {
+                // GUID was marked as wrapped but no guest wrapper exists.
+                // Handing back the raw host x86 pointer would leak it.
+                *out = 0;
+                return EFI_NOT_FOUND;
+            }
+        }
     }
+    // Slot 10 is SetTimer; its third argument is FireTriggerTime, not an
+    // event index. WaitForEvent is slot 11 and owns the index output.
     #[cfg(feature = "linux-boot")]
-    if slot == 10 {
+    if slot == WAIT_FOR_EVENT_SLOT {
         // Auto-select the first (Alpine) entry without waiting for a human.
         let index = args[2] as *mut usize;
         if !index.is_null() {
@@ -1627,8 +1737,6 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
         }
         return 0;
     }
-    #[cfg(not(feature = "linux-boot"))]
-    if slot == 10 { return 0x8000_0000_0000_0006; } // EFI_NOT_READY (SetTimer)
     #[cfg(feature = "linux-boot")]
     if slot == CON_IN_BASE + 1 {
         let count = AUTO_KEY_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1637,15 +1745,20 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
             slog_u64(count as u64);
             slog(b"\n");
         }
-        slog(b"AUTOKEY ENTER\n");
-        let key = args[1] as *mut u16;
-        if !key.is_null() {
-            unsafe {
-                *key = 0;
-                *key.add(1) = 0x000d;
+        // A single synthetic Enter starts the menu; later reads report no key.
+        if AUTO_KEY_USED.load(Ordering::Relaxed) == 0 {
+            AUTO_KEY_USED.store(1, Ordering::Relaxed);
+            slog(b"AUTOKEY ENTER\n");
+            let key = args[1] as *mut u16;
+            if !key.is_null() {
+                unsafe {
+                    *key = 0;
+                    *key.add(1) = 0x000d;
+                }
             }
+            return 0;
         }
-        return 0;
+        return EFI_NOT_READY;
     }
     if tables.file_open_slot != 0 && slot == tables.file_open_slot {
         let fname = args[2] as *const u16;
@@ -1700,6 +1813,12 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
     }
     if slot == 23 { return load_image(args); }
     if slot == 24 { return start_image(tables, args); }
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+    if slot == EXIT_BOOT_SERVICES_SLOT && CHAIN_ACTIVE.load(Ordering::Relaxed) != 0 {
+        // Only a staged Linux chain may redirect ExitBootServices; otherwise
+        // let the firmware exit normally.
+        return exit_boot_services(tables);
+    }
     if let Some(ret) = fake_handle_protocol(tables, slot, args) { return ret; }
     if tables.close_slots[slot - 1] { return 0; } // EFI_SUCCESS, no native Close
     let f = tables.native[slot - 1];
@@ -1731,11 +1850,61 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
     let ret = call_native_uefi(f, &forwarded);
     if slot >= FILE_BASE && slot <= FILE_BASE + DUMMY_FILE_METHODS {
     }
-    let wr = tables.wrap_protocol_result(slot, &forwarded, ret);
+    if let Some(wr) = tables.wrap_protocol_result(slot, &forwarded, ret) {
+        if wr != 0 { return wr; }
+    }
     let wc = tables.wrap_returned_child(slot, &forwarded, ret);
-    if wr != 0 { return wr; }
     if wc != 0 { return wc; }
     ret
+}
+
+#[cfg(all(test, feature = "linux-boot"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_and_event_slots() {
+        assert_eq!(EFI_UNSUPPORTED, 0x8000_0000_0000_0003);
+        assert_eq!(EFI_NOT_READY, 0x8000_0000_0000_0006);
+        assert_eq!(WAIT_FOR_EVENT_SLOT, 11);
+        assert_eq!(EXIT_BOOT_SERVICES_SLOT, 27);
+    }
+
+    #[test]
+    fn raw_image_is_detected_by_final_component() {
+        assert!(is_raw_image_path(b"\\Image"));
+        assert!(is_raw_image_path(b"\\EFI\\arm64\\Image"));
+        assert!(is_raw_image_path(b"\\efi\\arm64\\image"));
+        assert!(!is_raw_image_path(b"\\EFI\\arm64\\vmlinuz-virt"));
+        assert!(!is_raw_image_path(b"\\EFI\\arm64\\refind_aa64.efi"));
+    }
+
+    #[test]
+    fn device_path_filename_walks_media_and_file_nodes() {
+        let mut dp = [0u8; 64];
+        // HD(0x01/0x01) media node, eight bytes.
+        dp[0] = 0x01;
+        dp[1] = 0x01;
+        dp[2] = 0x08;
+        // FILE_PATH node carrying `\Image`.
+        let name = b"\\Image";
+        let len = 4 + (name.len() + 1) * 2;
+        dp[8] = 0x04;
+        dp[9] = 0x04;
+        dp[10] = len as u8;
+        dp[11] = (len >> 8) as u8;
+        for (i, &c) in name.iter().enumerate() {
+            dp[12 + i * 2] = c;
+        }
+        let end = 8 + len;
+        dp[end] = 0x7f;
+        dp[end + 1] = 0xff;
+        dp[end + 2] = 0x04;
+
+        let mut out = [0u8; 32];
+        let n = unsafe { device_path_filename(dp.as_ptr(), &mut out) };
+        assert_eq!(&out[..n], b"\\Image");
+    }
 }
 
 pub type LocateProtocolFn =
