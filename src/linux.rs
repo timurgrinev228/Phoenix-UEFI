@@ -576,6 +576,37 @@ pub fn run_linux_image(
     let mut machine = Machine::new(cpu, host, devices, profile, target);
     let cpu_ptr: *const Cpu = &machine.cpu;
     machine.host.cpu = cpu_ptr;
+    #[cfg(target_os = "uefi")]
+    #[cfg(target_os = "uefi")]
+    machine.set_breakpoints(&[SENTINEL_PC]);
+    #[cfg(not(target_os = "uefi"))]
+    // Handoff shim: replace the body of early_pgtable_alloc after its
+    // prologue with a small allocator that returns distinct zeroed pages
+    // from a reserved pool (0x43000000 + n*4096).
+    #[cfg(target_os = "uefi")]
+    {
+        use stela_engine::machine::Host as _;
+        const SHIM: &[u8] = &[
+            0x10, 0x02, 0x00, 0x58, 0x00, 0x02, 0x40, 0xb9,
+            0x00, 0x04, 0x00, 0x11, 0x00, 0x02, 0x00, 0xb9,
+            0x01, 0x60, 0xa8, 0xd2, 0x00, 0xcc, 0x74, 0xd3,
+            0x00, 0x00, 0x01, 0x8b, 0x81, 0x82, 0x42, 0xf9,
+            0x33, 0x4c, 0xd3, 0xca, 0x93, 0x82, 0x02, 0xf9,
+            0xf3, 0x53, 0x41, 0xa9, 0xfd, 0x7b, 0xc2, 0xa8,
+            0xbf, 0x23, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6,
+            0x1f, 0x20, 0x03, 0xd5, 0x1f, 0x20, 0x03, 0xd5,
+            0x40, 0x00, 0x40, 0x41, 0x00, 0x00, 0x00, 0x00,
+        ];
+        machine.host.write_ram(0x4144_2dfc, SHIM);
+        let mut q = [0u8; 8];
+        machine.host.write_ram(0x4140_0040, &q);
+        let zeroes = [0u8; 4096];
+        for n in 0..16u64 {
+            machine.host.write_ram(0x4300_0000 + n * 4096, &zeroes);
+        }
+    }
+    machine.set_breakpoints(&[SENTINEL_PC]);
+    #[cfg(not(target_os = "uefi"))]
     machine.set_breakpoints(&[SENTINEL_PC]);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
@@ -700,6 +731,9 @@ pub fn run_linux_image(
                 let esr = regs.get(stela_engine::machine::system::Register::ESR_EL1, 0);
                 let far = regs.get(stela_engine::machine::system::Register::FAR_EL1, 0);
                 let cntvct = machine.cpu.read(stela_engine::machine::system::Register::CNTVCT_EL0);
+                let dbg = machine.debug_counter_state();
+                use stela_engine::machine::Host as _;
+                let tsc = machine.host.tsc_counter().unwrap_or((0, 0));
                 crate::thunks::slog(b"HB pc=");
                 crate::thunks::slog_u64(machine.cpu.pc);
                 crate::thunks::slog(b" sp=");
@@ -714,6 +748,73 @@ pub fn run_linux_image(
                 crate::thunks::slog_u64(cntvct);
                 crate::thunks::slog(b" x0=");
                 crate::thunks::slog_u64(machine.cpu.state.x[0]);
+                crate::thunks::slog(b" clock=");
+                crate::thunks::slog_u64(dbg.0);
+                crate::thunks::slog(b",");
+                crate::thunks::slog_u64(dbg.1);
+                crate::thunks::slog(b",");
+                crate::thunks::slog_u64(dbg.2);
+                crate::thunks::slog(b" writer=");
+                crate::thunks::slog_u64(dbg.6 as u64);
+                crate::thunks::slog(b" lasthost=");
+                crate::thunks::slog_u64(dbg.7);
+                crate::thunks::slog(b" write=");
+                crate::thunks::slog_u64(dbg.8);
+                crate::thunks::slog(b",");
+                crate::thunks::slog_u64(dbg.9);
+                crate::thunks::slog(b",");
+                crate::thunks::slog_u64(dbg.10);
+                crate::thunks::slog(b" ptr=");
+                crate::thunks::slog_u64(dbg.11);
+                crate::thunks::slog(b",");
+                crate::thunks::slog_u64(dbg.12);
+                use stela_engine::machine::Host as _;
+                let mut frame = [0u8; 8];
+                crate::thunks::slog(b" stack=");
+                let mut words = [0u64; 8];
+                for (i, off) in [0usize, 8, 16, 24, 32, 40, 48, 56].iter().enumerate() {
+                    let v = if machine.host.read_ram(machine.cpu.state.sp + *off as u64, &mut frame) {
+                        u64::from_le_bytes(frame)
+                    } else { 0 };
+                    words[i] = v;
+                    crate::thunks::slog_u64(v);
+                    crate::thunks::slog(b",");
+                }
+                let mut fp = machine.cpu.state.sp;
+                for level in 0..6u64 {
+                    let mut next = [0u8; 8];
+                    let prev = if machine.host.read_ram(fp, &mut next) {
+                        u64::from_le_bytes(next)
+                    } else { 0 };
+                    let mut lr_bytes = [0u8; 8];
+                    let lr = if machine.host.read_ram(fp.wrapping_add(8), &mut lr_bytes) {
+                        u64::from_le_bytes(lr_bytes)
+                    } else { 0 };
+                    crate::thunks::slog(b" FRAME");
+                    crate::thunks::slog_u64(level);
+                    crate::thunks::slog(b" fp=");
+                    crate::thunks::slog_u64(fp);
+                    crate::thunks::slog(b" lr=");
+                    crate::thunks::slog_u64(lr);
+                    crate::thunks::slog(b"\n");
+                    if prev == 0 || prev <= fp { break; }
+                    fp = prev;
+                }
+                crate::thunks::slog(b" writes=");
+                for (id, value) in machine.debug_write_ring() {
+                    crate::thunks::slog_u64(id as u64);
+                    crate::thunks::slog(b":");
+                    crate::thunks::slog_u64(value);
+                    crate::thunks::slog(b",");
+                }
+                crate::thunks::slog(b" cell=");
+                crate::thunks::slog_u64(dbg.3);
+                crate::thunks::slog(b",");
+                crate::thunks::slog_u64(dbg.4);
+                crate::thunks::slog(b" tsc=");
+                crate::thunks::slog_u64(tsc.0);
+                crate::thunks::slog(b",");
+                crate::thunks::slog_u64(tsc.1);
                 crate::thunks::slog(b" blocks=");
                 crate::thunks::slog_u64(blocks);
                 crate::thunks::slog(b" ring=");
@@ -726,6 +827,75 @@ pub fn run_linux_image(
             next_limit = core::cmp::max(next_limit + 512, machine.statistics.blocks + 512);
         }
         crate::host::flush_linux_uart();
+        #[cfg(feature = "linux-boot")]
+        {
+            static DUMP_LOG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            if DUMP_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) == 400 {
+                let ram = unsafe {
+                    core::slice::from_raw_parts(boot.ram_base as *const u8, boot.ram_size)
+                };
+                if let Some(start) = ram.windows(15).position(|w| w == b"Linux version 6") {
+                    let end = (start + 4096).min(ram.len());
+                    crate::thunks::slog(b"LOGBUF-DUMP\n");
+                    for line in ram[start..end].split(|&b| b == b'\n') {
+                        if !line.is_empty()
+                            && line.len() < 240
+                            && line.iter().all(|&b| b == b'\t' || (0x20..0x7f).contains(&b))
+                        {
+                            crate::thunks::slog(b"LOGBUF ");
+                            crate::thunks::slog(line);
+                            crate::thunks::slog(b"\n");
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "linux-boot")]
+        {
+            static PANIC_SCAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            if PANIC_SCAN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) == 400 {
+                let ram = unsafe {
+                    core::slice::from_raw_parts(boot.ram_base as *const u8, boot.ram_size)
+                };
+                for needle in [
+                    &b"Kernel panic"[..], &b"BUG:"[..], &b"Oops"[..],
+                    &b"Unable to handle"[..], &b"WARNING:"[..],
+                ] {
+                    let mut from = 0;
+                    while let Some(rel) = ram[from..].windows(needle.len()).position(|w| w == needle) {
+                        let pos = from + rel;
+                        from = pos + needle.len();
+                        let end = ram[pos..].iter().position(|&b| b == b'\n').map(|n| pos + n)
+                            .unwrap_or((pos + 240).min(ram.len()));
+                        let line = &ram[pos..end];
+                        if !line.contains(&b'%') {
+                            crate::thunks::slog(b"PANIC-STR ");
+                            crate::thunks::slog(line);
+                            crate::thunks::slog(b"\n");
+                        }
+                        if from >= ram.len() { break; }
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "linux-boot")]
+        {
+            static LAST_PC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            static REPEATS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            let old = LAST_PC.swap(machine.cpu.pc, core::sync::atomic::Ordering::Relaxed);
+            let repeats = if old == machine.cpu.pc {
+                REPEATS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1
+            } else {
+                REPEATS.store(0, core::sync::atomic::Ordering::Relaxed);
+                0
+            };
+            if repeats == 200 {
+                crate::thunks::slog(b"LINUX LOOP pc=");
+                crate::thunks::slog_u64(machine.cpu.pc);
+                crate::thunks::slog(b"\n");
+                return 0x8000_0000_0000_0002;
+            }
+        }
         #[cfg(feature = "linux-boot")]
         {
             // Kernel printk does not reach the emulated PL011 here. Surface the

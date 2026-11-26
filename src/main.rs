@@ -536,7 +536,7 @@ fn linux_boot_cb(tables: &mut thunks::GuestTables) -> u64 {
     // deadlock on a spinlock. Force UP boot and make printk synchronous on
     // the emulated PL011, without touching the ESP file.
     let mut dtb_patched = dtb.to_vec();
-    const ARGS: &[u8] = b"console=ttyAMA0,115200 loglevel=8 ignore_loglevel nosmp";
+    const ARGS: &[u8] = b"console=ttyAMA0,115200 loglevel=4 nosmp";
     if let Some(start) = dtb_patched.windows(8).position(|word| word == b"console=") {
         let end = start + dtb_patched[start..].iter().position(|&b| b == 0).unwrap_or(0);
         if ARGS.len() <= end.saturating_sub(start) {

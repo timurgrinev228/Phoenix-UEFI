@@ -892,6 +892,28 @@ struct TimerGate {
     waited: bool,
 }
 
+/// Who last wrote `Count::last`, for the UEFI boot diagnostic.
+pub(super) static LAST_HOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(super) static WRITE_IDX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(super) static WRITE_ID: [core::sync::atomic::AtomicU32; 4] = [
+    core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
+    core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
+];
+pub(super) static WRITE_VAL: [core::sync::atomic::AtomicU64; 4] = [
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
+];
+fn tag_write(id: u32, value: u64) {
+    let slot = WRITE_IDX.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 4;
+    WRITE_ID[slot].store(id, core::sync::atomic::Ordering::Relaxed);
+    WRITE_VAL[slot].store(value, core::sync::atomic::Ordering::Relaxed);
+}
+pub(super) static LAST_WRITE_HOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(super) static LAST_WRITE_SCALED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(super) static LAST_WRITE_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(super) static LAST_WRITE_VALUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub(super) static LAST_WRITER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 #[derive(Debug)]
 pub(super) struct Clock {
     /// Host counts the guest is behind.
@@ -904,6 +926,9 @@ pub(super) struct Clock {
     /// This reader's last count, which no later read precedes, and its
     /// TSC scale (`register_read::count_thunk`).
     count: Count,
+    /// The count published by the native reader, independent of any
+    /// serialized/shared clock state.
+    last_published: u64,
     /// The running slice, when a serialized PE runs: its host start, start
     /// block count and the PEs sharing the round.
     slice: Option<Slice>,
@@ -919,6 +944,7 @@ impl Default for Clock {
             lead: 0,
             own,
             count: Count::default(),
+            last_published: 0,
             slice: None,
             shared: None,
         }
@@ -962,6 +988,13 @@ impl Clock {
 
     /// The count now.
     pub(super) fn read(&mut self, mut counter: impl Counter) -> u64 {
+        if self.count.per_tsc != 0 {
+            // A native TSC-backed publication owns the count in this
+            // single-PE handoff. The serialized shared clock would overwrite
+            // the scaled value with a stale offset, which then clamps the
+            // guest's inline count read and freezes its delay loop.
+            return self.read_at(counter());
+        }
         let count = match &mut self.shared {
             Some(attachment) => {
                 let (count, seen) = attachment.clock.read(&mut counter);
@@ -970,7 +1003,7 @@ impl Clock {
             }
             None => return self.read_at(counter()),
         };
-        self.count.last = count.max(self.count.last);
+        self.count.last = count.max(self.count.last); tag_write(5, self.count.last);
         self.count.last
     }
 
@@ -986,10 +1019,26 @@ impl Clock {
 
     /// The serialized count at host counter value `host`.
     fn read_at(&mut self, host: u64) -> u64 {
+        if self.count.per_tsc != 0 {
+            let scaled = ((host.wrapping_sub(self.count.base) as u128
+                * self.count.per_tsc as u128) >> 64) as u64;
+            if self.count.last > scaled.saturating_add(1 << 32) {
+                self.count.last = 0; tag_write(6, 0);
+            }
+            self.count.last = scaled.max(self.count.last); tag_write(7, self.count.last);
+            LAST_WRITE_HOST.store(host, core::sync::atomic::Ordering::Relaxed);
+            LAST_WRITE_SCALED.store(scaled, core::sync::atomic::Ordering::Relaxed);
+            LAST_WRITE_BASE.store(self.count.base, core::sync::atomic::Ordering::Relaxed);
+            LAST_WRITE_VALUE.store(self.count.last, core::sync::atomic::Ordering::Relaxed);
+            LAST_HOST.store(host, core::sync::atomic::Ordering::Relaxed);
+            LAST_WRITER.store(1, core::sync::atomic::Ordering::Relaxed);
+            return self.count.last;
+        }
         self.count.last = host
             .saturating_add(self.lead)
             .saturating_sub(self.lag)
             .max(self.count.last);
+        tag_write(8, self.count.last);
         self.count.last
     }
 
@@ -1031,7 +1080,8 @@ impl Clock {
             // an earlier slice may still hold `count` above host minus lag.
             let adjusted = host.saturating_add(self.lead).saturating_sub(self.lag);
             self.lead += deadline - adjusted;
-            self.count.last = deadline;
+            self.count.last = deadline; tag_write(9, deadline);
+            LAST_WRITER.store(3, core::sync::atomic::Ordering::Relaxed);
             self.sync();
         }
     }
@@ -1401,14 +1451,57 @@ impl Clock {
 
     /// Advance the last published guest count from the host counter without
     /// rebasing the native reader.
-    pub(super) fn advance(&mut self, counter: impl Counter) {
-        let value = self.read(counter);
-        self.count.last = value.max(self.count.last);
+    pub(super) fn advance(&mut self, host: u64) {
+        let value = if self.count.per_tsc != 0 {
+            ((host.wrapping_sub(self.count.base) as u128 * self.count.per_tsc as u128) >> 64) as u64
+        } else {
+            self.read_at(host)
+        };
+        self.count.last = value; tag_write(10, value);
+        self.last_published = value;
+        LAST_WRITER.store(2, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Use this PE's own zeroed CountState for the native reader instead of
+    /// a shared one whose ceiling/offset can clamp the TSC count to garbage.
+    pub(super) fn detach_shared_for_native(&mut self) {
+        self.shared = None;
+        self.own.offset.store(0, core::sync::atomic::Ordering::Relaxed);
+        self.own.ceiling.store(UNBOUNDED, core::sync::atomic::Ordering::Relaxed);
+        self.publish_state();
+    }
+
+    /// Clear the native clamp before a run: a previous native `read_count`
+    /// may have written a stale wrapped value into it.
+    pub(super) fn clear_native_clamp(&mut self) {
+        self.count.last = 0;
+    }
+
+    /// Address of this reader's `Count`, for the boot diagnostic.
+    pub(super) fn count_ptr(&self) -> u64 {
+        &self.count as *const _ as u64
+    }
+
+    /// Native reader state: base, per-TSC scale, last published count.
+    pub(super) fn debug_state(&self) -> (u64, u64, u64, u64, u64, u64) {
+        use core::sync::atomic::Ordering::Relaxed;
+        (
+            self.count.base,
+            self.count.per_tsc,
+            self.count.last,
+            LAST_WRITE_HOST.load(Relaxed),
+            LAST_WRITE_SCALED.load(Relaxed),
+            LAST_WRITE_VALUE.load(Relaxed),
+        )
     }
 
     /// The last count read.
     pub(super) fn last(&self) -> u64 {
-        self.count.last
+        if self.count.per_tsc != 0 {
+            self.last_published
+        } else {
+            self.count.last
+        }
     }
 
     /// Native count reads at the host counter `((tsc - base) * per_tsc) >>
@@ -1416,6 +1509,9 @@ impl Clock {
     pub(super) fn native(&mut self, (base, per_tsc): (u64, u64)) {
         self.count.base = base;
         self.count.per_tsc = per_tsc;
+        // A new TSC publication rebases the count; the old clamp belongs to
+        // the former base and must not survive as a stale (wrapped) value.
+        self.count.last = 0; tag_write(11, 0);
         self.publish_state();
     }
 

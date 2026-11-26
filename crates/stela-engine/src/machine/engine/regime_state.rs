@@ -361,7 +361,6 @@ fn inline_mirrored_reads() -> stela_compiler::x86_64::mirrored_read::Reads {
             .expect("a mirrored register");
         debug_assert!(
             !GUARDED_MIRRORS.contains(&index)
-                && !COUNT_MIRRORS.contains(&index)
                 && !COUNTER_MIRRORS.contains(&index)
                 && index != DAIF_MIRROR
         );
@@ -377,6 +376,8 @@ fn inline_mirrored_reads() -> stela_compiler::x86_64::mirrored_read::Reads {
             read(TPIDR_EL1),
             read(TPIDR_GL2),
             read(MPIDR_EL1),
+            read(CURRENT_EL),
+            read(stela_compiler::aarch64::system::registers::CNTVCT_EL0),
             read(CURRENT_EL),
         ],
     }

@@ -106,6 +106,12 @@ static CON: AtomicUsize = AtomicUsize::new(0);
 pub fn set_con(con: &Con) { CON.store(con.0 as usize, Ordering::Relaxed); }
 
 pub fn con() -> Con {
+    #[cfg(feature = "linux-boot")]
+    if linux_mmu_ready() {
+        // Our PML4 no longer maps firmware's high half: never call ConOut
+        // while it is loaded. Diagnostics go to COM1 through slog instead.
+        return Con(core::ptr::null_mut());
+    }
     Con(unsafe { CON.load(Ordering::Relaxed) as *mut crate::efi::TextOut })
 }
 
@@ -188,8 +194,17 @@ impl Devices for LinuxDevices {
         _now: u64,
     ) -> Result<(), DeviceError> {
         if (UART_BASE..UART_BASE + UART_SIZE).contains(&physical) {
-            if physical == UART_BASE {
-                con().puts(&[(value & 0xff) as u8]);
+            if physical == UART_BASE && _bytes == 1 {
+                static FORWARDED: AtomicUsize = AtomicUsize::new(0);
+                if FORWARDED.fetch_add(1, Ordering::Relaxed) < 4096 {
+                    con().puts(&[(value & 0xff) as u8]);
+                }
+                static MIRRORED: AtomicUsize = AtomicUsize::new(0);
+                if MIRRORED.fetch_add(1, Ordering::Relaxed) < 65536 {
+                    crate::thunks::slog(b"UART ");
+                    crate::thunks::slog_u64(value & 0xff);
+                    crate::thunks::slog(b"\n");
+                }
             }
             return Ok(());
         }
@@ -546,6 +561,77 @@ impl Host for UefiHost {
                 }
             }
         }
+        #[cfg(feature = "linux-boot")]
+        {
+            let cpu = self.cpu;
+            let pc = if cpu.is_null() { 0 } else { unsafe { (*cpu).pc } };
+            static DELAY_LOG: AtomicUsize = AtomicUsize::new(0);
+            if (pc == 0xffff_8000_80bf_5c2c || pc == 0xffff_8000_80bf_5ce0 || pc == 0xffff_8000_80bf_5dc0)
+                && DELAY_LOG.fetch_add(1, Ordering::Relaxed) < 20
+            {
+                crate::thunks::slog(b"DELAY pc=");
+                crate::thunks::slog_u64(pc);
+                crate::thunks::slog(b" x0=");
+                crate::thunks::slog_u64(guest.x[0]);
+                crate::thunks::slog(b" x30=");
+                crate::thunks::slog_u64(guest.x[30]);
+                crate::thunks::slog(b"\n");
+            }
+        }
+        #[cfg(feature = "linux-boot")]
+        {
+            let cpu = self.cpu;
+            let pc = if cpu.is_null() { 0 } else { unsafe { (*cpu).pc } };
+            static RET_LOG: AtomicUsize = AtomicUsize::new(0);
+            if pc == 0xffff_8000_803b_42c && RET_LOG.fetch_add(1, Ordering::Relaxed) < 6 {
+                crate::thunks::slog(b"ALLOC-RET x0=");
+                crate::thunks::slog_u64(guest.x[0]);
+                crate::thunks::slog(b"\n");
+            }
+        }
+        #[cfg(feature = "linux-boot")]
+        {
+            let cpu = self.cpu;
+            let pc = if cpu.is_null() { 0 } else { unsafe { (*cpu).pc } };
+            static MEMSET_LOG: AtomicUsize = AtomicUsize::new(0);
+            if pc == 0xffff_8000_80bf_87c8 && MEMSET_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::thunks::slog(b"MEMSET dst=");
+                crate::thunks::slog_u64(guest.x[8]);
+                crate::thunks::slog(b" left=");
+                crate::thunks::slog_u64(guest.x[2]);
+                crate::thunks::slog(b" fill=");
+                crate::thunks::slog_u64(guest.x[7]);
+                crate::thunks::slog(b" lr=");
+                crate::thunks::slog_u64(guest.x[30]);
+                crate::thunks::slog(b"\n");
+            }
+        }
+        #[cfg(feature = "linux-boot")]
+        {
+            let cpu = self.cpu;
+            let pc = if cpu.is_null() { 0 } else { unsafe { (*cpu).pc } };
+            static UD_LOG: AtomicUsize = AtomicUsize::new(0);
+            if pc == 0xffff_8000_80bf_5dc0 && UD_LOG.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::thunks::slog(b"UDELAY-LIVE cycles=");
+                crate::thunks::slog_u64(guest.x[0]);
+                crate::thunks::slog(b" sp=");
+                crate::thunks::slog_u64(guest.sp);
+                use stela_engine::machine::Host as _;
+                let mut word = [0u8; 8];
+                let mut fp = guest.sp;
+                for level in 0..4u64 {
+                    let prev = if self.read_ram(fp, &mut word) { u64::from_le_bytes(word) } else { 0 };
+                    let lr = if self.read_ram(fp.wrapping_add(8), &mut word) { u64::from_le_bytes(word) } else { 0 };
+                    crate::thunks::slog(b" frame");
+                    crate::thunks::slog_u64(level);
+                    crate::thunks::slog(b" lr=");
+                    crate::thunks::slog_u64(lr);
+                    crate::thunks::slog(b"\n");
+                    if prev == 0 || prev <= fp { break; }
+                    fp = prev;
+                }
+            }
+        }
         let exit = unsafe { uefi_enter_block(guest, code.0) };
         NativeExit::Exit { next_pc: exit.next_pc, kind: exit.kind }
     }
@@ -556,6 +642,18 @@ impl Host for UefiHost {
         let con = Con(con_ptr as *mut crate::efi::TextOut);
         if let Event::Exception { syndrome, return_address, fault_address, .. } = event {
             let class = *syndrome >> 26;
+            #[cfg(feature = "linux-boot")]
+            {
+                crate::thunks::slog(b"FAULT class=");
+                crate::thunks::slog_u64(class);
+                crate::thunks::slog(b" iss=");
+                crate::thunks::slog_u64(*syndrome & 0x00ff_ffff);
+                crate::thunks::slog(b" pc=");
+                crate::thunks::slog_u64(*return_address);
+                crate::thunks::slog(b" far=");
+                crate::thunks::slog_u64(fault_address.unwrap_or(0));
+                crate::thunks::slog(b"\n");
+            }
             let iss = *syndrome & 0x00ff_ffff;
             let x0 = unsafe {
                 let cpu = self.cpu;

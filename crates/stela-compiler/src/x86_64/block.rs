@@ -722,6 +722,7 @@ fn emit_selected(
     let mut pointer_paths = vec![];
     // And those of the mirrored reads (`mirrored_read`).
     let mut mirrored_paths = vec![];
+    let mut counter_paths = vec![];
     // And those of the AMX moves (`amx_transfer`).
     let mut amx_paths = vec![];
     // A self-loop's jumps to its exits from both copies of its body, its
@@ -1405,6 +1406,22 @@ fn emit_selected(
                 cursor += 1;
                 continue;
             }
+            if let Operation::CounterRead { word } = instruction.operation {
+                let cell = native
+                    .mirrored
+                    .cell(word)
+                    .expect("blocks hold counter reads only given their cells");
+                counter_paths.push(super::mirrored_read::emit_count(
+                    code,
+                    word,
+                    instruction.pc,
+                    cell,
+                ));
+                bases.after(instruction, None);
+                emitted_alone = true;
+                cursor += 1;
+                continue;
+            }
             if let Operation::MirroredRead { word } = instruction.operation {
                 let cell = native
                     .mirrored
@@ -1674,6 +1691,7 @@ fn emit_selected(
     // Before the terminal, whose direct exits end the code.
     if !pointer_paths.is_empty()
         || !mirrored_paths.is_empty()
+        || !counter_paths.is_empty()
         || !amx_paths.is_empty()
         || !flag_exits.is_empty()
     {
@@ -1695,6 +1713,9 @@ fn emit_selected(
             }
         }
         for path in mirrored_paths {
+            super::mirrored_read::place(code, path);
+        }
+        for path in counter_paths {
             super::mirrored_read::place(code, path);
         }
         for path in amx_paths {

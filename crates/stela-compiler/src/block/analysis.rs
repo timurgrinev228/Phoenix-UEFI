@@ -498,6 +498,15 @@ impl Words {
                     operation: Operation::Nop,
                 }));
             }
+            if profile.has(Features::SYSTEM_REGISTERS)
+                && word & 0xffffffe0 == 0xd53be040
+                && native.mirrored.cell(word).is_some()
+            {
+                return Ok(Decoded::Push(Instruction {
+                    pc,
+                    operation: Operation::CounterRead { word },
+                }));
+            }
             if let Some(decoded) = system::decode_system_mode_with_sync(pc, word, synchronization)
                 .map_err(|error| BlockAnalysisError {
                 pc,

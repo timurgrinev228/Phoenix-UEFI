@@ -45,7 +45,7 @@ pub struct Read {
 }
 
 /// At most this many registers complete inside blocks.
-pub const READS: usize = 4;
+pub const READS: usize = 6;
 
 /// The registers whose MRS a block completes inside itself.
 #[derive(
@@ -125,6 +125,30 @@ pub(crate) fn emit(code: &mut Code, word: u32, pc: GuestAddress, cell: u32) -> S
             asm.mov_load(Size::Qword, Gpr::Rax, value);
             asm.mov_store(Size::Qword, storage, Gpr::Rax);
         }
+    }
+    Slow { pc, closed }
+}
+
+/// The inline completion of `MRS Xt, CNTVCT_EL0` from the host TSC-backed
+/// count, less the cell's offset. Clobbers RAX, RCX and RDX.
+pub(crate) fn emit_count(code: &mut Code, word: u32, pc: GuestAddress, cell: u32) -> Slow {
+    use super::asm::{Alu, Cond, Gpr, Mem, Size};
+    let cell = i32::try_from(cell).expect("a cell within reach of a displacement");
+    let mut asm = code.asm();
+    asm.place(Gpr::Rax, Place::new(Anchor::Cells, 0));
+    asm.alu_imm8(
+        Alu::Cmp,
+        Size::Qword,
+        Mem::base(Gpr::Rax, cell + READABLE),
+        0,
+    );
+    let closed = asm.jcc(Cond::E);
+    super::register_read::read_count(&mut asm, Place::new(Anchor::Count, 0));
+    asm.alu_load(Alu::Sub, Size::Qword, Gpr::Rdx, Mem::base(Gpr::Rax, cell + VALUE));
+    match asm.guest(destination(word)) {
+        None => {}
+        Some(Rm::Reg(host)) => asm.mov(Size::Qword, host, Gpr::Rdx),
+        Some(storage) => asm.mov_store(Size::Qword, storage, Gpr::Rdx),
     }
     Slow { pc, closed }
 }

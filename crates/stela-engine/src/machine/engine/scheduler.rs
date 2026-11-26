@@ -25,6 +25,40 @@ const DIRECT_RUNS: u32 = 8;
 type Stepped = (Pstate, Option<(Lines, u64, usize)>, Option<Option<u64>>);
 
 impl<H: Host, D: Devices> Machine<H, D> {
+    /// Read-only snapshot of the guest clock and CNTVCT mirror cell.
+    pub fn debug_counter_state(&self) -> (u64, u64, u64, u64, u64, u64, u32, u64, u64, u64, u64, u64, u64) {
+        let (base, scale, last, write_host, write_scaled, write_value) = self.clock.debug_state();
+        let cell = &self.mirrors.cells()[COUNT_MIRRORS[0]];
+        (
+            base,
+            scale,
+            last,
+            cell.readable,
+            cell.value,
+            self.cpu.read(super::super::system::Register::CNTVCT_EL0),
+            super::clock::LAST_WRITER.load(core::sync::atomic::Ordering::Relaxed),
+            super::clock::LAST_HOST.load(core::sync::atomic::Ordering::Relaxed),
+            write_host,
+            write_scaled,
+            write_value,
+            self.clock.count_ptr(),
+            self.anchors()[stela_compiler::Anchor::Count],
+        )
+    }
+
+    /// Last four writes to `Count::last` for the boot diagnostic.
+    pub fn debug_write_ring(&self) -> [(u32, u64); 4] {
+        use core::sync::atomic::Ordering::Relaxed;
+        let mut out = [(0u32, 0u64); 4];
+        for (slot, entry) in out.iter_mut().enumerate() {
+            *entry = (
+                super::clock::WRITE_ID[slot].load(Relaxed),
+                super::clock::WRITE_VAL[slot].load(Relaxed),
+            );
+        }
+        out
+    }
+
     /// Refresh the mirrored virtual-counter cells from the host clock so the
     /// next `mrs cntvct_el0` a native block completes sees current time.
     pub fn refresh_mirrors(&mut self) {
@@ -34,7 +68,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
             }
         }
         let offset = registers::count_alias_offset(&self.cpu);
-        self.clock.advance(|| self.host.counter());
+        self.clock.advance(self.host.counter());
+        self.clock.clear_native_clamp();
+        self.clock.detach_shared_for_native();
         self.mirrors.refresh_count(offset);
     }
 

@@ -1372,6 +1372,9 @@ pub(crate) fn emit_instruction(
         Operation::PointerAuthentication(_) => {
             unreachable!("PAC instructions inside a block require its emission")
         }
+        Operation::CounterRead { .. } => {
+            unreachable!("counter reads require block emission")
+        }
         Operation::MirroredRead { .. } => {
             unreachable!("mirrored reads require block emission with their cells")
         }
