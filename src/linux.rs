@@ -36,6 +36,9 @@ const EARLY_PGTABLE_ALLOC: u64 = 0x4144_2dfc;
 const PGTABLE_COUNTER: u64 = 0x4140_0040;
 #[cfg(target_os = "uefi")]
 const PGTABLE_POOL_PAGES: u64 = 16;
+/// Block budget used while the scoped pgtable-walk heartbeat is armed.
+#[cfg(target_os = "uefi")]
+const PGTABLE_HB_CHUNK: u64 = 0x4000;
 /// Offset of the shim's pool inside the guest RAM window.
 #[cfg(target_os = "uefi")]
 const PGTABLE_SHIM_POOL_OFFSET: u64 = 0x0300_0000;
@@ -1103,7 +1106,7 @@ pub fn run_linux_image(
         #[cfg(feature = "diag")]
         let stop = machine.run(next_limit);
         #[cfg(not(feature = "diag"))]
-        let stop = machine.run(0);
+        let stop = machine.run(PGTABLE_HB_CHUNK);
         #[cfg(not(feature = "diag"))]
         {
             static HB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -1156,6 +1159,37 @@ pub fn run_linux_image(
                 con.puts(b" stop=");
                 con.puts(label);
                 con.puts(b"\r\n");
+            }
+        }
+        // Scoped COM1 heartbeat for the early pgtable walk. ConOut is null
+        // once our PML4 is live, so this must go through slog only.
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        {
+            static WALK_HB: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let pc = machine.cpu.pc;
+            if (0x4143_de00..0x4143_dfa0).contains(&pc) {
+                let n = WALK_HB.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if n % 16 == 0 {
+                    let x = &machine.cpu.state.x;
+                    crate::thunks::slog(b"WALK-HB pc=");
+                    crate::thunks::slog_u64(pc);
+                    crate::thunks::slog(b" x19=");
+                    crate::thunks::slog_u64(x[19]);
+                    crate::thunks::slog(b" x21=");
+                    crate::thunks::slog_u64(x[21]);
+                    crate::thunks::slog(b" x23=");
+                    crate::thunks::slog_u64(x[23]);
+                    crate::thunks::slog(b" x28=");
+                    crate::thunks::slog_u64(x[28]);
+                    crate::thunks::slog(b" x20=");
+                    crate::thunks::slog_u64(x[20]);
+                    crate::thunks::slog(b" x24=");
+                    crate::thunks::slog_u64(x[24]);
+                    crate::thunks::slog(b" blocks=");
+                    crate::thunks::slog_u64(machine.statistics.blocks);
+                    crate::thunks::slog(b"\n");
+                }
             }
         }
         #[cfg(feature = "diag")]
