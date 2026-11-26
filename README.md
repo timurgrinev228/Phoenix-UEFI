@@ -90,7 +90,6 @@ ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
 - `crates/` — vendored Stela runtime and compiler.
 - `dts/` — device tree source for the virtual board.
 - `esp/` — local QEMU test ESP (rEFInd, ARM64 Linux, icons).
-- `refind-real-hw/` — standalone payload folder for the 128 GB USB stick.
 - `docs/` — screenshots and demo.
 
 ## Build
