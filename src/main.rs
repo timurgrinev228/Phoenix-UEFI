@@ -37,6 +37,187 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 
 static mut GUEST_ARENA: [u64; 8192] = [0; 8192];
 
+/// UEFI allocation types used by the translated-code window. `AllocateAddress`
+/// keeps native blocks above the guest's 1:1 RAM, where Linux page-table
+/// writes cannot corrupt cached x86 code.
+const EFI_LOADER_CODE: usize = 1;
+const ALLOCATE_ADDRESS: usize = 2;
+const CODE_WINDOW_PAGES: usize = 256;
+const CODE_WINDOW_BASES: &[u64] = &[0x7000_0000, 0x8000_0000, 0x9000_0000];
+const HANDOFF_FAIL: u64 = 0x8000_0000_0000_0002;
+const DIAG_MAX_STALLS: u64 = 64;
+
+/// Half-open range intersection; ranges that wrap or overflow are treated as
+/// overlapping so a handoff never accepts a window it cannot bound.
+fn ranges_overlap(a_base: u64, a_len: u64, b_base: u64, b_len: u64) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let (Some(a_end), Some(b_end)) =
+        (a_base.checked_add(a_len), b_base.checked_add(b_len))
+    else {
+        return true;
+    };
+    a_base < b_end && b_base < a_end
+}
+
+/// Return true when `addr..addr + len` sits completely inside `base..end`.
+fn range_contains(base: u64, end: u64, addr: u64, len: u64) -> bool {
+    if len == 0 || end <= base {
+        return false;
+    }
+    let Some(last) = addr.checked_add(len) else {
+        return false;
+    };
+    addr >= base && last <= end
+}
+
+/// Allocate the native code window. Pinned high bases are preferred: Linux
+/// writes its page tables into guest RAM at 1:1, so a window placed there
+/// would be silently overwritten. `guest_ram` is the exact Linux range when
+/// known; the rEFInd path keeps a pinned high window without that knowledge.
+fn allocate_code_window(
+    bs: &BootServices,
+    pages: usize,
+    guest_ram: Option<(u64, usize)>,
+) -> Option<(u64, usize)> {
+    let bytes = pages.checked_mul(4096)?;
+    let allocate: AllocatePagesFn =
+        unsafe { core::mem::transmute::<usize, AllocatePagesFn>(bs.slot(3)) };
+    let outside_guest = |base: u64| -> bool {
+        guest_ram.map_or(true, |(ram_base, ram_size)| {
+            !ranges_overlap(base, bytes as u64, ram_base, ram_size as u64)
+        })
+    };
+    for &base in CODE_WINDOW_BASES {
+        if !outside_guest(base) {
+            continue;
+        }
+        let mut dest = base;
+        if allocate(ALLOCATE_ADDRESS, EFI_LOADER_CODE, pages, &mut dest) == SUCCESS
+            && dest != 0
+            && outside_guest(dest)
+        {
+            return Some((dest, bytes));
+        }
+    }
+    let mut dest = 0u64;
+    if allocate(ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, pages, &mut dest) == SUCCESS
+        && dest != 0
+        && outside_guest(dest)
+    {
+        return Some((dest, bytes));
+    }
+    None
+}
+
+/// The Linux boot protocol's entry registers. `run_linux_image` owns the CPU
+/// object, so the handoff caller can only validate and report the state it
+/// will install; these fields mirror that contract exactly.
+#[cfg(feature = "linux-boot")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LinuxEntryState {
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    x30: u64,
+    daif: u8,
+    tpidr: u64,
+}
+
+#[cfg(feature = "linux-boot")]
+fn linux_entry_state(boot: &linux::LinuxBoot) -> LinuxEntryState {
+    LinuxEntryState {
+        x0: boot.dtb,
+        x1: 0,
+        x2: 0,
+        x3: 0,
+        x30: 0,
+        daif: 0,
+        tpidr: 0,
+    }
+}
+
+/// Reject a handoff whose DTB or entry point is outside guest RAM, whose DTB
+/// is misaligned, or whose translated-code window overlaps guest RAM. A bad
+/// x0 would make Linux read its DTB from host memory; an overlapping window
+/// would let kernel page-table writes clobber native blocks.
+#[cfg(feature = "linux-boot")]
+fn linux_handoff_valid(boot: &linux::LinuxBoot, code_base: u64, code_bytes: usize) -> bool {
+    let ram_end = match boot.ram_base.checked_add(boot.ram_size as u64) {
+        Some(end) => end,
+        None => return false,
+    };
+    if boot.ram_size < 4096 || boot.entry == 0 || boot.dtb == 0 || ram_end & 15 != 0 {
+        return false;
+    }
+    if !range_contains(boot.ram_base, ram_end, boot.entry, 4)
+        || !range_contains(boot.ram_base, ram_end, boot.dtb, 8)
+    {
+        return false;
+    }
+    if boot.dtb & 7 != 0 {
+        return false;
+    }
+    if ranges_overlap(code_base, code_bytes as u64, boot.ram_base, boot.ram_size as u64) {
+        return false;
+    }
+    let state = linux_entry_state(boot);
+    state.x1 == 0
+        && state.x2 == 0
+        && state.x3 == 0
+        && state.x30 == 0
+        && state.tpidr == 0
+        && state.daif == 0
+}
+
+#[cfg(feature = "linux-boot")]
+fn log_linux_handoff(con: &Con, boot: &linux::LinuxBoot, code_base: u64, code_bytes: usize) {
+    let state = linux_entry_state(boot);
+    con.puts(b"LINUX handoff x0=0x");
+    con.hex(state.x0, 16);
+    con.puts(b" x1=0x");
+    con.hex(state.x1, 16);
+    con.puts(b" x2=0x");
+    con.hex(state.x2, 16);
+    con.puts(b" x3=0x");
+    con.hex(state.x3, 16);
+    con.puts(b" x30=0x");
+    con.hex(state.x30, 16);
+    con.puts(b" DAIF=");
+    con.hex(state.daif as u64, 2);
+    con.puts(b" TPIDR=0x");
+    con.hex(state.tpidr, 16);
+    con.puts(b" code=0x");
+    con.hex(code_base, 16);
+    con.puts(b"+");
+    con.hex(code_bytes as u64, 16);
+    con.puts(b"\r\n");
+}
+
+/// Force UP boot and synchronous early printk in the staged DTB. The patch
+/// must stay inside the existing NUL-terminated string: overwriting past it
+/// would corrupt following DTB tokens. Malformed strings are left untouched.
+#[cfg(feature = "linux-boot")]
+const CHAIN_BOOTARGS: &[u8] = b"console=ttyAMA0,115200 loglevel=4 nosmp";
+#[cfg(feature = "linux-boot")]
+const CHAIN_BOOTARGS_MAX: usize = 256;
+
+#[cfg(feature = "linux-boot")]
+fn patch_chain_bootargs(dtb: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    let start = dtb.windows(8).position(|word| word == b"console=")?;
+    let nul = dtb[start..].iter().position(|&byte| byte == 0)?;
+    if nul == 0 || nul > CHAIN_BOOTARGS_MAX || CHAIN_BOOTARGS.len() > nul {
+        return None;
+    }
+    let end = start + nul; // index of the terminating NUL
+    let mut patched = dtb.to_vec();
+    patched[start..end].fill(0);
+    patched[start..start + CHAIN_BOOTARGS.len()].copy_from_slice(CHAIN_BOOTARGS);
+    Some(patched)
+}
+
 #[cfg(feature = "hw-real")]
 static mut FINAL_MAP_BUF: [u8; 128 * 1024] = [0; 128 * 1024];
 
@@ -288,24 +469,13 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     con.hex(guest.system.con_out as u64, 16);
     con.puts(b"\r\n");
 
-    // 5. Executable code window for translated native blocks.
-    let code_pages = 256usize;
-    let code_bytes = code_pages * 4096;
-    // Pin translated blocks above guest RAM: kernel page-table writes in
-    // 0x40000000.. must never land on cached native code.
-    const ALLOCATE_ADDRESS: usize = 2;
-    let mut code_base = 0x7000_0000u64;
-    let alloc_pages: AllocatePagesFn =
-        unsafe { core::mem::transmute::<usize, AllocatePagesFn>(bs.slot(3)) };
-    let mut st = alloc_pages(ALLOCATE_ADDRESS, 1, code_pages, &mut code_base);
-    if st != SUCCESS {
-        code_base = 0;
-        st = alloc_pages(ALLOCATE_ANY_PAGES, 1, code_pages, &mut code_base);
-    }
-    if st != SUCCESS || code_base == 0 {
+    // 5. Executable code window for translated native blocks. The helper
+    // pins it above guest RAM (the Linux RAM size is not known yet here).
+    let code_pages = CODE_WINDOW_PAGES;
+    let Some((code_base, code_bytes)) = allocate_code_window(bs, code_pages, None) else {
         con.puts(b"FATAL: code page allocation failed\r\n");
         return 1;
-    }
+    };
     // 6. Re-arm the allocator (table construction zeroes adjacent statics).
     unsafe { uefi_alloc::init(bs) };
     con.hex(uefi_alloc::ALLOC_FN.load(core::sync::atomic::Ordering::Relaxed) as u64, 16);
@@ -350,7 +520,7 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     thunks::set_linux_boot_callback(linux_boot_cb);
 
     // 7. Run the ARM64 image through stela-engine Machine.
-    run_machine(
+    let machine_status = run_machine(
         &con,
         &mut guest,
         dest.wrapping_add(entry as u64),
@@ -368,6 +538,12 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
         con.hex(status, 16);
         con.puts(b"\r\n");
         return status as Status;
+    }
+    if machine_status != 0 {
+        con.puts(b"MACHINE returned ");
+        con.hex(machine_status, 16);
+        con.puts(b"\r\n");
+        return machine_status as Status;
     }
     0
 }
@@ -467,18 +643,19 @@ fn try_linux_boot(con: &Con, system_table: &SystemTable, bs: &BootServices, tsc_
     con.hex(boot.ram_size as u64, 16);
     con.puts(b"\r\n");
 
-    let code_pages = 256usize;
-    let mut code_base = 0u64;
-    let alloc_pages: AllocatePagesFn =
-        unsafe { core::mem::transmute::<usize, AllocatePagesFn>(bs.slot(3)) };
-    let status = alloc_pages(ALLOCATE_ANY_PAGES, 1, code_pages, &mut code_base);
-    if status != SUCCESS || code_base == 0 {
-        con.puts(b"LINUX-BOOT: code allocation failed\r\n");
+    let Some((code_base, code_bytes)) =
+        allocate_code_window(bs, CODE_WINDOW_PAGES, Some((boot.ram_base, boot.ram_size)))
+    else {
+        con.puts(b"LINUX-BOOT: code allocation outside guest RAM failed\r\n");
         return 1;
+    };
+    if !linux_handoff_valid(&boot, code_base, code_bytes) {
+        con.puts(b"LINUX-BOOT: invalid handoff state\r\n");
+        return HANDOFF_FAIL as Status;
     }
+    log_linux_handoff(con, &boot, code_base, code_bytes);
     unsafe { uefi_alloc::init(bs) };
-    linux::run_linux_image(con, &boot, code_base as usize, code_pages * 4096, tsc_hz);
-    SUCCESS
+    linux::run_linux_image(con, &boot, code_base as usize, code_bytes, tsc_hz) as Status
 }
 
 const MIDR_M1_PRO_FIRESTORM: u64 = 0x611F_0240;
@@ -492,9 +669,9 @@ fn run_machine(
     _code_base: usize,
     _code_bytes: usize,
     _tsc_hz: u64,
-) {
+) -> u64 {
     let rec = thunks::Loaded { handle: 0, base: entry, size: 0, entry: 0 };
-    unsafe { run_image(con, tables, rec) };
+    unsafe { run_image(con, tables, rec) }
 }
 
 #[cfg(target_os = "uefi")]
@@ -534,19 +711,17 @@ fn linux_boot_cb(tables: &mut thunks::GuestTables) -> u64 {
     };
     // A single emulated PE plus no PSCI CPU_ON makes secondary CPU startup
     // deadlock on a spinlock. Force UP boot and make printk synchronous on
-    // the emulated PL011, without touching the ESP file.
-    let mut dtb_patched = dtb.to_vec();
-    const ARGS: &[u8] = b"console=ttyAMA0,115200 loglevel=4 nosmp";
-    if let Some(start) = dtb_patched.windows(8).position(|word| word == b"console=") {
-        let end = start + dtb_patched[start..].iter().position(|&b| b == 0).unwrap_or(0);
-        if ARGS.len() <= end.saturating_sub(start) {
-            dtb_patched[start..end].fill(0);
-            dtb_patched[start..start + ARGS.len()].copy_from_slice(ARGS);
+    // the emulated PL011, without touching the ESP file. An unterminated or
+    // too-short bootargs string is left alone so DTB tokens stay intact.
+    let dtb_patched = match patch_chain_bootargs(dtb) {
+        Some(patched) => {
             con.puts(b"LINUX chain bootargs: ");
-            con.puts(ARGS);
+            con.puts(CHAIN_BOOTARGS);
             con.puts(b"\r\n");
+            patched
         }
-    }
+        None => dtb.to_vec(),
+    };
     let dtb = &dtb_patched[..];
     let boot = match linux::load_linux_image_detailed(image, dtb, Some(initrd)) {
         Ok(boot) => boot,
@@ -554,9 +729,14 @@ fn linux_boot_cb(tables: &mut thunks::GuestTables) -> u64 {
             con.puts(b"LINUX chain image reject: ");
             con.puts(error.as_str().as_bytes());
             con.puts(b"\r\n");
-            return 0x8000_0000_0000_0002;
+            return HANDOFF_FAIL;
         }
     };
+    if !linux_handoff_valid(&boot, tables.code_base as u64, tables.code_bytes) {
+        con.puts(b"LINUX chain: invalid handoff state\r\n");
+        return HANDOFF_FAIL;
+    }
+    log_linux_handoff(&con, &boot, tables.code_base as u64, tables.code_bytes);
     con.puts(b"LINUX chain direct handoff\r\n");
     linux::run_linux_image(&con, &boot, tables.code_base, tables.code_bytes, tables.tsc_hz)
 }
@@ -582,6 +762,7 @@ where
     con.puts(b"\r\n");
 
     let mut iter = 0u64;
+    let mut stalls = 0u64;
     loop {
         let stop = machine.run(100_000);
         iter += 1;
@@ -600,23 +781,38 @@ where
             con.puts(b"\r\n");
         }
         match stop {
-            Stop::Budget => continue,
+            Stop::Budget => {
+                stalls = 0;
+                continue;
+            }
             Stop::Idle | Stop::Waiting => {
                 let label: &[u8] = if matches!(stop, Stop::Idle) { b"Idle" } else { b"Waiting" };
-                con.puts(b"DIAG-HALT ");
-                con.puts(label);
-                con.puts(b" pc=0x");
-                con.hex(machine.cpu.pc, 16);
-                con.puts(b"\r\n");
+                stalls += 1;
+                // An idle guest that never becomes runnable is a hang, not a
+                // reason to spin forever inside the diagnostic loop.
+                if stalls >= DIAG_MAX_STALLS {
+                    con.puts(b"DIAG-STALL ");
+                    con.puts(label);
+                    con.puts(b" pc=0x");
+                    con.hex(machine.cpu.pc, 16);
+                    con.puts(b"\r\n");
+                    return diag_loop_finish(con, HANDOFF_FAIL);
+                }
+                if stalls == 1 {
+                    con.puts(b"DIAG-HALT ");
+                    con.puts(label);
+                    con.puts(b" pc=0x");
+                    con.hex(machine.cpu.pc, 16);
+                    con.puts(b"\r\n");
+                }
                 continue;
             }
             Stop::Breakpoint(pc) if pc == SENTINEL_PC => {
                 con.puts(b"MACHINE DONE\r\n");
-                host::diag_finish(con);
-                unsafe { host::restore_diag_idt() };
-                return 0;
+                return diag_loop_finish(con, 0);
             }
             Stop::Breakpoint(pc) => {
+                stalls = 0;
                 let word = *(pc as *const u32);
                 let imm = ((word >> 5) & 0xffff) as u16;
                 let sp = machine.cpu.state.sp as *const u64;
@@ -654,12 +850,17 @@ where
                 con.puts(b" sp=0x");
                 con.hex(machine.cpu.state.sp, 16);
                 con.puts(b"\r\n");
-                host::diag_finish(con);
-                unsafe { host::restore_diag_idt() };
-                return 0x8000_0000_0000_0002;
+                return diag_loop_finish(con, HANDOFF_FAIL);
             }
         }
     }
+}
+
+#[cfg(all(target_os = "uefi", feature = "diag", not(feature = "linux-boot")))]
+fn diag_loop_finish(con: &Con, status: u64) -> u64 {
+    host::diag_finish(con);
+    unsafe { host::restore_diag_idt() };
+    status
 }
 
 #[cfg(target_os = "uefi")]
@@ -915,5 +1116,100 @@ mod tests {
         assert_eq!(thunks::slot_from_svc(1), Some(1));
         assert_eq!(thunks::slot_from_svc(44), Some(44));
         assert_eq!(thunks::slot_from_svc(0), None);
+    }
+
+    #[test]
+    fn half_open_ranges_reject_wrap_and_touching_edges() {
+        assert!(ranges_overlap(0x1000, 0x100, 0x10f0, 0x10));
+        assert!(!ranges_overlap(0x1000, 0x100, 0x1100, 0x10));
+        assert!(!ranges_overlap(0x1000, 0x100, 0x1100, 0));
+        assert!(!ranges_overlap(0x1000, 0x100, 0x1100, 1));
+        assert!(ranges_overlap(u64::MAX - 0x10, 0x40, 0, 0x20));
+        assert!(range_contains(0x1000, 0x2000, 0x1800, 0x800));
+        assert!(!range_contains(0x1000, 0x2000, 0x1800, 0x801));
+        assert!(!range_contains(0x1000, 0x2000, 0x1000, 0));
+    }
+
+    #[test]
+    fn pinned_code_bases_are_checked_against_guest_ram() {
+        let code_bytes = (CODE_WINDOW_PAGES * 4096) as u64;
+        let guest = (0x4000_0000u64, 0x4000_0000usize);
+        assert!(ranges_overlap(0x7000_0000, code_bytes, guest.0, guest.1 as u64));
+        assert!(!ranges_overlap(0x8000_0000, code_bytes, guest.0, guest.1 as u64));
+        assert!(!ranges_overlap(CODE_WINDOW_BASES[0], code_bytes, 0x4000_0000, 0x1000_0000));
+    }
+
+    #[cfg(feature = "linux-boot")]
+    fn sample_boot() -> linux::LinuxBoot {
+        linux::LinuxBoot {
+            entry: 0x4000_0000,
+            dtb: 0x4100_0000,
+            initramfs: None,
+            ram_base: 0x4000_0000,
+            ram_size: 0x1000_0000,
+        }
+    }
+
+    #[cfg(feature = "linux-boot")]
+    #[test]
+    fn linux_entry_state_matches_boot_protocol() {
+        let boot = sample_boot();
+        let state = linux_entry_state(&boot);
+        assert_eq!(state.x0, boot.dtb);
+        assert_eq!((state.x1, state.x2, state.x3, state.x30), (0, 0, 0, 0));
+        assert_eq!(state.daif, 0);
+        assert_eq!(state.tpidr, 0);
+        assert!(linux_handoff_valid(&boot, 0x7000_0000, CODE_WINDOW_PAGES * 4096));
+    }
+
+    #[cfg(feature = "linux-boot")]
+    #[test]
+    fn handoff_rejects_bad_dtb_entry_and_code_window() {
+        let mut boot = sample_boot();
+        boot.dtb = 0x3000_0000;
+        assert!(!linux_handoff_valid(&boot, 0x7000_0000, CODE_WINDOW_PAGES * 4096));
+
+        let mut boot = sample_boot();
+        boot.entry = 0x5000_0000;
+        assert!(!linux_handoff_valid(&boot, 0x7000_0000, CODE_WINDOW_PAGES * 4096));
+
+        let mut boot = sample_boot();
+        boot.dtb = 0x4100_0004;
+        assert!(!linux_handoff_valid(&boot, 0x7000_0000, CODE_WINDOW_PAGES * 4096));
+
+        let boot = sample_boot();
+        assert!(!linux_handoff_valid(&boot, 0x4100_0000, 4096));
+        assert!(!linux_handoff_valid(&boot, 0x7000_0000, usize::MAX));
+    }
+
+    #[cfg(feature = "linux-boot")]
+    #[test]
+    fn bootargs_patch_stays_inside_the_original_string() {
+        let mut dtb = b"console=ttyS0,115200 loglevel=8 nosmp initcall_debug\0".to_vec();
+        let tail = [0xde, 0xad, 0xbe, 0xef];
+        dtb.extend_from_slice(&tail);
+        let patched = patch_chain_bootargs(&dtb).unwrap();
+        assert_eq!(&patched[..CHAIN_BOOTARGS.len()], CHAIN_BOOTARGS);
+        assert_eq!(patched[CHAIN_BOOTARGS.len()], 0);
+        assert_eq!(&patched[dtb.len() - tail.len()..], &tail);
+    }
+
+    #[cfg(feature = "linux-boot")]
+    #[test]
+    fn bootargs_patch_rejects_unterminated_or_oversized_strings() {
+        let unterminated = b"console=ttyS0 earlyprintk".to_vec();
+        assert!(patch_chain_bootargs(&unterminated).is_none());
+
+        let mut short = b"x=\0".to_vec();
+        short.splice(0..2, b"console=".iter().copied());
+        assert!(patch_chain_bootargs(&short).is_none());
+
+        let long = [b'c'; CHAIN_BOOTARGS_MAX + 16];
+        let mut dtb = b"console=".to_vec();
+        dtb.extend_from_slice(&long);
+        dtb.push(0);
+        assert!(patch_chain_bootargs(&dtb).is_none());
+
+        assert!(patch_chain_bootargs(b"nonsense\0").is_none());
     }
 }
