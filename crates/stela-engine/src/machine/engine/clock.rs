@@ -993,7 +993,9 @@ impl Clock {
             // single-PE handoff. The serialized shared clock would overwrite
             // the scaled value with a stale offset, which then clamps the
             // guest's inline count read and freezes its delay loop.
-            return self.read_at(counter());
+            let count = self.read_at(counter());
+            self.last_published = count;
+            return count;
         }
         let count = match &mut self.shared {
             Some(attachment) => {
@@ -1020,12 +1022,16 @@ impl Clock {
     /// The serialized count at host counter value `host`.
     fn read_at(&mut self, host: u64) -> u64 {
         if self.count.per_tsc != 0 {
-            let scaled = ((host.wrapping_sub(self.count.base) as u128
+            // A host sample before `base` is no reason to wrap into a
+            // huge, negative-looking count: treat it as time before the
+            // rebase and let `last` hold. A rebase resets both counts in
+            // `native()`, so no stale clamp needs a heuristic here.
+            let scaled = ((host.saturating_sub(self.count.base) as u128
                 * self.count.per_tsc as u128) >> 64) as u64;
-            if self.count.last > scaled.saturating_add(1 << 32) {
-                self.count.last = 0; tag_write(6, 0);
-            }
-            self.count.last = scaled.max(self.count.last); tag_write(7, self.count.last);
+            // The published count is a floor too: clearing the reader's
+            // clamp before a run must not let a later read go back.
+            let count = scaled.max(self.last_published).max(self.count.last);
+            self.count.last = count; tag_write(7, count);
             LAST_WRITE_HOST.store(host, core::sync::atomic::Ordering::Relaxed);
             LAST_WRITE_SCALED.store(scaled, core::sync::atomic::Ordering::Relaxed);
             LAST_WRITE_BASE.store(self.count.base, core::sync::atomic::Ordering::Relaxed);
@@ -1449,16 +1455,19 @@ impl Clock {
         };
     }
 
-    /// Advance the last published guest count from the host counter without
-    /// rebasing the native reader.
+    /// Advance the last published guest count from a host counter sample,
+    /// without rebasing the native reader. Neither publication goes back,
+    /// even when `host` precedes `base` or the shared count held earlier.
     pub(super) fn advance(&mut self, host: u64) {
-        let value = if self.count.per_tsc != 0 {
-            ((host.wrapping_sub(self.count.base) as u128 * self.count.per_tsc as u128) >> 64) as u64
-        } else {
-            self.read_at(host)
-        };
-        self.count.last = value; tag_write(10, value);
-        self.last_published = value;
+        let scaled = (self.count.per_tsc != 0).then(|| {
+            ((host.saturating_sub(self.count.base) as u128 * self.count.per_tsc as u128) >> 64)
+                as u64
+        });
+        let value = scaled.map_or_else(|| self.read_at(host), |scaled| scaled);
+        let published = value.max(self.last_published);
+        self.count.last = published.max(self.count.last);
+        self.last_published = published;
+        tag_write(10, published);
         LAST_WRITER.store(2, core::sync::atomic::Ordering::Relaxed);
     }
 
@@ -1471,8 +1480,9 @@ impl Clock {
         self.publish_state();
     }
 
-    /// Clear the native clamp before a run: a previous native `read_count`
-    /// may have written a stale wrapped value into it.
+    /// Clear the native reader's clamp before a run: a previous native
+    /// `read_count` may have written a stale value into it. This does not
+    /// lower the published count that [`Self::last`] reports.
     pub(super) fn clear_native_clamp(&mut self) {
         self.count.last = 0;
     }
@@ -1482,13 +1492,14 @@ impl Clock {
         &self.count as *const _ as u64
     }
 
-    /// Native reader state: base, per-TSC scale, last published count.
+    /// Native reader state: base, per-TSC scale, last published count (as
+    /// [`Self::last`] reports it), and the last write's host/scaled/value.
     pub(super) fn debug_state(&self) -> (u64, u64, u64, u64, u64, u64) {
         use core::sync::atomic::Ordering::Relaxed;
         (
             self.count.base,
             self.count.per_tsc,
-            self.count.last,
+            self.last(),
             LAST_WRITE_HOST.load(Relaxed),
             LAST_WRITE_SCALED.load(Relaxed),
             LAST_WRITE_VALUE.load(Relaxed),
@@ -1506,12 +1517,22 @@ impl Clock {
 
     /// Native count reads at the host counter `((tsc - base) * per_tsc) >>
     /// 64` ([`super::Host::tsc_counter`]): where they find this reader.
+    /// The base and scale are published as one pair; with no scale there is
+    /// no base either. A rebase forgets both the reader's clamp and the
+    /// count published under the old base.
     pub(super) fn native(&mut self, (base, per_tsc): (u64, u64)) {
-        self.count.base = base;
+        use core::sync::atomic::Ordering::Relaxed;
+        self.count.base = if per_tsc == 0 { 0 } else { base };
         self.count.per_tsc = per_tsc;
-        // A new TSC publication rebases the count; the old clamp belongs to
-        // the former base and must not survive as a stale (wrapped) value.
-        self.count.last = 0; tag_write(11, 0);
+        self.count.last = 0;
+        self.last_published = 0;
+        tag_write(11, 0);
+        LAST_WRITE_HOST.store(base, Relaxed);
+        LAST_WRITE_SCALED.store(0, Relaxed);
+        LAST_WRITE_BASE.store(self.count.base, Relaxed);
+        LAST_WRITE_VALUE.store(0, Relaxed);
+        LAST_HOST.store(base, Relaxed);
+        LAST_WRITER.store(4, Relaxed);
         self.publish_state();
     }
 
@@ -1543,3 +1564,92 @@ impl Clock {
 
 #[cfg(test)]
 mod tests;
+
+/// Invariants of the native reader's publication, kept here so a counter
+/// change cannot silently reintroduce a stale clamp or a wrapped count.
+#[cfg(test)]
+mod counter_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn native_rebases_paired_base_and_scale_and_resets_both_counts() {
+        let mut clock = Clock::default();
+        let scale = u64::MAX;
+        clock.native((10_000, scale));
+        assert!(clock.reads_natively());
+        assert_eq!(clock.debug_state().0, 10_000);
+        assert_eq!(clock.debug_state().1, scale);
+        clock.advance(10_100);
+        assert_eq!(clock.last(), 99);
+        assert_eq!(clock.debug_state().2, clock.last());
+
+        // A new TSC publication starts from a new base: neither the old
+        // clamp nor the old published count may survive the rebase.
+        clock.native((20_000, scale));
+        assert_eq!(clock.count.base, 20_000);
+        assert_eq!(clock.count.per_tsc, scale);
+        assert_eq!(clock.count.last, 0);
+        assert_eq!(clock.last_published, 0);
+        assert_eq!(clock.last(), 0);
+        assert_eq!(clock.debug_state().2, 0);
+        clock.advance(20_002);
+        assert_eq!(clock.last(), 1);
+        assert_eq!(clock.count.last, 1);
+
+        // With no scale the reader is gone, and so is its base.
+        clock.native((9_000, 0));
+        assert_eq!(clock.count.base, 0);
+        assert_eq!(clock.count.per_tsc, 0);
+        assert!(!clock.reads_natively());
+        assert_eq!(clock.count.last, 0);
+        assert_eq!(clock.last(), 0);
+    }
+
+    #[test]
+    fn advance_and_native_reads_never_wrap_before_base_or_lower_last() {
+        let mut clock = Clock::default();
+        let scale = u64::MAX;
+        clock.native((1_000, scale));
+        let scaled =
+            |host: u64| ((host.saturating_sub(1_000) as u128 * scale as u128) >> 64) as u64;
+        let mut previous = 0u64;
+        // A host sample before `base` is time before the rebase, not a
+        // wrapped count near u64::MAX. Every other sample only adds time.
+        for host in [1_000u64, 1_100, 900, 1_050, 1_000] {
+            let expected = previous.max(scaled(host));
+            clock.advance(host);
+            assert_eq!(clock.last(), expected);
+            assert_eq!(clock.debug_state().2, clock.last());
+            assert!(clock.count.last < 1 << 63);
+            previous = expected;
+        }
+        assert_eq!(clock.read_at(0), previous);
+        assert!(clock.read(|| 0) < 1 << 63);
+    }
+
+    #[test]
+    fn clearing_the_native_clamp_does_not_lower_the_published_count() {
+        let mut clock = Clock::default();
+        clock.native((0, u64::MAX));
+        assert_eq!(clock.read(|| 100), 99);
+        clock.clear_native_clamp();
+        assert_eq!(clock.count.last, 0);
+        assert_eq!(clock.read(|| 50), 99);
+        assert_eq!(clock.last(), 99);
+        assert_eq!(clock.debug_state().2, 99);
+    }
+
+    #[test]
+    fn a_large_forward_jump_is_time_not_a_stale_clamp() {
+        let mut clock = Clock::default();
+        let scale = u64::MAX;
+        clock.native((0, scale));
+        let scaled = |host: u64| ((host as u128 * scale as u128) >> 64) as u64;
+        assert_eq!(clock.read(|| 100), scaled(100));
+        let jumped = 100 + (1 << 40);
+        assert_eq!(clock.read(|| jumped), scaled(jumped));
+        assert_eq!(clock.last(), scaled(jumped));
+        assert!(clock.last() > 1 << 39);
+        assert_eq!(clock.debug_state().2, clock.last());
+    }
+}

@@ -67,10 +67,16 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 self.clock.native(tsc);
             }
         }
-        let offset = registers::count_alias_offset(&self.cpu);
         self.clock.advance(self.host.counter());
-        self.clock.clear_native_clamp();
-        self.clock.detach_shared_for_native();
+        if self.clock.reads_natively() {
+            // Only a native reader needs its own zeroed CountState: a
+            // shared ceiling or offset would clamp the scaled count.
+            self.clock.clear_native_clamp();
+            self.clock.detach_shared_for_native();
+        }
+        // The thunk subtracts the alias offset from the count the clock
+        // publishes, so the refreshed cells must carry that same offset.
+        let offset = registers::count_alias_offset(&self.cpu);
         self.mirrors.refresh_count(offset);
     }
 
@@ -1577,5 +1583,78 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.profile_code(installed, code.len(), step_timing::CodeRegion::Probe);
         self.lookup_dispatchers[usize::from(btype)] = Some(installed);
         Some(installed.0 as u64)
+    }
+}
+
+/// What a mirror refresh may not lose: the published count never goes back,
+/// the native reader keeps one base/scale pair, and both count cells carry
+/// the offset the thunk subtracts.
+#[cfg(test)]
+mod counter_hardening_tests {
+    use super::*;
+    use crate::machine::engine::tests::machine;
+
+    const BASE: u64 = 5_000;
+    const SCALE: u64 = 1 << 32;
+
+    fn machine_with_native_count() -> Machine<tests::FakeHost, NoDevices> {
+        let mut machine = machine(&[]);
+        machine.cpu.pstate = Pstate::reset(1);
+        machine.host.tsc_counter = Some((BASE, SCALE));
+        machine.host.now = BASE;
+        machine.host.counter_step = 0;
+        machine
+            .cpu
+            .registers
+            .set(SystemRegister::CNTVOFF_EL2, 0, 0x1234);
+        for index in COUNT_MIRRORS {
+            machine.mirrors[index] = register_read::Cell {
+                readable: 1,
+                value: 0,
+            };
+        }
+        machine
+    }
+
+    #[test]
+    fn refresh_mirrors_keeps_the_count_monotonic_and_refreshes_the_alias_offset() {
+        let mut machine = machine_with_native_count();
+        let offset = super::super::registers::count_alias_offset(&machine.cpu);
+        assert_eq!(offset, 0x1234);
+        let mut previous = machine.clock.last();
+        for elapsed in [0, 1, 7, 64, 1_024] {
+            machine.host.now = BASE + elapsed;
+            machine.refresh_mirrors();
+            let last = machine.clock.last();
+            assert!(last >= previous, "the published count went back");
+            let state = machine.clock.debug_state();
+            assert_eq!(state.0, BASE);
+            assert_eq!(state.1, SCALE);
+            assert_eq!(state.2, last);
+            for index in COUNT_MIRRORS {
+                assert_eq!(machine.mirrors[index].readable, 1);
+                assert_eq!(machine.mirrors[index].value, offset);
+            }
+            previous = last;
+        }
+    }
+
+    #[test]
+    fn refresh_mirrors_before_base_does_not_wrap_the_count() {
+        let mut machine = machine_with_native_count();
+        machine.host.now = BASE + 1_024;
+        machine.refresh_mirrors();
+        let published = machine.clock.last();
+        let offset = super::super::registers::count_alias_offset(&machine.cpu);
+
+        machine.host.now = BASE.saturating_sub(10);
+        machine.refresh_mirrors();
+        assert_eq!(machine.clock.last(), published);
+        assert!(machine.clock.debug_state().2 < 1 << 63);
+        assert_eq!(machine.clock.debug_state().0, BASE);
+        assert_eq!(machine.clock.debug_state().1, SCALE);
+        for index in COUNT_MIRRORS {
+            assert_eq!(machine.mirrors[index].value, offset);
+        }
     }
 }
