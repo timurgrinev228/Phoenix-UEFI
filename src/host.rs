@@ -1012,10 +1012,13 @@ impl Host for UefiHost {
                     crate::thunks::slog(b" new=");
                     crate::thunks::slog_u64(cpu.state.x[8]);
                     crate::thunks::slog(b" pte=");
-                    // x4 is a guest fixmap VA; the host's mirrored fixmap
-                    // tables let us read it directly.
-                    crate::thunks::slog_u64(unsafe {
-                        core::ptr::read_volatile(cpu.state.x[4] as *const u64)
+                    let index = (cpu.state.x[4] >> 12) & 0x1ff;
+                    let bm_pte = (0xffff_8000_817f_f000u64 - alias) + index * 8;
+                    let mut pte_word = [0u8; 8];
+                    crate::thunks::slog_u64(if self.read_ram(bm_pte, &mut pte_word) {
+                        u64::from_le_bytes(pte_word)
+                    } else {
+                        0
                     });
                 }
                 crate::thunks::slog(b"\n");
