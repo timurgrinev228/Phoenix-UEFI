@@ -488,6 +488,42 @@ pub struct UefiHost {
 }
 
 impl UefiHost {
+    /// Physical page of a guest `clear_page()` destination. Linear aliases
+    /// are a direct subtraction; the fixmap window is walked through TTBR1.
+    #[cfg(feature = "linux-boot")]
+    fn clear_page_phys(&mut self, va: u64) -> Option<u64> {
+        use stela_engine::machine::Host as _;
+        let ram_base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
+        let alias = 0xffff_8000_0000_0000u64.wrapping_add(ram_base);
+        if va >= alias && va.wrapping_sub(alias) < 0x0800_0000 {
+            return Some(va.wrapping_sub(alias) & !0xfff);
+        }
+        if self.cpu.is_null() {
+            return None;
+        }
+        let mut table = unsafe { (*self.cpu).registers.get(Register::TTBR1_EL1, 0) }
+            & 0x0000_ffff_ffff_f000;
+        for shift in [39u32, 30, 21] {
+            let mut word = [0u8; 8];
+            if !self.read_ram(
+                table.wrapping_add(((va >> shift) & 0x1ff) * 8),
+                &mut word,
+            ) {
+                return None;
+            }
+            let descriptor = u64::from_le_bytes(word);
+            if descriptor & 3 != 3 {
+                return None;
+            }
+            table = descriptor & 0x0000_ffff_ffff_f000;
+        }
+        let mut word = [0u8; 8];
+        if !self.read_ram(table.wrapping_add(((va >> 12) & 0x1ff) * 8), &mut word) {
+            return None;
+        }
+        Some(u64::from_le_bytes(word) & 0x0000_ffff_ffff_f000)
+    }
+
     pub fn new(exec_base: usize, code_bytes: usize, tsc_hz: u64) -> Self {
         Self { exec_base, code_bytes, tsc_hz, cpu: core::ptr::null() }
     }
@@ -705,6 +741,31 @@ impl Host for UefiHost {
     fn discard_code(&mut self) {}
 
     unsafe fn execute(&mut self, code: NativeCode, guest: &mut GuestState) -> NativeExit {
+        #[cfg(feature = "linux-boot")]
+        if crate::host::linux_mmu_ready() && !self.cpu.is_null() {
+            use stela_compiler::block::ExitKind;
+            let pc = (*self.cpu).pc;
+            if (0xffff_8000_80bf_5340..0xffff_8000_80bf_5390).contains(&pc) {
+                if let Some(phys) = self.clear_page_phys(guest.x[0]) {
+                    self.write_ram(phys, &[0u8; 4096]);
+                    static FAST: AtomicUsize = AtomicUsize::new(0);
+                    let n = FAST.fetch_add(1, Ordering::Relaxed);
+                    if n % 1024 == 0 {
+                        crate::thunks::slog(b"CLEAR-FAST #");
+                        crate::thunks::slog_u64(n as u64);
+                        crate::thunks::slog(b" va=0x");
+                        crate::thunks::slog_u64(guest.x[0]);
+                        crate::thunks::slog(b" phys=0x");
+                        crate::thunks::slog_u64(phys);
+                        crate::thunks::slog(b"\n");
+                    }
+                    return NativeExit::Exit {
+                        next_pc: guest.x[30],
+                        kind: ExitKind::Return as u64,
+                    };
+                }
+            }
+        }
         #[cfg(all(feature = "diag", not(feature = "linux-boot")))]
         {
             let n = GPC_LOG.fetch_add(1, Ordering::Relaxed);

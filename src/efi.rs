@@ -266,3 +266,16 @@ pub fn path16(path: &[u8]) -> [u16; 128] {
     out[n] = 0;
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Con;
+
+    #[test]
+    fn null_console_writes_are_noops() {
+        let con = Con(core::ptr::null_mut());
+        con.puts(b"early console output");
+        con.hex(0x1234, 16);
+        con.u64dec(42);
+    }
+}

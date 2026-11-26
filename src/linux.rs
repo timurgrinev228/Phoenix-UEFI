@@ -1069,6 +1069,10 @@ pub fn run_linux_image(
         return 0x8000_0000_0000_0002;
     }
     crate::host::set_con(con);
+    // The thunk console is a second global pointer into firmware. Clear it
+    // too: any later SVC-side logging after our PML4 is loaded would jump
+    // through an unmapped TextOut.
+    crate::thunks::set_con(core::ptr::null_mut());
     // Our PML4 no longer maps firmware's ConOut. Any later console write
     // would jump through an unmapped pointer; route all post-MMU output to
     // COM1 through slog instead.

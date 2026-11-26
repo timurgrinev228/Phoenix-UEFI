@@ -304,6 +304,10 @@ fn restore_load_file2_state(state: (usize, usize, usize)) {
 }
 
 fn log(msg: &[u8]) {
+    #[cfg(target_os = "uefi")]
+    if crate::host::linux_mmu_ready() {
+        return;
+    }
     let p = CON.load(Ordering::Relaxed);
     if p == 0 { return; }
     let t = p as *mut TextOut;
