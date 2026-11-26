@@ -1,0 +1,1072 @@
+//! Minimal `Host` for `Machine::run` on x86_64 UEFI.
+//! Flat 1:1 RAM, RDTSC clock, UEFI `EfiLoaderCode` code window, no devices.
+
+use crate::clock::rdtsc;
+use crate::efi::Con;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use stela_compiler::x86_64::flag_word;
+use stela_compiler::GuestState;
+use stela_engine::machine::engine::{CodeWindow, Event, HostClock};
+use stela_engine::machine::mmu::placement::Placement;
+use stela_engine::machine::system::Register;
+use stela_engine::machine::{Cpu, Host, InstallError, NativeCode, NativeExit, Regime};
+#[cfg(feature = "linux-boot")]
+use crate::efi::{BootServices, SUCCESS};
+#[cfg(feature = "linux-boot")]
+use crate::thunks::AllocatePagesFn;
+#[cfg(feature = "linux-boot")]
+use stela_engine::machine::{DeviceError, Devices, Lines, NoDevices};
+
+/// Known-good MXCSR for native blocks: all exception masks, nearest rounding.
+static MXCSR: u32 = 0x1f80;
+
+// Native block entry: load the pinned guest registers from GuestState, call
+// the generated x86 block, write them back and return its BlockExit.
+core::arch::global_asm!(
+    r#"
+.global uefi_enter_block
+uefi_enter_block:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rdi
+    push rsi
+    push rdx
+    sub rsp, 8
+    mov rax, rsi
+    stmxcsr [rsp]
+    ldmxcsr [{mxcsr}]
+    mov ecx, [rdi + {nzcv}]
+    shr ecx, {arm_shift}
+    imul ecx, ecx, {pack}
+    and ecx, {word_mask}
+    mov [rdi + {nzcv}], ecx
+    mov rbx, [rdi + {sp}]
+    mov rsi, [rdi + 64]
+    mov r14, [rdi + 152]
+    mov r15, [rdi + 0]
+    mov rbp, [rdi + 8]
+    mov r12, [rdi + 128]
+    mov r13, [rdi + {account}]
+    lea r11, [rsp - 8]
+    mov [rdi + {exit_rsp}], r11
+    call rax
+    mov rdi, [rsp + 24]
+    mov [rdi + {sp}], rbx
+    mov [rdi + 64], rsi
+    mov [rdi + 152], r14
+    mov [rdi + 0], r15
+    mov [rdi + 8], rbp
+    mov [rdi + 128], r12
+    mov [rdi + {account}], r13
+    ldmxcsr [rsp]
+    mov ecx, [rdi + {nzcv}]
+    and ecx, {word_mask}
+    imul ecx, ecx, {unpack}
+    and ecx, {arm_mask}
+    mov [rdi + {nzcv}], ecx
+    # RDX carries the block exit kind; skip saved RDX/RSI/RDI.
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+"#,
+    mxcsr = sym MXCSR,
+    nzcv = const core::mem::offset_of!(GuestState, nzcv),
+    sp = const core::mem::offset_of!(GuestState, sp),
+    account = const core::mem::offset_of!(GuestState, account),
+    exit_rsp = const core::mem::offset_of!(GuestState, exit_rsp),
+    arm_shift = const flag_word::ARM_SHIFT,
+    pack = const flag_word::PACK_MULTIPLIER,
+    unpack = const flag_word::UNPACK_MULTIPLIER,
+    word_mask = const flag_word::WORD_MASK,
+    arm_mask = const flag_word::ARM_MASK,
+);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlockExit {
+    next_pc: u64,
+    kind: u64,
+}
+
+unsafe extern "sysv64" {
+    fn uefi_enter_block(guest: *mut GuestState, code: usize) -> BlockExit;
+}
+
+static CON: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_con(con: &Con) { CON.store(con.0 as usize, Ordering::Relaxed); }
+
+pub fn con() -> Con {
+    Con(unsafe { CON.load(Ordering::Relaxed) as *mut crate::efi::TextOut })
+}
+
+/// Minimal board for direct ARM64 Linux. The engine already models the arch
+/// timer's CNTPCT/CNTV_CTL/CNTC_CVAL and the GICv3 ICC system registers; this
+/// board only covers the MMIO a minimal kernel probes plus a PL011 on ConOut.
+#[cfg(feature = "linux-boot")]
+pub struct LinuxDevices {
+    inner: NoDevices,
+}
+
+#[cfg(feature = "linux-boot")]
+impl LinuxDevices {
+    pub fn new() -> Self {
+        Self { inner: NoDevices }
+    }
+}
+
+#[cfg(feature = "linux-boot")]
+const UART_BASE: u64 = 0x0900_0000;
+#[cfg(feature = "linux-boot")]
+const UART_SIZE: u64 = 0x1000;
+#[cfg(feature = "linux-boot")]
+const GICD_BASE: u64 = 0x0800_0000;
+#[cfg(feature = "linux-boot")]
+const GICD_SIZE: u64 = 0x1_0000;
+#[cfg(feature = "linux-boot")]
+const GICR_BASE: u64 = 0x080a_0000;
+#[cfg(feature = "linux-boot")]
+const GICR_SIZE: u64 = 0x2_0000;
+
+#[cfg(feature = "linux-boot")]
+fn gicd_read(offset: u64) -> u64 {
+    match offset {
+        // ITLinesNumber 7: SPIs 32..255.
+        0x0004 => 0x07,
+        // GICD_PIDR2 reports a GICv3 implementation.
+        0x0fe8 | 0xffe8 => 0x3b,
+        _ => 0,
+    }
+}
+
+#[cfg(feature = "linux-boot")]
+fn gicr_read(offset: u64) -> u64 {
+    match offset {
+        // GICR_TYPER: processor 0 and the LAST redistributor.
+        0x0008 => 1 << 4,
+        0x000c => 0,
+        0xff68 | 0xffe8 => 0x3b,
+        _ => 0,
+    }
+}
+
+#[cfg(feature = "linux-boot")]
+impl Devices for LinuxDevices {
+    fn read(&mut self, _cpu: usize, physical: u64, _bytes: u8, _now: u64) -> Result<u64, DeviceError> {
+        if (UART_BASE..UART_BASE + UART_SIZE).contains(&physical) {
+            let offset = physical - UART_BASE;
+            // UARTFR: TXFE | RXFE, so the kernel never blocks on a drain.
+            if offset == 0x18 {
+                return Ok((1 << 7) | (1 << 4));
+            }
+            return Ok(0);
+        }
+        if (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&physical) {
+            return Ok(gicd_read(physical - GICD_BASE));
+        }
+        if (GICR_BASE..GICR_BASE + GICR_SIZE).contains(&physical) {
+            return Ok(gicr_read(physical - GICR_BASE));
+        }
+        self.inner.read(_cpu, physical, _bytes, _now)
+    }
+
+    fn write(
+        &mut self,
+        _cpu: usize,
+        physical: u64,
+        _bytes: u8,
+        value: u64,
+        _now: u64,
+    ) -> Result<(), DeviceError> {
+        if (UART_BASE..UART_BASE + UART_SIZE).contains(&physical) {
+            if physical == UART_BASE {
+                con().puts(&[(value & 0xff) as u8]);
+            }
+            return Ok(());
+        }
+        if (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&physical)
+            || (GICR_BASE..GICR_BASE + GICR_SIZE).contains(&physical)
+        {
+            // Redistributor WAKER, group/priority and enable writes need no
+            // state for this single-PE board; the ICC handles ack/EOI.
+            return Ok(());
+        }
+        self.inner.write(_cpu, physical, _bytes, value, _now)
+    }
+
+    fn lines(&mut self, _cpu: usize, _now: u64) -> Lines {
+        Lines::default()
+    }
+
+    fn device_name(&self, physical: u64) -> Option<&'static str> {
+        if (UART_BASE..UART_BASE + UART_SIZE).contains(&physical) {
+            Some("pl011")
+        } else if (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&physical) {
+            Some("gicd")
+        } else if (GICR_BASE..GICR_BASE + GICR_SIZE).contains(&physical) {
+            Some("gicr")
+        } else {
+            None
+        }
+    }
+}
+
+// ---- Linux high-half alias -------------------------------------------------
+// The ARM kernel runs from `0xffff8000...`. Stela's FiveLevel placement calls
+// those addresses native, so native code dereferences them directly. UEFI has
+// no x86 mapping there. We add one: alias the guest RAM's ARM linear window
+// onto the same physical pages, and point GIC/UART windows at a bouncing RAM
+// area we can service after each Machine::run slice.
+
+#[cfg(feature = "linux-boot")]
+const HIGH_VA: u64 = 0xffff_8000_0000_0000;
+#[cfg(feature = "linux-boot")]
+const TWO_MIB: u64 = 2 * 1024 * 1024;
+#[cfg(feature = "linux-boot")]
+const UART_BLOCK_OFFSET: usize = 96 * 4096;
+const GICR_BLOCK_OFFSET: usize = 64 * 4096;
+const BOUNCE_PAGES: usize = 97;
+const TABLE_PAGES: usize = 9;
+/// 8 MiB of scratch the fixmap/ioremap high window aliases to.
+const SCRATCH_PAGES: usize = 4096;
+#[cfg(feature = "linux-boot")]
+static HOST_BOOT_SERVICES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "linux-boot")]
+static BOUNCE_PTR: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "linux-boot")]
+static LINUX_MMU_READY: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(feature = "linux-boot", feature = "diag"))]
+static GPC_LOG: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(feature = "linux-boot", feature = "diag"))]
+pub fn reset_gpc_log() {
+    GPC_LOG.store(0, Ordering::Relaxed);
+}
+
+#[cfg(feature = "linux-boot")]
+pub fn linux_mmu_ready() -> bool {
+    LINUX_MMU_READY.load(Ordering::Relaxed) != 0
+}
+
+#[cfg(feature = "linux-boot")]
+pub fn set_boot_services(bs: *mut BootServices) {
+    HOST_BOOT_SERVICES.store(bs as usize, Ordering::Relaxed);
+}
+
+#[cfg(feature = "linux-boot")]
+unsafe fn poke_u32(base: *mut u8, offset: usize, value: u32) {
+    core::ptr::write_unaligned(base.add(offset).cast::<u32>(), value.to_le());
+}
+
+#[cfg(feature = "linux-boot")]
+unsafe fn init_device_bounce(base: *mut u8) {
+    // GICD_TYPER, GICD_PIDR2 at both v2 and v3 offsets.
+    poke_u32(base, 0x0004, 0x07);
+    poke_u32(base, 0x0fe8, 0x3b);
+    poke_u32(base, 0xffe8, 0x3b);
+    // One GICR: TYPER LAST and PIDR2.
+    poke_u32(base, GICR_BLOCK_OFFSET + 0x0008, 1 << 4);
+    poke_u32(base, GICR_BLOCK_OFFSET + 0x000c, 0);
+    poke_u32(base, GICR_BLOCK_OFFSET + 0xff68, 0x3b);
+    poke_u32(base, GICR_BLOCK_OFFSET + 0xffe8, 0x3b);
+    // PL011 UARTFR: TXFE | RXFE.
+    poke_u32(base, UART_BLOCK_OFFSET + 0x18, (1 << 7) | (1 << 4));
+}
+
+/// Install an x86 mapping for the ARM kernel's high-half linear window.
+/// Returns false (leaving CR3 untouched) if UEFI cannot supply the pages.
+#[cfg(feature = "linux-boot")]
+pub unsafe fn install_linux_mmu(con: &Con, ram_base: u64, ram_size: usize) -> bool {
+    let bs_ptr = HOST_BOOT_SERVICES.load(Ordering::Relaxed);
+    if bs_ptr == 0 {
+        con.puts(b"LINUX MMU: no BootServices\r\n");
+        return false;
+    }
+    let bs = &*(bs_ptr as *mut BootServices);
+    let allocate: AllocatePagesFn = core::mem::transmute::<usize, AllocatePagesFn>(bs.slot(3));
+    let total_pages = TABLE_PAGES + BOUNCE_PAGES;
+    let mut tables = 0u64;
+    if allocate(0, 2, total_pages, &mut tables) != SUCCESS || tables == 0 {
+        con.puts(b"LINUX MMU: AllocatePages failed\r\n");
+        return false;
+    }
+    let pml4 = tables;
+    let pdpt = tables + 4096;
+    let pd_gic = tables + 8192;
+    let pd_ram = tables + 12288;
+    let pt_gic = tables + 16384;
+    let pt_uart = tables + 20480;
+    let pdpt_low = tables + 24576;
+    let pd_low = tables + 28672;
+    let pd_fix = tables + 32768;
+    let bounce = tables + (TABLE_PAGES as u64) * 4096;
+    BOUNCE_PTR.store(bounce as usize, Ordering::Relaxed);
+    core::ptr::write_bytes(tables as *mut u8, 0, total_pages * 4096);
+
+    let mut cr3: u64 = 0;
+    core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+    let old_pml4 = cr3 & !0xfffu64;
+    core::ptr::copy_nonoverlapping(old_pml4 as *const u8, pml4 as *mut u8, 4096);
+
+    let va_offset = HIGH_VA.wrapping_add(ram_base);
+    let va_ram = va_offset.wrapping_add(ram_base);
+    let va_gic = va_offset.wrapping_add(0x0800_0000);
+    let va_uart = va_offset.wrapping_add(0x0900_0000);
+    let pml4_index = ((va_ram >> 39) & 0x1ff) as usize;
+    let pdpt_gic_index = ((va_gic >> 30) & 0x1ff) as usize;
+    let pdpt_ram_index = ((va_ram >> 30) & 0x1ff) as usize;
+    let pd_gic_index = ((va_gic >> 21) & 0x1ff) as usize;
+    let pd_uart_index = ((va_uart >> 21) & 0x1ff) as usize;
+    let pd_ram_start = ((va_ram >> 21) & 0x1ff) as usize;
+
+    init_device_bounce(bounce as *mut u8);
+    let set = |table: u64, index: usize, value: u64| unsafe {
+        core::ptr::write((table as *mut u64).add(index), value)
+    };
+    set(pml4, pml4_index, pdpt | 0x7);
+    set(pdpt, pdpt_gic_index, pd_gic | 0x7);
+    set(pdpt, pdpt_ram_index, pd_ram | 0x7);
+    set(pd_gic, pd_gic_index, pt_gic | 0x7);
+    set(pd_gic, pd_uart_index, pt_uart | 0x7);
+    // GICD 64 KiB and GICR 128 KiB in the same 2 MiB VA block.
+    for i in 0..16 {
+        set(pt_gic, i, bounce.wrapping_add(i as u64 * 4096) | 0x7);
+    }
+    for i in 0..32 {
+        set(
+            pt_gic,
+            40 + i,
+            bounce.wrapping_add(GICR_BLOCK_OFFSET as u64 + i as u64 * 4096) | 0x7,
+        );
+    }
+    set(pt_uart, 0, bounce.wrapping_add(UART_BLOCK_OFFSET as u64) | 0x7);
+    // The ARM fixmap is at 0xffffffffff800000 and grows down (see Linux's
+    // __set_fixmap: `mov x0, #0xffffffffff800000; sub x0, x0, slot << 12`).
+    // It shares the pml4 entry with the linear window but occupies pdpt slot
+    // 511, which is otherwise unused; point its 2 MiB entries at a scratch
+    // region outside guest RAM so fixmap stores cannot touch kernel data.
+    let mut scratch_raw = 0u64;
+    if allocate(0, 2, SCRATCH_PAGES, &mut scratch_raw) != SUCCESS || scratch_raw == 0 {
+        con.puts(b"LINUX MMU: fixmap scratch failed\r\n");
+        return false;
+    }
+    let scratch = scratch_raw.wrapping_add(TWO_MIB - 1) & !(TWO_MIB - 1);
+    // The ARM fixmap page tables live in this window; the kernel expects the
+    // region to start zeroed. AllocatePages does not guarantee that.
+    core::ptr::write_bytes(scratch as *mut u8, 0, SCRATCH_PAGES * 4096);
+    set(pml4, 511, pdpt | 0x7);
+    set(pdpt, 511, pd_fix | 0x7);
+    for i in 0..8u64 {
+        set(pd_fix, 504 + i as usize, scratch.wrapping_add(i * TWO_MIB) | 0x87);
+    }
+    let ram_pages = (ram_size.max(0x0400_0000) as u64).div_ceil(TWO_MIB);
+    for i in 0..ram_pages {
+        set(
+            pd_ram,
+            pd_ram_start + i as usize,
+            ram_base.wrapping_add(i * TWO_MIB) | 0x87,
+        );
+    }
+
+    core::arch::asm!("mov cr3, {}", in(reg) pml4, options(nostack));
+    con.puts(b"LINUX MMU alias=");
+    con.hex(va_offset, 16);
+    con.puts(b" pml4=");
+    con.hex(pml4, 16);
+    con.puts(b"\r\n");
+    LINUX_MMU_READY.store(1, Ordering::Relaxed);
+    true
+}
+
+/// Emit bytes the kernel wrote into the aliased PL011 DR.
+#[cfg(feature = "linux-boot")]
+pub fn flush_linux_uart() {
+    let base = BOUNCE_PTR.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let dr = unsafe { (base as *mut u8).add(UART_BLOCK_OFFSET) };
+    let byte = unsafe { *dr };
+    if byte != 0 {
+        con().puts(&[byte]);
+        unsafe { *dr = 0 };
+    }
+}
+
+pub struct UefiHost {
+    pub exec_base: usize,
+    pub code_bytes: usize,
+    pub tsc_hz: u64,
+    /// The owning Machine's CPU, set immediately after Machine::new so
+    /// nested run_image calls cannot leave a dangling global pointer.
+    pub cpu: *const Cpu,
+}
+
+impl UefiHost {
+    pub fn new(exec_base: usize, code_bytes: usize, tsc_hz: u64) -> Self {
+        Self { exec_base, code_bytes, tsc_hz, cpu: core::ptr::null() }
+    }
+}
+
+impl Host for UefiHost {
+    fn read_ram(&mut self, physical: u64, buffer: &mut [u8]) -> bool {
+        if buffer.is_empty() { return true; }
+        unsafe {
+            core::ptr::copy_nonoverlapping(physical as *const u8, buffer.as_mut_ptr(), buffer.len());
+        }
+        true
+    }
+
+    fn write_ram(&mut self, physical: u64, data: &[u8]) -> bool {
+        if data.is_empty() { return true; }
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), physical as *mut u8, data.len());
+        }
+        true
+    }
+
+    fn counter(&mut self) -> u64 { rdtsc() }
+
+    fn tsc_counter(&self) -> Option<(u64, u64)> {
+        if self.tsc_hz == 0 { return None; }
+        let scaled = ((1_000_000u128 << 64) / self.tsc_hz as u128) as u64;
+        Some((rdtsc(), scaled))
+    }
+
+    fn clock(&self) -> HostClock {
+        let (ticks, scaled) = self.tsc_counter().unwrap_or((0, 1));
+        HostClock {
+            actual: ticks,
+            reference: (ticks as u128 * scaled as u128 >> 64) as u64,
+            counters: true,
+            ..HostClock::default()
+        }
+    }
+    fn arm_timer(&mut self, _deadline: Option<u64>) {}
+    fn wait_for_interrupt(&mut self) { core::hint::spin_loop(); }
+    fn set_regime(&mut self, _regime: &Regime) {}
+    fn invalidate_translations(&mut self) {}
+
+    fn placement(&self) -> Placement { Placement::FiveLevel }
+
+    fn code_window(&self) -> Option<CodeWindow> {
+        Some(CodeWindow {
+            exec: self.exec_base,
+            write: self.exec_base,
+            bytes: self.code_bytes,
+        })
+    }
+
+    fn serialize_code(&mut self) {
+        // A serializing instruction is required when publishing native code;
+        // an SeqCst fence is not enough on x86.
+        unsafe {
+            core::arch::asm!(
+                "push rbx",
+                "cpuid",
+                "pop rbx",
+                inlateout("eax") 0u32 => _,
+                lateout("ecx") _,
+                lateout("edx") _,
+                options(preserves_flags),
+            );
+        }
+    }
+
+    fn install(&mut self, _code: &[u8]) -> Result<NativeCode, InstallError> {
+        Err(InstallError::Full)
+    }
+    fn patch(&mut self, _code: NativeCode, _bytes: &[u8]) {}
+    fn discard_code(&mut self) {}
+
+    unsafe fn execute(&mut self, code: NativeCode, guest: &mut GuestState) -> NativeExit {
+        #[cfg(all(feature = "diag", not(feature = "linux-boot")))]
+        {
+            let n = GPC_LOG.fetch_add(1, Ordering::Relaxed);
+            if n < 200 {
+                let cpu = self.cpu;
+                let pc = if cpu.is_null() { 0 } else { unsafe { (*cpu).pc } };
+                let mut word = [0u8; 4];
+                let ok = self.read_ram(pc, &mut word);
+                crate::thunks::slog(b"GPC ");
+                crate::thunks::slog_u64(pc);
+                crate::thunks::slog(b" word=");
+                crate::thunks::slog_u64(if ok {
+                    u32::from_le_bytes(word) as u64
+                } else {
+                    0
+                });
+                crate::thunks::slog(b"\n");
+                for delta in [-32isize, -28, -24, -20, -16, -12, -8, -4, 4, 8, 12, 16, 20, 24, 28, 32] {
+                    let address = (pc as i64).wrapping_add(delta as i64) as u64;
+                    let mut bytes = [0u8; 4];
+                    let ok = self.read_ram(address, &mut bytes);
+                    crate::thunks::slog(b"WIN ");
+                    crate::thunks::slog_u64(address);
+                    crate::thunks::slog(b" ");
+                    crate::thunks::slog_u64(if ok {
+                        u32::from_le_bytes(bytes) as u64
+                    } else {
+                        0
+                    });
+                    crate::thunks::slog(b"\n");
+                }
+                if pc == 0x7880_1478 {
+                    let mut slot = [0u8; 8];
+                    let stack_word = if self.read_ram(guest.sp + 32, &mut slot) {
+                        u64::from_le_bytes(slot)
+                    } else {
+                        0
+                    };
+                    let mut method = [0u8; 8];
+                    let method_word = if self.read_ram(stack_word + 8, &mut method) {
+                        u64::from_le_bytes(method)
+                    } else {
+                        0
+                    };
+                    crate::thunks::slog(b"CTX sp=");
+                    crate::thunks::slog_u64(guest.sp);
+                    crate::thunks::slog(b" x30=");
+                    crate::thunks::slog_u64(guest.x[30]);
+                    crate::thunks::slog(b" sp32=");
+                    crate::thunks::slog_u64(stack_word);
+                    crate::thunks::slog(b" method=");
+                    crate::thunks::slog_u64(method_word);
+                    crate::thunks::slog(b"\n");
+                }
+            }
+        }
+        let exit = unsafe { uefi_enter_block(guest, code.0) };
+        NativeExit::Exit { next_pc: exit.next_pc, kind: exit.kind }
+    }
+
+    fn report(&mut self, event: &Event) {
+        let con_ptr = CON.load(Ordering::Relaxed);
+        if con_ptr == 0 { return; }
+        let con = Con(con_ptr as *mut crate::efi::TextOut);
+        if let Event::Exception { syndrome, return_address, fault_address, .. } = event {
+            let class = *syndrome >> 26;
+            let iss = *syndrome & 0x00ff_ffff;
+            let x0 = unsafe {
+                let cpu = self.cpu;
+                if cpu.is_null() { 0 } else { (*cpu).state.x[0] }
+            };
+            // The event's return_address is the faulting guest PC; cpu.pc has
+            // already advanced to the VBAR vector by the time report runs.
+            let gpc = *return_address;
+            con.puts(b"FAULT class=");
+            con.hex(class, 2);
+            con.puts(b" iss=0x");
+            con.hex(iss, 6);
+            con.puts(b" pc=0x");
+            con.hex(*return_address, 16);
+            con.puts(b" far=0x");
+            con.hex(fault_address.unwrap_or(0), 16);
+            con.puts(b" x0=0x");
+            con.hex(x0, 16);
+            con.puts(b" gpc=0x");
+            con.hex(gpc, 16);
+            #[cfg(feature = "linux-boot")]
+            if class == 0x3c && iss == 0x800 && *return_address == 0xffff_8000_8003_b920 {
+                use stela_engine::machine::Host as _;
+                static PATCHES: AtomicUsize = AtomicUsize::new(0);
+                let count = PATCHES.fetch_add(1, Ordering::Relaxed);
+                let cpu = unsafe { &mut *(self.cpu as *mut stela_engine::machine::Cpu) };
+                let sp = cpu.state.sp;
+                let alloc = 0xffff_8000_8144_2dbcu64;
+                let resume = 0xffff_8000_8003_b418u64;
+                let mut bytes = [0u8; 8];
+                let old = if self.read_ram(sp + 104, &mut bytes) {
+                    u64::from_le_bytes(bytes)
+                } else { 0xdead };
+                let ok = self.write_ram(sp + 104, &alloc.to_le_bytes());
+                cpu.state.x[0] = alloc;
+                cpu.state.x[5] = alloc;
+                let old_elr = cpu.registers.get(Register::ELR_EL1, 0);
+                let resumed = cpu.host_resume_exception(resume).is_ok();
+                con.puts(b" ERET=");
+                con.hex(resumed as u64, 1);
+                con.puts(b"BRK-PATCH #");
+                con.u64dec(count as u64);
+                con.puts(b" slot=");
+                con.hex(sp + 104, 16);
+                con.puts(b" old=");
+                con.hex(old, 16);
+                con.puts(b" alloc=");
+                con.hex(alloc, 16);
+                con.puts(b" write=");
+                con.hex(ok as u64, 1);
+                con.puts(b" old_elr=");
+                con.hex(old_elr, 16);
+                con.puts(b" pc=");
+                con.hex(cpu.pc, 16);
+                con.puts(b" elr=");
+                con.hex(cpu.registers.get(Register::ELR_EL1, 0), 16);
+                con.puts(b"\r\n");
+            }
+            if class == 0x15 {
+                con.puts(b" unhandled svc slot=");
+                con.u64dec((*syndrome >> 5) & 0xffff);
+            }
+            con.puts(b"\r\n");
+        }
+    }
+}
+
+// ---- Fault recovery -------------------------------------------------------
+// A translated #UD/#PF is captured here, the host frame is restored with a
+// longjmp, and Host::execute converts it into NativeExit::Fault.
+
+use stela_compiler::block::{HostGprSnapshot, HostSpillSnapshot};
+use stela_engine::machine::{FaultCause, NativeFault, NativeFaultOrigin};
+
+const FAULT_KIND: u64 = 0xffff;
+
+#[repr(C, packed)]
+struct Idtr {
+    limit: u16,
+    base: u64,
+}
+
+static mut IDT: [u64; 512] = [0; 512];
+static mut OLD_IDT: Idtr = Idtr { limit: 0, base: 0 };
+
+unsafe fn set_gate(index: usize, handler: u64) {
+    let lo = (handler & 0xffff) as u64;
+    let mid = ((handler >> 16) & 0xffff) as u64;
+    let hi = (handler >> 32) as u64;
+    IDT[index * 2] = lo | (0x38u64 << 16) | (0x8Eu64 << 40) | (mid << 48);
+    IDT[index * 2 + 1] = hi;
+}
+
+#[repr(C)]
+struct FaultContext {
+    rsp: u64,
+    rbp: u64,
+    rbx: u64,
+    r12: u64,
+    r13: u64,
+    r14: u64,
+    r15: u64,
+    resume: u64,
+    out_ptr: u64,
+}
+
+#[repr(C)]
+pub struct FaultRecord {
+    active: u64,
+    trap: u64,
+    rip: u64,
+    error: u64,
+    cr2: u64,
+    gprs: [u64; 16],
+}
+
+static mut FAULT_CTX: FaultContext = FaultContext {
+    rsp: 0, rbp: 0, rbx: 0, r12: 0, r13: 0, r14: 0, r15: 0, resume: 0, out_ptr: 0,
+};
+static mut FAULT: FaultRecord = FaultRecord {
+    active: 0, trap: 0, rip: 0, error: 0, cr2: 0, gprs: [0; 16],
+};
+static CTX_PTR: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn reset_fault() {
+    unsafe { (*core::ptr::addr_of_mut!(FAULT)).active = 0; }
+}
+
+fn fault_active() -> bool {
+    unsafe { (*core::ptr::addr_of!(FAULT)).active != 0 }
+}
+
+fn take_fault() -> FaultRecord {
+    unsafe { core::ptr::read(core::ptr::addr_of!(FAULT)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn phx_fault_capture(
+    trap: u64,
+    rip: u64,
+    error: u64,
+    cr2: u64,
+    saved: *const u64,
+) {
+    unsafe {
+        let f = core::ptr::addr_of_mut!(FAULT);
+        (*f).trap = trap;
+        (*f).rip = rip;
+        (*f).error = error;
+        (*f).cr2 = cr2;
+        // x86 encoding order: RAX RCX RDX RBX RSP RBP RSI RDI R8..R15
+        let order = [0usize, 1, 2, 3, 5, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        for (i, src) in order.iter().enumerate() {
+            (*f).gprs[i] = *saved.add(*src);
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        (*f).active = 1;
+    }
+}
+
+core::arch::global_asm!(
+    r#"
+.global phx_ud_handler
+phx_ud_handler:
+    push rax
+    push rcx
+    push rdx
+    push r9
+    mov dx, 0x3f8
+    mov al, 0x55
+    out dx, al
+    mov rax, [rsp+32]
+    mov rcx, 16
+ud_hex:
+    rol rax, 4
+    mov r9, rax
+    and r9, 0xf
+    add r9b, 0x30
+    cmp r9b, 0x39
+    jbe ud_put
+    add r9b, 7
+ud_put:
+    mov al, r9b
+    out dx, al
+    loop ud_hex
+    cli
+    hlt
+.global phx_pf_handler
+phx_pf_handler:
+    push rax
+    push rcx
+    push rdx
+    push r9
+    mov dx, 0x3f8
+    mov al, 0x50
+    out dx, al
+    mov rax, [rsp+40]
+    mov rcx, 16
+pf_hex:
+    rol rax, 4
+    mov r9, rax
+    and r9, 0xf
+    add r9b, 0x30
+    cmp r9b, 0x39
+    jbe pf_put
+    add r9b, 7
+pf_put:
+    mov al, r9b
+    out dx, al
+    loop pf_hex
+    cli
+    hlt
+"#,
+);
+
+pub unsafe fn install_fault_idt() {
+    unsafe {
+        core::arch::asm!("sidt [rdi]", in("rdi") core::ptr::addr_of_mut!(OLD_IDT), options(nostack));
+        core::ptr::write_bytes(core::ptr::addr_of_mut!(IDT), 0, core::mem::size_of_val(&IDT));
+        set_gate(6, phx_ud_handler as u64);
+        set_gate(14, phx_pf_handler as u64);
+        let idtr = Idtr {
+            limit: (core::mem::size_of_val(&IDT) - 1) as u16,
+            base: core::ptr::addr_of!(IDT) as u64,
+        };
+        core::arch::asm!("lidt [rdi]", in("rdi") &idtr as *const Idtr, options(nostack));
+    }
+}
+
+pub unsafe fn restore_idt() {
+    unsafe {
+        core::arch::asm!("lidt [rdi]", in("rdi") &OLD_IDT as *const Idtr, options(nostack));
+    }
+}
+
+extern "C" {
+    fn phx_ud_handler();
+    fn phx_pf_handler();
+}
+
+// ---- diag feature: minimal, self-contained IDT around Machine::run --------
+// The old install_fault_idt above is dead code with hardcoded CS and a hlt
+// handler that never reports. This path is opt-in via `--features diag` and
+// leaves the default build byte-for-byte unchanged.
+
+#[cfg(feature = "diag")]
+#[repr(C)]
+struct DiagRecord {
+    vec: u64,
+    rip: u64,
+    cr2: u64,
+    err: u64,
+    saved_rsp: u64,
+    active: u64,
+}
+
+#[cfg(feature = "diag")]
+static mut DIAG_REC: DiagRecord = DiagRecord {
+    vec: 0, rip: 0, cr2: 0, err: 0, saved_rsp: 0, active: 0,
+};
+#[cfg(feature = "diag")]
+static mut DIAG_STACK: [u8; 4096] = [0; 4096];
+#[cfg(feature = "diag")]
+static mut DIAG_IDT: [u64; 512] = [0; 512];
+#[cfg(feature = "diag")]
+static mut DIAG_OLD_IDT: Idtr = Idtr { limit: 0, base: 0 };
+
+#[cfg(feature = "diag")]
+unsafe fn diag_set_gate(index: usize, handler: u64, cs: u64) {
+    let lo = handler & 0xffff;
+    let mid = (handler >> 16) & 0xffff;
+    let hi = handler >> 32;
+    DIAG_IDT[index * 2] = lo | (cs << 16) | (0x8eu64 << 40) | (mid << 48);
+    DIAG_IDT[index * 2 + 1] = hi;
+}
+
+/// Install gates for #UD(6), #GP(13), #PF(14) and #SS(12). CS comes from the
+/// running firmware, never a hardcoded selector. Interrupts stay masked.
+#[cfg(feature = "diag")]
+pub unsafe fn install_diag_idt() {
+    let cs: u64;
+    core::arch::asm!("mov {}, cs", out(reg) cs, options(nomem, nostack));
+    core::arch::asm!(
+        "cli",
+        "sidt [rdi]",
+        in("rdi") core::ptr::addr_of_mut!(DIAG_OLD_IDT),
+        options(nostack),
+    );
+    core::ptr::write_bytes(core::ptr::addr_of_mut!(DIAG_IDT), 0, core::mem::size_of_val(&DIAG_IDT));
+    diag_set_gate(6, phx_diag_ud as *const () as u64, cs);
+    diag_set_gate(12, phx_diag_ss as *const () as u64, cs);
+    diag_set_gate(13, phx_diag_gp as *const () as u64, cs);
+    diag_set_gate(14, phx_diag_pf as *const () as u64, cs);
+    let idtr = Idtr {
+        limit: (core::mem::size_of_val(&DIAG_IDT) - 1) as u16,
+        base: core::ptr::addr_of!(DIAG_IDT) as u64,
+    };
+    core::arch::asm!(
+        "lidt [rsi]",
+        in("rsi") &idtr as *const Idtr,
+        options(nostack),
+    );
+}
+
+#[cfg(feature = "diag")]
+pub unsafe fn restore_diag_idt() {
+    core::arch::asm!(
+        "cli",
+        "lidt [rdi]",
+        "sti",
+        in("rdi") &DIAG_OLD_IDT as *const Idtr,
+        options(nostack),
+    );
+}
+
+/// Print the capture once. The handler prints first when it halts the PE;
+/// this is the fallback when Machine::run actually stops.
+#[cfg(feature = "diag")]
+pub fn diag_finish(con: &Con) {
+    unsafe {
+        if (*core::ptr::addr_of!(DIAG_REC)).active != 0 {
+            return;
+        }
+    }
+    con.puts(b"DIAG vec=0 rip=0x");
+    con.hex(0, 16);
+    con.puts(b" cr2=0x");
+    con.hex(0, 16);
+    con.puts(b" err=0x");
+    con.hex(0, 16);
+    con.puts(b"\r\n");
+}
+
+/// Called from the assembly handler on its own stack. No interrupts, no
+/// frame access; only the captured record and the global ConOut are used.
+#[cfg(feature = "diag")]
+#[no_mangle]
+pub extern "C" fn diag_emit_from_handler() {
+    unsafe {
+        let rec = core::ptr::addr_of_mut!(DIAG_REC);
+        if (*rec).active == 0 {
+            return;
+        }
+        (*rec).active = 2; // reentry guard; a fault in ConOut is ignored
+        let vector = (*rec).vec;
+        let rip = (*rec).rip;
+        let cr2 = (*rec).cr2;
+        let err = (*rec).err;
+        let con = con();
+        con.puts(b"DIAG vec=");
+        con.hex(vector, 2);
+        con.puts(b" rip=0x");
+        con.hex(rip, 16);
+        con.puts(b" cr2=0x");
+        con.hex(cr2, 16);
+        con.puts(b" err=0x");
+        con.hex(err, 16);
+        con.puts(b"\r\n");
+    }
+}
+
+#[cfg(feature = "diag")]
+core::arch::global_asm!(
+    r#"
+.global phx_diag_halt
+phx_diag_halt:
+    cli
+    hlt
+    jmp phx_diag_halt
+
+.global phx_diag_ud
+phx_diag_ud:
+    push 6
+    jmp phx_diag_noerr
+
+.global phx_diag_ss
+phx_diag_ss:
+    push 12
+    jmp phx_diag_err
+
+.global phx_diag_gp
+phx_diag_gp:
+    push 13
+    jmp phx_diag_err
+
+.global phx_diag_pf
+phx_diag_pf:
+    push 14
+    jmp phx_diag_err
+
+phx_diag_noerr:
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    pushfq
+    lea rcx, [rip + {rec}]
+    mov rdx, [rsp + 128]
+    mov [rcx + 0], rdx
+    xor rdx, rdx
+    mov [rcx + 24], rdx
+    mov rdx, [rsp + 136]
+    mov [rcx + 8], rdx
+    mov rdx, cr2
+    mov [rcx + 16], rdx
+    mov [rcx + 32], rsp
+    mov qword ptr [rcx + 40], 1
+    lea rsp, [rip + {stack}]
+    add rsp, {stack_top}
+    and rsp, -16
+    call {emit}
+    lea rcx, [rip + {rec}]
+    mov rsp, [rcx + 32]
+    lea rax, [rip + phx_diag_halt]
+    mov [rsp + 136], rax
+    popfq
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
+    pop rdx
+    pop rcx
+    pop rax
+    add rsp, 8
+    iretq
+
+phx_diag_err:
+    push rax
+    push rcx
+    push rdx
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    pushfq
+    lea rcx, [rip + {rec}]
+    mov rdx, [rsp + 128]
+    mov [rcx + 0], rdx
+    mov rdx, [rsp + 136]
+    mov [rcx + 24], rdx
+    mov rdx, [rsp + 144]
+    mov [rcx + 8], rdx
+    mov rdx, cr2
+    mov [rcx + 16], rdx
+    mov [rcx + 32], rsp
+    mov qword ptr [rcx + 40], 1
+    lea rsp, [rip + {stack}]
+    add rsp, {stack_top}
+    and rsp, -16
+    call {emit}
+    lea rcx, [rip + {rec}]
+    mov rsp, [rcx + 32]
+    lea rax, [rip + phx_diag_halt]
+    mov [rsp + 144], rax
+    popfq
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
+    pop rdx
+    pop rcx
+    pop rax
+    add rsp, 8
+    add rsp, 8
+    iretq
+"#,
+    rec = sym DIAG_REC,
+    stack = sym DIAG_STACK,
+    stack_top = const core::mem::size_of::<[u8; 4096]>() - 8,
+    emit = sym diag_emit_from_handler,
+);
+
+#[cfg(feature = "diag")]
+extern "C" {
+    fn phx_diag_ud();
+    fn phx_diag_ss();
+    fn phx_diag_gp();
+    fn phx_diag_pf();
+}

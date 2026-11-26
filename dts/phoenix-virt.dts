@@ -1,0 +1,85 @@
+/dts-v1/;
+
+/ {
+	model = "Phoenix Virtual ARM64";
+	compatible = "phoenix,virt";
+	interrupt-parent = <&gic>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		bootargs = "console=ttyAMA0,115200 earlycon=pl011,0x9000000 panic=-1 maxcpus=1";
+		stdout-path = &uart0;
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x0 0x40000000 0x0 0x40000000>;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a53";
+			reg = <0x0>;
+			enable-method = "psci";
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-1.0";
+		method = "hvc";
+		cpu_on = <0xc4000003>;
+		cpu_off = <0x84000002>;
+		system_off = <0x84000008>;
+	};
+
+	gic: interrupt-controller@8000000 {
+		compatible = "arm,gic-v3";
+		#interrupt-cells = <3>;
+		interrupt-controller;
+		reg = <0x0 0x08000000 0x0 0x00010000>,
+		      <0x0 0x080A0000 0x0 0x000F0000>,
+		      <0x0 0x08080000 0x0 0x00010000>;
+		interrupts = <1 9 0xff04>;
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupts = <1 13 0xff08>,
+			     <1 14 0xff08>,
+			     <1 11 0xff08>,
+			     <1 10 0xff08>;
+		always-on;
+	};
+
+	uartclk: uartclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+		clock-output-names = "uartclk";
+	};
+
+	apbclk: apbclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+		clock-output-names = "apb_pclk";
+	};
+
+	uart0: serial@9000000 {
+		compatible = "arm,pl011", "arm,primecell";
+		reg = <0x0 0x09000000 0x0 0x00001000>;
+		interrupts = <0 1 4>;
+		clocks = <&uartclk>, <&apbclk>;
+		clock-names = "uartclk", "apb_pclk";
+		status = "okay";
+	};
+};

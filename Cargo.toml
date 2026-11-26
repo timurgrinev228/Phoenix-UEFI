@@ -1,0 +1,62 @@
+[package]
+name = "phoenix-uefi-boot"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Draft x86_64 UEFI loader that hands an ARM64 PE image to a JIT/AOT engine"
+
+[features]
+hw-real = []
+linux-boot = []
+diag = []
+
+[dependencies]
+
+[target.'cfg(target_os = "uefi")'.dependencies]
+stela-engine = { path = "crates/stela-engine", default-features = false }
+stela-compiler = { path = "crates/stela-compiler", default-features = false }
+stela-contracts = { path = "crates/stela-contracts", default-features = false }
+
+[workspace]
+members = [
+    "crates/stela-engine",
+    "crates/stela-compiler",
+    "crates/stela-contracts",
+    "crates/stela-crypto",
+    "crates/stela-formats",
+    "crates/stela-fingerprint",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/tylertms/Stela"
+rust-version = "1.99"
+
+[workspace.dependencies]
+anyhow = "1"
+libc = "0.2"
+tempfile = "3"
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+rustc_apfloat = "=0.2.3"
+sha2 = "0.10"
+stela-fingerprint = { path = "crates/stela-fingerprint" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+strip = true
+
+[profile.dev]
+panic = "abort"
+opt-level = 0

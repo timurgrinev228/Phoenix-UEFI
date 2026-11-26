@@ -1,0 +1,6 @@
+/target/
+/OVMF_*.fd
+/esp/
+/dist/
+*.efi
+!arm64-hello/*.efi
