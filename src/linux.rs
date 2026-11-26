@@ -1078,6 +1078,14 @@ pub fn run_linux_image(
     let mut machine = Machine::new(cpu, host, devices, profile, target);
     let cpu_ptr: *const Cpu = &machine.cpu;
     machine.host.cpu = cpu_ptr;
+    // The profile leaves DCZID_EL0 at zero, so the kernel's clear_page() zeroes
+    // four bytes per DC ZVA (1024 iterations per page). Publish the architectural
+    // 64-byte block size after identification to cut paging_init work 16x.
+    machine.cpu.registers.set(
+        stela_engine::machine::system::Register::DCZID_EL0,
+        0,
+        0x4,
+    );
     // `create_mapping_noalloc()` passes a NULL allocator while remapping the
     // FDT fixmap; the kernel BUGs if a table level is missing. Hand out zeroed
     // pages from a dedicated RAM pool when the BRK hook fires.
@@ -1600,6 +1608,11 @@ pub fn run_linux_image(
                 crate::thunks::slog_u64(cnt.4);
                 crate::thunks::slog(b" off=");
                 crate::thunks::slog_u64(cv);
+                crate::thunks::slog(b" dczid=");
+                crate::thunks::slog_u64(machine.cpu.registers.get(
+                    stela_engine::machine::system::Register::DCZID_EL0,
+                    0,
+                ));
                 crate::thunks::slog(b"\n");
             }
         }
