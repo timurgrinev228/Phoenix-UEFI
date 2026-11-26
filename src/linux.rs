@@ -1056,7 +1056,7 @@ pub fn run_linux_image(
     }
     // Bound native chaining so the host regains control at the early
     // pgtable walk instead of losing the slice inside one long chain.
-    machine.set_max_chain(64);
+    machine.set_max_chain(512);
     machine.set_breakpoints(&[SENTINEL_PC]);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
