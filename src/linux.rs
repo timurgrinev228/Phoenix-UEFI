@@ -1094,6 +1094,7 @@ pub fn run_linux_image(
 
     loop {
         let now = crate::clock::rdtsc();
+        machine.host.sync_fixmap();
         machine.refresh_mirrors();
         if now >= next_tick {
             inject_timer_ppi(&mut machine);

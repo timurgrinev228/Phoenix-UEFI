@@ -250,15 +250,26 @@ const TWO_MIB: u64 = 2 * 1024 * 1024;
 const UART_BLOCK_OFFSET: usize = 96 * 4096;
 const GICR_BLOCK_OFFSET: usize = 64 * 4096;
 const BOUNCE_PAGES: usize = 97;
-const TABLE_PAGES: usize = 9;
-/// 8 MiB of scratch the fixmap/ioremap high window aliases to.
-const SCRATCH_PAGES: usize = 4096;
+const TABLE_PAGES: usize = 16;
 #[cfg(feature = "linux-boot")]
 static HOST_BOOT_SERVICES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "linux-boot")]
 static BOUNCE_PTR: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "linux-boot")]
 static LINUX_MMU_READY: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "linux-boot")]
+/// Host 4 KiB tables and guest `bm_pte` tables for the three 2 MiB blocks
+/// that hold the arm64 fixmap (`pd_fix` indices 506..508).
+#[cfg(feature = "linux-boot")]
+const FIX_PD_FIRST: usize = 506;
+#[cfg(feature = "linux-boot")]
+static HOST_FIXMAP_PTS: [AtomicUsize; 3] = [
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+];
+#[cfg(feature = "linux-boot")]
+static GUEST_FIXMAP_PTES: [AtomicUsize; 3] = [
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+];
 
 #[cfg(any(feature = "linux-boot", feature = "diag"))]
 static GPC_LOG: AtomicUsize = AtomicUsize::new(0);
@@ -323,7 +334,11 @@ pub unsafe fn install_linux_mmu(con: &Con, ram_base: u64, ram_size: usize) -> bo
     let pt_uart = tables + 20480;
     let pdpt_low = tables + 24576;
     let pd_low = tables + 28672;
-    let pd_fix = tables + 32768;
+    let pt_fix0 = tables + 32768;
+    let pt_fix1 = tables + 36864;
+    let pt_fix2 = tables + 40960;
+    let pd_fix = tables + 45056;
+    let fix_backing = tables + 49152;
     let bounce = tables + (TABLE_PAGES as u64) * 4096;
     BOUNCE_PTR.store(bounce as usize, Ordering::Relaxed);
     core::ptr::write_bytes(tables as *mut u8, 0, total_pages * 4096);
@@ -365,24 +380,22 @@ pub unsafe fn install_linux_mmu(con: &Con, ram_base: u64, ram_size: usize) -> bo
         );
     }
     set(pt_uart, 0, bounce.wrapping_add(UART_BLOCK_OFFSET as u64) | 0x7);
-    // The ARM fixmap is at 0xffffffffff800000 and grows down (see Linux's
-    // __set_fixmap: `mov x0, #0xffffffffff800000; sub x0, x0, slot << 12`).
-    // It shares the pml4 entry with the linear window but occupies pdpt slot
-    // 511, which is otherwise unused; point its 2 MiB entries at a scratch
-    // region outside guest RAM so fixmap stores cannot touch kernel data.
-    let mut scratch_raw = 0u64;
-    if allocate(0, 2, SCRATCH_PAGES, &mut scratch_raw) != SUCCESS || scratch_raw == 0 {
-        con.puts(b"LINUX MMU: fixmap scratch failed\r\n");
-        return false;
-    }
-    let scratch = scratch_raw.wrapping_add(TWO_MIB - 1) & !(TWO_MIB - 1);
-    // The ARM fixmap page tables live in this window; the kernel expects the
-    // region to start zeroed. AllocatePages does not guarantee that.
-    core::ptr::write_bytes(scratch as *mut u8, 0, SCRATCH_PAGES * 4096);
+    // The arm64 fixmap sits in the last PML4 entry. Native code reads and
+    // writes through those VAs directly, so a scratch alias would hide the
+    // guest's own fixmap PTEs. Install 4 KiB tables for the three 2 MiB blocks
+    // the kernel uses and let `sync_fixmap()` mirror the guest's `bm_pte`
+    // entries into them. Firmware's pml4[511] itself stays intact.
     set(pml4, 511, pdpt | 0x7);
     set(pdpt, 511, pd_fix | 0x7);
-    for i in 0..8u64 {
-        set(pd_fix, 504 + i as usize, scratch.wrapping_add(i * TWO_MIB) | 0x87);
+    for (slot, table) in [pt_fix0, pt_fix1, pt_fix2].into_iter().enumerate() {
+        HOST_FIXMAP_PTS[slot].store(table as usize, Ordering::Relaxed);
+        set(pd_fix, FIX_PD_FIRST + slot, table | 0x7);
+        // Until the guest installs a PTE for a slot, keep it backed by a
+        // private UEFI page so an early fixmap access cannot #PF the host.
+        let backing = fix_backing.wrapping_add(slot as u64 * 4096);
+        for i in 0..512usize {
+            set(table, i, backing | 0x7);
+        }
     }
     let ram_pages = (ram_size.max(0x0400_0000) as u64).div_ceil(TWO_MIB);
     for i in 0..ram_pages {
@@ -430,6 +443,103 @@ pub struct UefiHost {
 impl UefiHost {
     pub fn new(exec_base: usize, code_bytes: usize, tsc_hz: u64) -> Self {
         Self { exec_base, code_bytes, tsc_hz, cpu: core::ptr::null() }
+    }
+
+    /// Find the guest's `bm_pte` tables by walking its TTBR1 descriptors
+    /// for the fixmap VA blocks. Native code must see the same pages.
+    #[cfg(feature = "linux-boot")]
+    fn discover_fixmap(&mut self, cpu: &stela_engine::machine::Cpu) {
+        use stela_engine::machine::Host as _;
+        for slot in 0..3usize {
+            let pd = FIX_PD_FIRST + slot;
+            let va = if slot == 0 {
+                0xffff_ffff_ff5f_c000u64
+            } else {
+                (0x1ffu64 << 39) | (0x1ffu64 << 30) | ((pd as u64) << 21)
+            };
+            let mut table = cpu.registers.get(Register::TTBR1_EL1, 0) & 0x0000_ffff_ffff_f000;
+            for shift in [39u32, 30, 21] {
+                let mut word = [0u8; 8];
+                if !self.read_ram(table.wrapping_add(((va >> shift) & 0x1ff) * 8), &mut word) {
+                    break;
+                }
+                let entry = u64::from_le_bytes(word);
+                if entry & 3 != 3 {
+                    table = 0;
+                    break;
+                }
+                table = entry & 0x0000_ffff_ffff_f000;
+            }
+            // The guest tears down the FDT fixmap slot (and its PMD) after
+            // reading the header; keep the last table we saw so the page-table
+            // fixmap slots stay mirrored.
+            if table != 0 {
+                GUEST_FIXMAP_PTES[slot].store(table as usize, Ordering::Relaxed);
+            }
+            if slot == 0 || table != 0 {
+                crate::thunks::slog(b"FIXMAP slot=");
+                crate::thunks::slog_u64(slot as u64);
+                crate::thunks::slog(b" pte=");
+                crate::thunks::slog_u64(table);
+                crate::thunks::slog(b"\n");
+            }
+        }
+    }
+
+    /// Mirror the guest's fixmap PTEs into the host's 4 KiB tables. Each
+    /// block's upper three descriptors are shared by all 512 slots, so only
+    /// the final PTE is read per slot. Re-reading TTBR1 also follows the
+    /// kernel if it replaces `swapper_pg_dir` during boot.
+    #[cfg(feature = "linux-boot")]
+    pub fn sync_fixmap(&mut self) {
+        use stela_engine::machine::Host as _;
+        if self.cpu.is_null() {
+            return;
+        }
+        let cpu = unsafe { &*(self.cpu as *const stela_engine::machine::Cpu) };
+        let ttbr = cpu.registers.get(Register::TTBR1_EL1, 0) & 0x0000_ffff_ffff_f000;
+        for slot in 0..3usize {
+            let host = HOST_FIXMAP_PTS[slot].load(Ordering::Relaxed) as u64;
+            if host == 0 {
+                continue;
+            }
+            let pd = FIX_PD_FIRST + slot;
+            let mut table = ttbr;
+            for shift in [39u32, 30, 21] {
+                let va = (0x1ffu64 << 39) | (0x1ffu64 << 30) | ((pd as u64) << 21);
+                let mut word = [0u8; 8];
+                if !self.read_ram(table.wrapping_add(((va >> shift) & 0x1ff) * 8), &mut word) {
+                    table = 0;
+                    break;
+                }
+                let entry = u64::from_le_bytes(word);
+                if entry & 3 != 3 {
+                    table = 0;
+                    break;
+                }
+                table = entry & 0x0000_ffff_ffff_f000;
+            }
+            if table == 0 {
+                // The kernel drops the FDT fixmap PMD after reading the DTB;
+                // keep mirroring the table we discovered at the first BRK.
+                table = GUEST_FIXMAP_PTES[slot].load(Ordering::Relaxed) as u64;
+            }
+            if table == 0 {
+                continue;
+            }
+            for i in 0..512usize {
+                let mut word = [0u8; 8];
+                if !self.read_ram(table.wrapping_add(i as u64 * 8), &mut word) {
+                    continue;
+                }
+                let arm = u64::from_le_bytes(word);
+                if arm & 1 == 0 {
+                    continue;
+                }
+                let phys = arm & 0x0000_ffff_ffff_f000;
+                unsafe { core::ptr::write((host as *mut u64).add(i), phys | 0x7) };
+            }
+        }
     }
 
     /// Walk the guest's TTBR1 table for the linear VA of a fallback page and
@@ -730,6 +840,8 @@ impl Host for UefiHost {
                 let ok = self.write_ram(page, &[0u8; 4096]);
                 cpu.state.x[0] = page;
                 self.log_pool_stage1(cpu, page);
+                self.discover_fixmap(cpu);
+                self.sync_fixmap();
                 let old_elr = cpu.registers.get(Register::ELR_EL1, 0);
                 let resumed = cpu.host_resume_exception(resume).is_ok();
                 con.puts(b"BRK-PAGE #");
