@@ -1451,6 +1451,21 @@ pub fn run_linux_image(
                 KLOG_CURSOR.store(cursor, core::sync::atomic::Ordering::Relaxed);
             }
         }
+        #[cfg(target_os = "uefi")]
+        {
+            static LAST_PC_BLOCK: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            let blocks = machine.statistics.blocks;
+            let last = LAST_PC_BLOCK.load(core::sync::atomic::Ordering::Relaxed);
+            if blocks.wrapping_sub(last) >= 0x2000 {
+                LAST_PC_BLOCK.store(blocks, core::sync::atomic::Ordering::Relaxed);
+                crate::thunks::slog(b"PC-HB blocks=");
+                crate::thunks::slog_u64(blocks);
+                crate::thunks::slog(b" pc=");
+                crate::thunks::slog_u64(machine.cpu.pc);
+                crate::thunks::slog(b"\n");
+            }
+        }
         // `setup_arch` spins at 0x1437bac after `early_init_dt_scan` rejects
         // the DTB: it calls `_printk` at 0xc2fc0c with the "invalid device
         // tree blob" format at 0xeeb8f8, then `yield`s forever. x0 holds the
