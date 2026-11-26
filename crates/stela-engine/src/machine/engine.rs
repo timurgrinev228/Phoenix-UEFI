@@ -1148,6 +1148,8 @@ pub struct Machine<H: Host, D: Devices> {
     chain: chain_control::Owner,
     /// The block count at which `run` stops.
     block_limit: u64,
+    /// The most blocks one native run may chain (`CHAIN_LIMIT` by default).
+    chain_limit: u64,
     /// Suspended guest threads by thread pointer (see [`Suspension`]).
     suspended: BTreeMap<u64, Suspension>,
     /// The physical fetch pages whose blocks are compiled for the
@@ -1524,6 +1526,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             completing: None,
             chain: chain_control::Owner::default(),
             block_limit: u64::MAX,
+            chain_limit: CHAIN_LIMIT,
             suspended: BTreeMap::new(),
             translated_pages: BTreeSet::new(),
             device_sites: BTreeMap::new(),

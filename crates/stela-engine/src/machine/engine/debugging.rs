@@ -14,6 +14,15 @@ impl<H: Host, D: Devices> Machine<H, D> {
         })
     }
 
+    /// Limit how many blocks one native call may chain into. `1` makes each
+    /// block return to the engine, which keeps a host-driven loop (timer
+    /// injection, diagnostics) responsive in a guest that would otherwise
+    /// stay inside a long native chain. The default is `CHAIN_LIMIT`.
+    pub fn set_max_chain(&mut self, blocks: u64) {
+        self.chain_limit = blocks.max(1);
+        self.discard_code(Discard::Diagnostics);
+    }
+
     /// A breakpoint, software step or watchpoint exception: to EL2 from EL2
     /// and, under HCR_EL2.TGE or MDCR_EL2.TDE, from EL0 and EL1; else to EL1
     /// (Arm `AArch64_BreakpointException` and the others).

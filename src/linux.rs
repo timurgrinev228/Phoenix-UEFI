@@ -36,9 +36,6 @@ const EARLY_PGTABLE_ALLOC: u64 = 0x4144_2dfc;
 const PGTABLE_COUNTER: u64 = 0x4140_0040;
 #[cfg(target_os = "uefi")]
 const PGTABLE_POOL_PAGES: u64 = 16;
-/// Block budget used while the scoped pgtable-walk heartbeat is armed.
-#[cfg(target_os = "uefi")]
-const PGTABLE_HB_CHUNK: u64 = 0x4000;
 /// Offset of the shim's pool inside the guest RAM window.
 #[cfg(target_os = "uefi")]
 const PGTABLE_SHIM_POOL_OFFSET: u64 = 0x0300_0000;
@@ -1057,6 +1054,9 @@ pub fn run_linux_image(
         con.hex(hook_pool, 16);
         con.puts(b"\r\n");
     }
+    // Bound native chaining so the host regains control at the early
+    // pgtable walk instead of losing the slice inside one long chain.
+    machine.set_max_chain(64);
     machine.set_breakpoints(&[SENTINEL_PC]);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
@@ -1076,6 +1076,8 @@ pub fn run_linux_image(
     let ticks_per_second = if tsc_hz == 0 { 1_000_000 } else { tsc_hz };
     let period = (ticks_per_second / 100).max(1);
     let mut next_tick = crate::clock::rdtsc().wrapping_add(period);
+    #[cfg(not(feature = "diag"))]
+    let mut block_limit = 0x400u64;
     #[cfg(feature = "diag")]
     let mut next_limit = 512u64;
 
@@ -1106,7 +1108,7 @@ pub fn run_linux_image(
         #[cfg(feature = "diag")]
         let stop = machine.run(next_limit);
         #[cfg(not(feature = "diag"))]
-        let stop = machine.run(PGTABLE_HB_CHUNK);
+        let stop = machine.run(block_limit);
         #[cfg(not(feature = "diag"))]
         {
             static HB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -1161,6 +1163,13 @@ pub fn run_linux_image(
                 con.puts(b"\r\n");
             }
         }
+        #[cfg(not(feature = "diag"))]
+        {
+            block_limit = core::cmp::max(
+                block_limit.wrapping_add(0x400),
+                machine.statistics.blocks.wrapping_add(0x400),
+            );
+        }
         // Scoped COM1 heartbeat for the early pgtable walk. ConOut is null
         // once our PML4 is live, so this must go through slog only.
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
@@ -1170,7 +1179,7 @@ pub fn run_linux_image(
             let pc = machine.cpu.pc;
             if (0x4143_de00..0x4143_dfa0).contains(&pc) {
                 let n = WALK_HB.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if n % 16 == 0 {
+                if n % 4 == 0 {
                     let x = &machine.cpu.state.x;
                     crate::thunks::slog(b"WALK-HB pc=");
                     crate::thunks::slog_u64(pc);
@@ -1371,7 +1380,7 @@ pub fn run_linux_image(
                 REPEATS.store(0, core::sync::atomic::Ordering::Relaxed);
                 0
             };
-            if repeats == 200 {
+            if repeats == 2000 {
                 crate::thunks::slog(b"LINUX LOOP pc=");
                 crate::thunks::slog_u64(machine.cpu.pc);
                 crate::thunks::slog(b"\n");

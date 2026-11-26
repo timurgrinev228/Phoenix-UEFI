@@ -419,7 +419,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
 
     pub(super) fn chain_budget(&self) -> u64 {
         let next = self.statistics.blocks + 1;
-        CHAIN_LIMIT
+        self.chain_limit
             .min(self.slice_end.saturating_sub(next))
             .min(self.block_limit.saturating_sub(next))
     }
