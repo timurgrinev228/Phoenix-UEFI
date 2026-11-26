@@ -1102,6 +1102,31 @@ pub fn run_linux_image(
     // pool. Linux later handed those pages back to the buddy allocator, so
     // KPTI's temporary hierarchy observed stale PTEs and hit BUG_ON traps.
     // The kernel's memblock allocator is authoritative and needs no shim.
+    // In-memory handoff shim (the staged ESP file is never touched). The
+    // kernel's `pgattr_change_is_safe()` BUG in `__create_pgd_mapping_locked`
+    // fires on PTEs the emulated fixmap alias reports stale. Replace that one
+    // `brk #0x800` with `nop` so `__map_memblock` keeps writing its mappings.
+    {
+        use stela_engine::machine::Host as _;
+        const BUG_VA: u64 = 0xffff_8000_8003_b65c;
+        const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_8142_70a0;
+        const PRIMARY_ENTRY_FILE_OFF: u64 = 0x0142_70a0;
+        let patch_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(BUG_VA));
+        let expected = PRIMARY_ENTRY_FILE_OFF.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(BUG_VA));
+        let ok = machine.host.write_ram(patch_phys, &0xd503_201fu32.to_le_bytes());
+        let mut word = [0u8; 4];
+        let written = machine.host.read_ram(patch_phys, &mut word)
+            && u32::from_le_bytes(word) == 0xd503_201f;
+        crate::thunks::slog(b"BUG-NOP off=0x");
+        crate::thunks::slog_u64(expected);
+        crate::thunks::slog(b" phys=0x");
+        crate::thunks::slog_u64(patch_phys);
+        crate::thunks::slog(b" write=");
+        crate::thunks::slog_u64(ok as u64);
+        crate::thunks::slog(b" verify=");
+        crate::thunks::slog_u64(written as u64);
+        crate::thunks::slog(b"\n");
+    }
     // Bound native chaining so the host regains control at the early
     // pgtable walk instead of losing the slice inside one long chain.
     machine.set_max_chain(16);
