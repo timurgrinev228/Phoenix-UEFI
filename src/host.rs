@@ -663,6 +663,11 @@ impl UefiHost {
             GUEST_FIXMAP_PTES[slot].store(table as usize, Ordering::Relaxed);
             let backing = HOST_FIXMAP_BACKING[slot].load(Ordering::Relaxed) as u64;
             for i in 0..512usize {
+                // The FDT window is pre-seeded at install time. Never let a
+                // guest-side zero in bm_pte clear it at a slice boundary.
+                if slot == 0 && (510..512).contains(&i) {
+                    continue;
+                }
                 let mut word = [0u8; 8];
                 if !self.read_ram(table.wrapping_add(i as u64 * 8), &mut word) {
                     continue;
@@ -1242,11 +1247,6 @@ impl Host for UefiHost {
             let pc = if cpu.is_null() { 0 } else { unsafe { (*cpu).pc } };
             // `__create_pgd_mapping_locked` reads PTEs through the `pte_set_fixmap`
             // window (block 506) immediately after writing them.
-            if crate::host::linux_mmu_ready()
-                && (0xffff_8000_8003_b000..0xffff_8000_8003_ba00).contains(&pc)
-            {
-                self.sync_fixmap_slots(&[0]);
-            }
         }
         #[cfg(feature = "linux-boot")]
         {
