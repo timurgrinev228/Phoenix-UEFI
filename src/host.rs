@@ -255,6 +255,15 @@ const TWO_MIB: u64 = 2 * 1024 * 1024;
 /// `FIX_FDT` for this kernel: `FIXADDR_TOP - FIX_FDT * PAGE_SIZE`.
 #[cfg(feature = "linux-boot")]
 const FIX_FDT_VA: u64 = 0xffff_ffff_ff5f_e000;
+/// Guest RAM pages holding the fixmap stage-1 tables. Host PTEs for the
+/// fixmap window point at these pages (with our own x86 flags), so native
+/// guest writes and stage-1 reads see the same bytes.
+#[cfg(feature = "linux-boot")]
+const BM_PUD_VA: u64 = 0xffff_8000_817f_d000;
+#[cfg(feature = "linux-boot")]
+const BM_PMD_VA: u64 = 0xffff_8000_817f_e000;
+#[cfg(feature = "linux-boot")]
+const BM_PTE_VA: u64 = 0xffff_8000_817f_f000;
 #[cfg(feature = "linux-boot")]
 const UART_BLOCK_OFFSET: usize = 96 * 4096;
 const GICR_BLOCK_OFFSET: usize = 64 * 4096;
@@ -409,9 +418,9 @@ pub unsafe fn install_linux_mmu(
         set(pd_fix, FIX_PD_FIRST + slot, table | 0x7);
         // Until the guest installs a PTE for a slot, keep it backed by a
         // private UEFI page so an early fixmap access cannot #PF the host.
-        let backing = fix_backing.wrapping_add(slot as u64 * 4096);
+        let guest_table = [BM_PTE_VA, BM_PMD_VA, BM_PUD_VA][slot].wrapping_sub(va_offset);
         for i in 0..512usize {
-            set(table, i, backing | 0x7);
+            set(table, i, guest_table | 0x7);
         }
     }
     // Pre-seed the DTB fixmap slot. The guest installs the same PTE when it
@@ -572,85 +581,8 @@ impl UefiHost {
     /// block at a time, so a full three-block refresh on every native block
     /// would cost far more than it buys.
     #[cfg(feature = "linux-boot")]
-    pub fn sync_fixmap_slots(&mut self, slots: &[usize]) {
-        use stela_engine::machine::Host as _;
-        if self.cpu.is_null() {
-            return;
-        }
-        let cpu = unsafe { &*(self.cpu as *const stela_engine::machine::Cpu) };
-        let ttbr = cpu.registers.get(Register::TTBR1_EL1, 0) & 0x0000_ffff_ffff_f000;
-        let mut rewrote = false;
-        for &slot in slots {
-            let host = HOST_FIXMAP_PTS[slot].load(Ordering::Relaxed) as u64;
-            if host == 0 {
-                continue;
-            }
-            let pd = FIX_PD_FIRST + slot;
-            let mut table = ttbr;
-            for shift in [39u32, 30, 21] {
-                let va = (0x1ffu64 << 39) | (0x1ffu64 << 30) | ((pd as u64) << 21);
-                let mut word = [0u8; 8];
-                if !self.read_ram(table.wrapping_add(((va >> shift) & 0x1ff) * 8), &mut word) {
-                    table = 0;
-                    break;
-                }
-                let entry = u64::from_le_bytes(word);
-                if entry & 3 != 3 {
-                    table = 0;
-                    break;
-                }
-                table = entry & 0x0000_ffff_ffff_f000;
-            }
-            if table == 0 {
-                // The kernel drops the FDT fixmap PMD after reading the DTB;
-                // keep mirroring the last table discovered for this block.
-                table = GUEST_FIXMAP_PTES[slot].load(Ordering::Relaxed) as u64;
-            }
-            if table == 0 {
-                continue;
-            }
-            GUEST_FIXMAP_PTES[slot].store(table as usize, Ordering::Relaxed);
-            for i in 0..512usize {
-                let mut word = [0u8; 8];
-                if !self.read_ram(table.wrapping_add(i as u64 * 8), &mut word) {
-                    continue;
-                }
-                let arm = u64::from_le_bytes(word);
-                if arm & 1 == 0 {
-                    continue;
-                }
-                let phys = arm & 0x0000_ffff_ffff_f000;
-                let host_pte = unsafe { (host as *mut u64).add(i) };
-                let desired = phys | 0x7;
-                if unsafe { core::ptr::read_volatile(host_pte) } != desired {
-                    unsafe { core::ptr::write_volatile(host_pte, desired) };
-                    static MIRRORS: AtomicUsize = AtomicUsize::new(0);
-                    if false && MIRRORS.fetch_add(1, Ordering::Relaxed) < 24 {
-                        let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
-                        crate::thunks::slog(b"MIRROR-WRITE target=0x");
-                        crate::thunks::slog_u64(host_pte as u64);
-                        crate::thunks::slog(b" val=0x");
-                        crate::thunks::slog_u64(desired);
-                        crate::thunks::slog(b" in-guest=");
-                        crate::thunks::slog_u64(
-                            ((host_pte as u64) >= base && (host_pte as u64) < base.wrapping_add(0x2000_0000)) as u64,
-                        );
-                        crate::thunks::slog(b"\n");
-                    }
-                    rewrote = true;
-                }
-            }
-        }
-        if rewrote {
-            // A rewritten x86 PTE is invisible until the translation is
-            // flushed. A CR3 reload is coarse but reliable inside a native
-            // chain, where no other safe flush point exists.
-            unsafe {
-                let cr3: u64;
-                core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack));
-                core::arch::asm!("mov cr3, {}", in(reg) cr3, options(nostack));
-            }
-        }
+    pub fn sync_fixmap_slots(&mut self, _slots: &[usize]) {
+        // Host PTEs are anchored on guest RAM tables; no copy is needed.
     }
 
     /// Walk the guest's stage-1 table for a fallback page and log each
