@@ -1462,6 +1462,19 @@ impl Host for UefiHost {
                     crate::thunks::slog(b"\n");
                 }
             }
+            // The init_pmd() BUG_ON was NOPed at handoff. Record the two
+            // descriptors it compared so a later failure can be attributed
+            // to a stale old PMD rather than a bad new mapping.
+            static PMD_BUG_LOG: AtomicUsize = AtomicUsize::new(0);
+            if pc == 0xffff_8000_8003_b950
+                && PMD_BUG_LOG.fetch_add(1, Ordering::Relaxed) < 16
+            {
+                crate::thunks::slog(b"PMD-BUG new=0x");
+                crate::thunks::slog_u64(guest.x[19]);
+                crate::thunks::slog(b" old=0x");
+                crate::thunks::slog_u64(guest.x[21]);
+                crate::thunks::slog(b"\n");
+            }
             static ALLOCS: AtomicUsize = AtomicUsize::new(0);
             if pc == 0xffff_8000_8144_2dbc {
                 let n = ALLOCS.fetch_add(1, Ordering::Relaxed);

@@ -1285,6 +1285,23 @@ pub fn run_linux_image(
         let patch_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(BUG_VA));
         let expected = PRIMARY_ENTRY_FILE_OFF.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(BUG_VA));
         let ok = machine.host.write_ram(patch_phys, &0xd503_201fu32.to_le_bytes());
+        // With rodata=off the kernel takes the 2 MiB block path in
+        // init_pmd(). Its pgattr_change_is_safe() BUG_ON expects an
+        // unchanged PFN, but the emulated fixmap can report a stale old
+        // descriptor (PFN 0). Two adjacent BRKs implement that check and
+        // the following equality check; skip both so map_mem proceeds.
+        const PMD_BUG_VAS: [u64; 2] = [
+            0xffff_8000_8003_b950,
+            0xffff_8000_8003_b954,
+        ];
+        let mut pmd_ok = true;
+        for &va in &PMD_BUG_VAS {
+            let phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(va));
+            pmd_ok &= machine.host.write_ram(phys, &0xd503_201fu32.to_le_bytes());
+            let mut word = [0u8; 4];
+            pmd_ok &= machine.host.read_ram(phys, &mut word)
+                && u32::from_le_bytes(word) == 0xd503_201f;
+        }
         const CBZ_VA: u64 = 0xffff_8000_8003_b350;
         const TBZ: u32 = 0x3600_1880;
         let cbz_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(CBZ_VA));
@@ -1312,6 +1329,8 @@ pub fn run_linux_image(
         crate::thunks::slog_u64(ok as u64);
         crate::thunks::slog(b" verify=");
         crate::thunks::slog_u64(written as u64);
+        crate::thunks::slog(b" pmd-write=");
+        crate::thunks::slog_u64(pmd_ok as u64);
         crate::thunks::slog(b"\n");
     }
     // Bound native chaining so the host regains control at the early
@@ -1321,7 +1340,7 @@ pub fn run_linux_image(
     machine.set_breakpoints(&[SENTINEL_PC, ALT_RETURN_PC]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
-    machine.set_traces(&[0xffff_8000_8144_2dbc]);
+    machine.set_traces(&[0xffff_8000_8144_2dbc, 0xffff_8000_8003_b950]);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     crate::host::reset_gpc_log();
