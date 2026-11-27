@@ -1152,6 +1152,37 @@ impl Host for UefiHost {
                 self.sync_fixmap_slots(&[0]);
             }
         }
+        #[cfg(feature = "linux-boot")]
+        {
+            let pc = if self.cpu.is_null() { 0 } else { unsafe { (*self.cpu).pc } };
+            static ENTERED: AtomicUsize = AtomicUsize::new(0);
+            if (0xffff_8000_8003_b200..0xffff_8000_8003_b400).contains(&pc)
+                && pc != 0xffff_8000_8003_b3a0
+                && pc != 0xffff_8000_8003_b3ec
+                && ENTERED.fetch_add(1, Ordering::Relaxed) < 200
+            {
+                crate::thunks::slog(b"NATIVE-ENTER pc=0x");
+                crate::thunks::slog_u64(pc);
+                crate::thunks::slog(b" x0=0x");
+                crate::thunks::slog_u64(guest.x[0]);
+                crate::thunks::slog(b" code=0x");
+                crate::thunks::slog_u64(code.0 as u64);
+                if pc == 0xffff_8000_8003_b2e0 {
+                    static DUMPED: AtomicUsize = AtomicUsize::new(0);
+                    if DUMPED.fetch_add(1, Ordering::Relaxed) == 0 {
+                        crate::thunks::slog(b" bytes=");
+                        let bytes = unsafe {
+                            core::slice::from_raw_parts(code.0 as *const u8, 512)
+                        };
+                        for byte in bytes {
+                            crate::thunks::slog_u64(*byte as u64);
+                            crate::thunks::slog(b",");
+                        }
+                    }
+                }
+                crate::thunks::slog(b"\n");
+            }
+        }
         let exit = unsafe { uefi_enter_block(guest, code.0) };
         NativeExit::Exit { next_pc: exit.next_pc, kind: exit.kind }
     }
