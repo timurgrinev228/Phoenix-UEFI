@@ -1296,6 +1296,18 @@ impl Host for UefiHost {
                 self.discover_fixmap(cpu);
                 self.sync_fixmap();
                 let resumed = cpu.host_resume_exception(resume).is_ok();
+                static BRK_TRACE: AtomicUsize = AtomicUsize::new(0);
+                if BRK_TRACE.fetch_add(1, Ordering::Relaxed) < 40 {
+                    crate::thunks::slog(b"BRK-RESUME fault=0x");
+                    crate::thunks::slog_u64(*return_address);
+                    crate::thunks::slog(b" resume=0x");
+                    crate::thunks::slog_u64(resume);
+                    crate::thunks::slog(b" x0=0x");
+                    crate::thunks::slog_u64(cpu.state.x[0]);
+                    crate::thunks::slog(b" elr=0x");
+                    crate::thunks::slog_u64(cpu.registers.get(Register::ELR_EL1, 0));
+                    crate::thunks::slog(b"\n");
+                }
                 con.puts(b"BRK-PAGE #");
                 con.u64dec(count as u64);
                 con.puts(b" pc=0x");
