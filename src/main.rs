@@ -752,6 +752,8 @@ fn linux_boot_cb(tables: &mut thunks::GuestTables) -> u64 {
     }
     log_linux_handoff(&con, &boot, tables.code_base as u64, tables.code_bytes);
     con.puts(b"LINUX chain direct handoff\r\n");
+    // Firmware pools must not be touched after the handoff loads our CR3.
+    unsafe { crate::uefi_alloc::activate_post_ebs() };
     let status = linux::run_linux_image(
         &con,
         &boot,

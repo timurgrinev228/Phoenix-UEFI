@@ -1395,6 +1395,18 @@ pub fn run_linux_image(
                 }
             }
         }
+        #[cfg(target_os = "uefi")]
+        {
+            static ARENA_LOG: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            if ARENA_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 1024 == 0 {
+                crate::thunks::slog(b"POST-EBS-EXHAUSTED ");
+                crate::thunks::slog_u64(crate::uefi_alloc::POST_EBS_EXHAUSTED.load(
+                    core::sync::atomic::Ordering::Relaxed,
+                ));
+                crate::thunks::slog(b"\n");
+            }
+        }
         let now = crate::clock::rdtsc();
         // Coherent shadow paging: stage the guest's fixmap PTEs, then commit
         // the pending host PTE changes before any native code can run. No

@@ -2,6 +2,7 @@
 //! Required by stela-engine's `alloc` collections in the no_std build.
 
 use crate::efi::{BootServices, Status};
+use crate::thunks::AllocatePagesFn;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;
 use core::ptr;
@@ -13,6 +14,92 @@ pub static ALLOC_FN: AtomicUsize = AtomicUsize::new(0x1);
 #[used]
 #[link_section = ".data.alloc"]
 static FREE_FN: AtomicUsize = AtomicUsize::new(0x1);
+#[used]
+#[link_section = ".data.alloc"]
+static PAGES_FN: AtomicUsize = AtomicUsize::new(0);
+#[used]
+#[link_section = ".data.alloc"]
+static FREE_PAGES_FN: AtomicUsize = AtomicUsize::new(0);
+
+/// Post-ExitBootServices bump arena. Reserved with AllocatePages before the
+/// Linux handoff, outside guest RAM and the native code window, so engine
+/// allocations never re-enter firmware after our CR3 is installed.
+static POST_EBS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static POST_EBS_BASE: AtomicUsize = AtomicUsize::new(0);
+static POST_EBS_CURSOR: AtomicUsize = AtomicUsize::new(0);
+static POST_EBS_END: AtomicUsize = AtomicUsize::new(0);
+pub static POST_EBS_EXHAUSTED: AtomicU64 = AtomicU64::new(0);
+
+type FreePagesFn = extern "efiapi" fn(u64) -> Status;
+
+/// Reserve the arena and switch the global allocator over. Must be called
+/// after all staging and ConOut use, immediately before `run_linux_image`.
+pub unsafe fn activate_post_ebs() {
+    let f_raw = PAGES_FN.load(Ordering::Relaxed);
+    if f_raw == 0 {
+        return;
+    }
+    let f: AllocatePagesFn = core::mem::transmute::<usize, AllocatePagesFn>(f_raw);
+    // Guest RAM 0x40000000..0x70000000 and code window 0x70000000..0x70100000
+    // are off limits. AllocateAnyPages normally returns high memory, but
+    // verify and release a bad range before retrying.
+    let forbidden = 0x4000_0000u64..0x7010_0000u64;
+    for mib in [256usize, 128, 64] {
+        let pages = mib * 256;
+        let mut base = 0u64;
+        if f(0, 2, pages, &mut base) != 0 || base == 0 {
+            continue;
+        }
+        let end = base.wrapping_add((pages as u64) << 12);
+        if base < forbidden.end && end > forbidden.start {
+            let ff = FREE_PAGES_FN.load(Ordering::Relaxed);
+            if ff != 0 {
+                let free: FreePagesFn = core::mem::transmute::<usize, FreePagesFn>(ff);
+                free(base);
+            }
+            continue;
+        }
+        POST_EBS_BASE.store(base as usize, Ordering::Relaxed);
+        POST_EBS_CURSOR.store(base as usize, Ordering::Relaxed);
+        POST_EBS_END.store(end as usize, Ordering::Relaxed);
+        #[cfg(target_os = "uefi")]
+        {
+            crate::thunks::slog(b"POST-EBS-ARENA base=0x");
+            crate::thunks::slog_u64(base);
+            crate::thunks::slog(b" size=0x");
+            crate::thunks::slog_u64((pages as u64) << 12);
+            crate::thunks::slog(b"\n");
+        }
+        POST_EBS_ACTIVE.store(1, Ordering::Release);
+        return;
+    }
+    #[cfg(target_os = "uefi")]
+    crate::thunks::slog(b"POST-EBS-ARENA unavailable\n");
+}
+
+unsafe fn post_ebs_alloc(layout: Layout) -> *mut u8 {
+    let base = POST_EBS_BASE.load(Ordering::Relaxed);
+    let end = POST_EBS_END.load(Ordering::Relaxed);
+    let align = layout.align().max(16);
+    loop {
+        let old = POST_EBS_CURSOR.load(Ordering::Relaxed);
+        let start = (old + align - 1) & !(align - 1);
+        let next = match start.checked_add(layout.size().max(1)) {
+            Some(n) if n <= end => n,
+            _ => {
+                POST_EBS_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
+                return ptr::null_mut();
+            }
+        };
+        if POST_EBS_CURSOR
+            .compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let _ = base;
+            return start as *mut u8;
+        }
+    }
+}
 
 pub static ALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
 pub static ALLOC_FAILS: AtomicU64 = AtomicU64::new(0);
@@ -32,6 +119,8 @@ type FreeFn = extern "efiapi" fn(*mut c_void) -> Status;
 pub unsafe fn init(bs: &BootServices) {
     ALLOC_FN.store(bs.slot(6), Ordering::Relaxed);
     FREE_FN.store(bs.slot(7), Ordering::Relaxed);
+    PAGES_FN.store(bs.slot(3), Ordering::Relaxed);
+    FREE_PAGES_FN.store(bs.slot(4), Ordering::Relaxed);
 }
 
 pub struct UefiAlloc;
@@ -39,6 +128,9 @@ pub struct UefiAlloc;
 unsafe impl GlobalAlloc for UefiAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        if POST_EBS_ACTIVE.load(Ordering::Acquire) != 0 {
+            return post_ebs_alloc(layout);
+        }
         let f_raw = ALLOC_FN.load(Ordering::Relaxed);
         ALLOC_LAST_FN.store(f_raw, Ordering::Relaxed);
         if f_raw == 0 {
@@ -70,6 +162,9 @@ unsafe impl GlobalAlloc for UefiAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if POST_EBS_ACTIVE.load(Ordering::Acquire) != 0 {
+            return;
+        }
         let f_raw = FREE_FN.load(Ordering::Relaxed);
         if f_raw == 0 || ptr.is_null() {
             return;
