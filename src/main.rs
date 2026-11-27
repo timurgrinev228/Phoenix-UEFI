@@ -200,7 +200,8 @@ fn log_linux_handoff(con: &Con, boot: &linux::LinuxBoot, code_base: u64, code_by
 /// must stay inside the existing NUL-terminated string: overwriting past it
 /// would corrupt following DTB tokens. Malformed strings are left untouched.
 #[cfg(feature = "linux-boot")]
-const CHAIN_BOOTARGS: &[u8] = b"console=ttyAMA0,115200 loglevel=4 nosmp kpti=off";
+const CHAIN_BOOTARGS: &[u8] =
+    b"console=ttyAMA0,115200 earlycon=pl011,0x9000000 efi=noruntime";
 #[cfg(feature = "linux-boot")]
 const CHAIN_BOOTARGS_MAX: usize = 256;
 
@@ -671,7 +672,7 @@ fn linux_no_return(status: u64) -> ! {
     }
 }
 
-const MIDR_M1_PRO_FIRESTORM: u64 = 0x611F_0240;
+const MIDR_CORTEX_A57: u64 = 0x411F_D070;
 const SENTINEL_PC: u64 = 0x0000_7FFF_FFFF_0000;
 
 #[cfg(target_os = "uefi")]
@@ -908,10 +909,10 @@ unsafe fn run_image(
     // nameplate MIDR is overridden here.
     let mut midr = false;
     for row in fixed.iter_mut() {
-        if row.0 == MIDR_EL1 { row.1 = MIDR_M1_PRO_FIRESTORM; midr = true; }
+        if row.0 == MIDR_EL1 { row.1 = MIDR_CORTEX_A57; midr = true; }
         if row.0 == ID_AA64MMFR0_EL1 { row.1 &= !(0xfu64 << 20); } // TGRan16 -> 4 KiB
     }
-    if !midr { fixed.push((MIDR_EL1, MIDR_M1_PRO_FIRESTORM)); }
+    if !midr { fixed.push((MIDR_EL1, MIDR_CORTEX_A57)); }
     let profile = CpuProfile {
         name: "uefi-smoke",
         chip,
@@ -1205,7 +1206,8 @@ mod tests {
     #[cfg(feature = "linux-boot")]
     #[test]
     fn bootargs_patch_stays_inside_the_original_string() {
-        let mut dtb = b"console=ttyS0,115200 loglevel=8 nosmp initcall_debug\0".to_vec();
+        let mut dtb =
+            b"console=ttyS0,115200 loglevel=8 nosmp initcall_debug extra=1234\0".to_vec();
         let tail = [0xde, 0xad, 0xbe, 0xef];
         dtb.extend_from_slice(&tail);
         let patched = patch_chain_bootargs(&dtb).unwrap();

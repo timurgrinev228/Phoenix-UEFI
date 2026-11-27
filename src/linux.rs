@@ -66,13 +66,23 @@ trait ShadowMmuBridge {
 #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
 impl ShadowMmuBridge for crate::host::UefiHost {
     fn flush_pending(&mut self) {
-        // Until the inherent shadow API lands, retain the legacy mirror at
-        // the only point where it is safe: between run slices.
+        // Mirror guest fixmap PTEs at the only safe point, then publish the
+        // queued invalidations. Without the CR3 reload the host keeps using
+        // stale 4 KiB leaves while native kernel code rewrites its tables.
         self.sync_fixmap();
+        crate::host::flush_pending();
     }
 
-    fn sync_from_guest_pte(&mut self, _guest_va: u64, _guest_pte_word: u64) {
-        // The fallback mirror re-reads the whole table in `flush_pending`.
+    fn sync_from_guest_pte(&mut self, guest_va: u64, guest_pte_word: u64) {
+        // A zero guest PTE must not clear the host leaf: `sync_fixmap`
+        // deliberately backs unmapped fixmap slots with a private page. Only
+        // present ARM descriptors carry a frame worth mirroring.
+        if guest_pte_word & 1 == 0 {
+            return;
+        }
+        if let Some(mmu) = crate::host::shadow_mmu() {
+            mmu.sync_from_guest_pte(guest_va, guest_pte_word);
+        }
     }
 }
 
@@ -113,13 +123,17 @@ fn sync_shadow_fixmap(host: &mut crate::host::UefiHost) {
 }
 
 /// Value published in `CNTFRQ_EL0`. The DTB timer node is aligned to it.
-const CNTFRQ_HZ: u64 = 1_000_000;
+const CNTFRQ_HZ: u64 = 62_500_000;
 /// Boot arguments the emulated machine cannot boot without.
 const REQUIRED_BOOTARGS: &[&[u8]] = &[
     b"console=ttyAMA0,115200",
     b"loglevel=4",
     b"nosmp",
     b"kpti=off",
+    // We never emulate SetVirtualAddressMap; keep the kernel out of the
+    // EFI runtime path entirely instead of faking a successful remap.
+    b"efi=noruntime",
+    b"earlycon=pl011,0x9000000",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1041,9 +1055,15 @@ fn alloc_guest_region(bytes: usize, _preferred: u64) -> Result<(u64, usize), Lin
 }
 
 #[cfg(target_os = "uefi")]
-const MIDR_M1_PRO_FIRESTORM: u64 = 0x611F_0240;
+const MIDR_CORTEX_A57: u64 = 0x411F_D070;
 #[cfg(target_os = "uefi")]
 const SENTINEL_PC: u64 = 0x0000_7FFF_FFFF_0000;
+/// Return site of `__apply_alternatives` inside `apply_boot_alternatives` in
+/// the staged 6.12.115 kernel (v3.22 map). At this PC the guest has already
+/// rewritten its own text and issued `ic ivau`; every translated block fetched
+/// before the rewrite is stale and must be discarded.
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+const ALT_RETURN_PC: u64 = 0xffff_8000_8143_b904;
 #[cfg(target_os = "uefi")]
 const ICH_HCR_EL2: stela_engine::machine::registers::encodings::Encoding =
     stela_engine::machine::registers::encodings::Encoding::new(3, 4, 12, 11, 0);
@@ -1167,7 +1187,7 @@ pub fn run_linux_image(
     for row in fixed.iter_mut() {
         match row.0 {
             MIDR_EL1 => {
-                row.1 = MIDR_M1_PRO_FIRESTORM;
+                row.1 = MIDR_CORTEX_A57;
                 midr = true;
             }
             ID_AA64ISAR1_EL1 => {
@@ -1179,7 +1199,7 @@ pub fn run_linux_image(
         }
     }
     if !midr {
-        fixed.push((MIDR_EL1, MIDR_M1_PRO_FIRESTORM));
+        fixed.push((MIDR_EL1, MIDR_CORTEX_A57));
     }
     let profile = CpuProfile {
         name: "uefi-linux",
@@ -1292,6 +1312,9 @@ pub fn run_linux_image(
     // Bound native chaining so the host regains control at the early
     // pgtable walk instead of losing the slice inside one long chain.
     machine.set_max_chain(32);
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+    machine.set_breakpoints(&[SENTINEL_PC, ALT_RETURN_PC]);
+    #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
     machine.set_traces(&[0xffff_8000_8144_2dbc]);
 
@@ -1917,6 +1940,24 @@ pub fn run_linux_image(
                 }
             }
         }
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        if let Stop::Breakpoint(pc) = stop {
+            if pc == ALT_RETURN_PC {
+                use stela_engine::machine::Host as _;
+                crate::thunks::slog(b"ALT-DONE pc=");
+                crate::thunks::slog_u64(pc);
+                crate::thunks::slog(b" blocks=");
+                crate::thunks::slog_u64(machine.statistics.blocks);
+                crate::thunks::slog(b"\n");
+                con.puts(b"LINUX alternatives applied; invalidating code\r\n");
+                // The guest just self-modified its text. Drop every native
+                // block compiled from the old bytes before executing more.
+                machine.discard_blocks();
+                machine.host.invalidate_translations();
+                machine.set_breakpoints(&[SENTINEL_PC]);
+                continue;
+            }
+        }
         match stop {
             Stop::Breakpoint(pc) if pc == SENTINEL_PC => {
                 con.puts(b"LINUX MACHINE sentinel\r\n");
@@ -2441,9 +2482,9 @@ mod tests {
         let patched = fdt_patch(&builder.finish(), FdtPatchOptions::default()).unwrap();
         let info = fdt_info(&patched).unwrap();
         let scan = scan_fdt(&patched, &info).unwrap();
-        // The input ends in a space, so adding the only missing required
-        // argument (`kpti=off`) leaves a double separator before it.
-        let expected = b"console=ttyAMA0,115200 loglevel=4 nosmp  kpti=off\0";
+        // The input ends in a space, so adding the three missing required
+        // arguments leaves a double separator before them.
+        let expected = b"console=ttyAMA0,115200 loglevel=4 nosmp  kpti=off efi=noruntime earlycon=pl011,0x9000000\0";
         assert_eq!(
             prop_value(&patched, find_prop(&scan, b"/chosen", b"bootargs").unwrap()),
             expected
