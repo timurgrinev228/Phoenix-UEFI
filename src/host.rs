@@ -1405,7 +1405,7 @@ impl Host for UefiHost {
                 };
                 crate::linux::PTE_WRITE_PHYS.store(phys, Ordering::Relaxed);
                 crate::linux::PTE_WRITE_VALUE.store(guest.x[1], Ordering::Relaxed);
-                if n % 512 == 0 {
+                if false && n % 512 == 0 {
                     let cr3: u64;
                     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)) };
                     let mut table = cr3 & 0x000f_ffff_ffff_f000;
