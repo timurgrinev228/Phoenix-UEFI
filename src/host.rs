@@ -322,6 +322,10 @@ static HOST_FIXMAP_PTS: [AtomicUsize; 3] = [
 static GUEST_FIXMAP_PTES: [AtomicUsize; 3] = [
     AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
 ];
+#[cfg(feature = "linux-boot")]
+static HOST_FIXMAP_BACKING: [AtomicUsize; 3] = [
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+];
 
 #[cfg(any(feature = "linux-boot", feature = "diag"))]
 static GPC_LOG: AtomicUsize = AtomicUsize::new(0);
@@ -453,9 +457,10 @@ pub unsafe fn install_linux_mmu(
         set(pd_fix, FIX_PD_FIRST + slot, table | 0x7);
         // Until the guest installs a PTE for a slot, keep it backed by a
         // private UEFI page so an early fixmap access cannot #PF the host.
-        let guest_table = [BM_PTE_VA, BM_PMD_VA, BM_PUD_VA][slot].wrapping_sub(va_offset);
+        let backing = fix_backing.wrapping_add(slot as u64 * 4096);
+        HOST_FIXMAP_BACKING[slot].store(backing as usize, Ordering::Relaxed);
         for i in 0..512usize {
-            set(table, i, guest_table | 0x7);
+            set(table, i, backing | 0x7);
         }
     }
     // Pre-seed the DTB fixmap slot. The guest installs the same PTE when it
@@ -621,8 +626,76 @@ impl UefiHost {
     /// block at a time, so a full three-block refresh on every native block
     /// would cost far more than it buys.
     #[cfg(feature = "linux-boot")]
-    pub fn sync_fixmap_slots(&mut self, _slots: &[usize]) {
-        // Host PTEs are anchored on guest RAM tables; no copy is needed.
+    pub fn sync_fixmap_slots(&mut self, slots: &[usize]) {
+        use stela_engine::machine::Host as _;
+        if self.cpu.is_null() {
+            return;
+        }
+        let cpu = unsafe { &*(self.cpu as *const stela_engine::machine::Cpu) };
+        let ttbr = cpu.registers.get(Register::TTBR1_EL1, 0) & 0x0000_ffff_ffff_f000;
+        for &slot in slots {
+            let host = HOST_FIXMAP_PTS[slot].load(Ordering::Relaxed) as u64;
+            if host == 0 {
+                continue;
+            }
+            let pd = FIX_PD_FIRST + slot;
+            let mut table = ttbr;
+            for shift in [39u32, 30, 21] {
+                let va = (0x1ffu64 << 39) | (0x1ffu64 << 30) | ((pd as u64) << 21);
+                let mut word = [0u8; 8];
+                if !self.read_ram(table.wrapping_add(((va >> shift) & 0x1ff) * 8), &mut word) {
+                    table = 0;
+                    break;
+                }
+                let entry = u64::from_le_bytes(word);
+                if entry & 3 != 3 {
+                    table = 0;
+                    break;
+                }
+                table = entry & 0x0000_ffff_ffff_f000;
+            }
+            if table == 0 {
+                table = GUEST_FIXMAP_PTES[slot].load(Ordering::Relaxed) as u64;
+            }
+            if table == 0 {
+                continue;
+            }
+            GUEST_FIXMAP_PTES[slot].store(table as usize, Ordering::Relaxed);
+            let backing = HOST_FIXMAP_BACKING[slot].load(Ordering::Relaxed) as u64;
+            for i in 0..512usize {
+                let mut word = [0u8; 8];
+                if !self.read_ram(table.wrapping_add(i as u64 * 8), &mut word) {
+                    continue;
+                }
+                let arm = u64::from_le_bytes(word);
+                // Only the PFN crosses into the host PTE; ARM attribute bits
+                // are x86-reserved and would fault.
+                let desired = if arm & 1 != 0 {
+                    (arm & 0x0000_ffff_ffff_f000) | 0x7
+                } else {
+                    backing | 0x7
+                };
+                let pte = unsafe { (host.wrapping_add(i as u64 * 8)) as *mut u64 };
+                if unsafe { core::ptr::read_volatile(pte) } != desired {
+                    static MIRROR_LOG: AtomicUsize = AtomicUsize::new(0);
+                    if slot == 0 && MIRROR_LOG.fetch_add(1, Ordering::Relaxed) < 24 {
+                        crate::thunks::slog(b"FIXMAP-SLOT ");
+                        crate::thunks::slog_u64(i as u64);
+                        crate::thunks::slog(b" arm=0x");
+                        crate::thunks::slog_u64(arm);
+                        crate::thunks::slog(b" host=0x");
+                        crate::thunks::slog_u64(desired);
+                        crate::thunks::slog(b"\n");
+                    }
+                    unsafe { core::ptr::write_volatile(pte, desired) };
+                    let va = (0x1ffu64 << 39)
+                        | (0x1ffu64 << 30)
+                        | ((pd as u64) << 21)
+                        | ((i as u64) << 12);
+                    unsafe { core::arch::asm!("invlpg [{0}]", in(reg) va, options(nostack)) };
+                }
+            }
+        }
     }
 
     /// Walk the guest's stage-1 table for a fallback page and log each

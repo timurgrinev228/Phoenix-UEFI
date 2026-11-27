@@ -1784,6 +1784,8 @@ pub fn run_linux_image(
                     stela_engine::machine::system::Register::DCZID_EL0,
                     0,
                 ));
+                crate::thunks::slog(b" allocs=");
+                crate::thunks::slog_u64(ALLOC_TOTAL.load(core::sync::atomic::Ordering::Relaxed));
                 crate::thunks::slog(b"\n");
             }
         }
