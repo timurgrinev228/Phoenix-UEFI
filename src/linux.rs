@@ -1228,8 +1228,7 @@ pub fn run_linux_image(
     // Bound native chaining so the host regains control at the early
     // pgtable walk instead of losing the slice inside one long chain.
     machine.set_max_chain(8);
-    const ALLOC_ENTRY_BP: u64 = 0xffff_8000_8144_2dbc;
-    machine.set_breakpoints(&[SENTINEL_PC, ALLOC_ENTRY_BP]);
+    machine.set_breakpoints(&[SENTINEL_PC]);
     machine.set_traces(&[0xffff_8000_8144_2dbc]);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
@@ -1835,23 +1834,6 @@ pub fn run_linux_image(
             }
         }
         match stop {
-            Stop::Breakpoint(pc) if pc == ALLOC_ENTRY_BP => {
-                static HITS: core::sync::atomic::AtomicU64 =
-                    core::sync::atomic::AtomicU64::new(0);
-                let n = HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if n % 256 == 0 && n < 256 * 40 {
-                    crate::thunks::slog(b"ALLOC-LR #");
-                    crate::thunks::slog_u64(n);
-                    crate::thunks::slog(b" lr=0x");
-                    crate::thunks::slog_u64(machine.cpu.state.x[30]);
-                    crate::thunks::slog(b" w0=0x");
-                    crate::thunks::slog_u64(machine.cpu.state.x[0] & 0xffff_ffff);
-                    crate::thunks::slog(b" sp=0x");
-                    crate::thunks::slog_u64(machine.cpu.state.sp);
-                    crate::thunks::slog(b"\n");
-                }
-                continue;
-            }
             Stop::Breakpoint(pc) if pc == SENTINEL_PC => {
                 con.puts(b"LINUX MACHINE sentinel\r\n");
                 #[cfg(all(feature = "diag", target_os = "uefi"))]
