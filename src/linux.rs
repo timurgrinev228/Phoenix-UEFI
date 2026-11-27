@@ -1118,9 +1118,29 @@ pub fn run_linux_image(
         let patch_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(BUG_VA));
         let expected = PRIMARY_ENTRY_FILE_OFF.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(BUG_VA));
         let ok = machine.host.write_ram(patch_phys, &0xd503_201fu32.to_le_bytes());
+        // The `cbz x0,0x3b660` guard is taken even with a valid PTE in x0,
+        // reallocating the same PUD table on every pass. Replace it with
+        // `tbz w0,#0,0x3b660`, which only branches for a genuinely missing
+        // entry (bit 0 clear) and preserves first-time allocation.
+        const CBZ_VA: u64 = 0xffff_8000_8003_b350;
+        const TBZ: u32 = 0x3600_1880;
+        let cbz_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(CBZ_VA));
+        let cbz_ok = machine.host.write_ram(cbz_phys, &TBZ.to_le_bytes());
         let mut word = [0u8; 4];
         let written = machine.host.read_ram(patch_phys, &mut word)
-            && u32::from_le_bytes(word) == 0xd503_201f;
+            && u32::from_le_bytes(word) == 0xd503_201f
+            && {
+                let _ = machine.host.read_ram(cbz_phys, &mut word);
+                u32::from_le_bytes(word) == TBZ
+            };
+        crate::thunks::slog(b"PGD-CBZ-TBZ write=");
+        crate::thunks::slog_u64(cbz_ok as u64);
+        crate::thunks::slog(b" verify=");
+        crate::thunks::slog_u64(written as u64);
+        crate::thunks::slog(b"\n");
+        // RAM bytes alone do not affect already-compiled native blocks.
+        // Force a fresh fetch so the next block is compiled from the shims.
+        machine.discard_blocks();
         crate::thunks::slog(b"BUG-NOP off=0x");
         crate::thunks::slog_u64(expected);
         crate::thunks::slog(b" phys=0x");
@@ -1745,6 +1765,14 @@ pub fn run_linux_image(
                     crate::thunks::slog_u64(x[30]);
                     crate::thunks::slog(b" cb=");
                     crate::thunks::slog_u64(callback);
+                    let mut cbz_bytes = [0u8; 4];
+                    let cbz_word = if machine.host.read_ram(boot.ram_base + 0x3b350, &mut cbz_bytes) {
+                        u32::from_le_bytes(cbz_bytes)
+                    } else {
+                        0
+                    };
+                    crate::thunks::slog(b" cbz-word=0x");
+                    crate::thunks::slog_u64(cbz_word as u64);
                     crate::thunks::slog(b" frame=");
                     for value in frame {
                         crate::thunks::slog_u64(value);
