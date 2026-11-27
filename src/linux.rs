@@ -890,7 +890,9 @@ fn fdt_reserve_memory(dtb: &[u8], ranges: &[(u64, u64)]) -> Result<Vec<u8>, Linu
     out.extend_from_slice(&dtb[cursor..]);
     let total = out.len() as u32;
     put_be32(&mut out, 4, total);
-    for field in [8usize, 12, 16] {
+    // off_mem_rsvmap (field 16) must keep pointing at the FIRST reserve
+    // entry, not past the one we inserted, or Linux skips it entirely.
+    for field in [8usize, 12] {
         let offset = be32(dtb, field)? as usize;
         if offset >= cursor {
             put_be32(&mut out, field, (offset + added) as u32);
@@ -982,6 +984,67 @@ fn boot_ram_slice(boot: &LinuxBoot) -> &[u8] {
     unsafe { core::slice::from_raw_parts(boot.ram_base as *const u8, boot.ram_size) }
 }
 
+/// Log the DTB the guest will actually parse, straight from guest RAM.
+#[cfg(target_os = "uefi")]
+fn dump_handoff_dtb(boot: &LinuxBoot) {
+    let dtb = unsafe { core::slice::from_raw_parts(boot.dtb as *const u8, 0x2000) };
+    crate::thunks::slog(b"DTB-DUMP phys=0x");
+    crate::thunks::slog_u64(boot.dtb);
+    crate::thunks::slog(b" ram=0x");
+    crate::thunks::slog_u64(boot.ram_base);
+    crate::thunks::slog(b"+0x");
+    crate::thunks::slog_u64(boot.ram_size as u64);
+    crate::thunks::slog(b"\n");
+    let Ok(info) = fdt_info(dtb) else { return };
+    let map = match be32(dtb, 16) {
+        Ok(value) => value as usize,
+        Err(_) => return,
+    };
+    let mut cursor = map;
+    for n in 0..8 {
+        let (Ok(address), Ok(size)) = (be64(dtb, cursor), be64(dtb, cursor + 8)) else {
+            break;
+        };
+        crate::thunks::slog(b"DTB-RESV ");
+        crate::thunks::slog_u64(n);
+        crate::thunks::slog(b" 0x");
+        crate::thunks::slog_u64(address);
+        crate::thunks::slog(b" +0x");
+        crate::thunks::slog_u64(size);
+        crate::thunks::slog(b"\n");
+        cursor += 16;
+        if address == 0 && size == 0 || cursor >= info.struct_off {
+            break;
+        }
+    }
+    let Ok(scan) = scan_fdt(dtb, &info) else { return };
+    let node = scan
+        .nodes
+        .iter()
+        .find(|node| node.path.starts_with(b"/memory@"))
+        .cloned();
+    if let Some(node) = node {
+        if let Some(prop) = find_prop(&scan, &node.path, b"reg") {
+        if let Some(data) = dtb.get(prop.data..prop.data + prop.len) {
+            crate::thunks::slog(b"DTB-MEMREG");
+            for word in data.chunks_exact(4).filter_map(|w| be32(w, 0).ok()) {
+                crate::thunks::slog(b" 0x");
+                crate::thunks::slog_u64(word as u64);
+            }
+            crate::thunks::slog(b"\n");
+        }
+        }
+    }
+    for name in [&b"linux,usable-memory"[..], &b"linux,usable-memory-range"[..]] {
+        if let Some(prop) = find_prop(&scan, b"/chosen", name) {
+            crate::thunks::slog(b"DTB-USABLE ");
+            crate::thunks::slog(name);
+            crate::thunks::slog(b"\n");
+            let _ = prop;
+        }
+    }
+}
+
 /// Start the placed kernel through the same engine used by the PE path.
 #[cfg(target_os = "uefi")]
 pub fn run_linux_image(
@@ -1007,6 +1070,8 @@ pub fn run_linux_image(
     con.puts(b" dtb=");
     con.hex(boot.dtb, 16);
     con.puts(b"\r\n");
+    #[cfg(target_os = "uefi")]
+    dump_handoff_dtb(boot);
     #[cfg(target_os = "uefi")]
     {
         let base = unsafe { core::ptr::read_volatile((boot.dtb.wrapping_add(40)) as *const u64) };
