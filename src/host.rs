@@ -624,6 +624,19 @@ impl UefiHost {
                 let desired = phys | 0x7;
                 if unsafe { core::ptr::read_volatile(host_pte) } != desired {
                     unsafe { core::ptr::write_volatile(host_pte, desired) };
+                    static MIRRORS: AtomicUsize = AtomicUsize::new(0);
+                    if MIRRORS.fetch_add(1, Ordering::Relaxed) < 24 {
+                        let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
+                        crate::thunks::slog(b"MIRROR-WRITE target=0x");
+                        crate::thunks::slog_u64(host_pte as u64);
+                        crate::thunks::slog(b" val=0x");
+                        crate::thunks::slog_u64(desired);
+                        crate::thunks::slog(b" in-guest=");
+                        crate::thunks::slog_u64(
+                            ((host_pte as u64) >= base && (host_pte as u64) < base.wrapping_add(0x2000_0000)) as u64,
+                        );
+                        crate::thunks::slog(b"\n");
+                    }
                     rewrote = true;
                 }
             }
@@ -679,6 +692,23 @@ impl Host for UefiHost {
     }
 
     fn write_ram(&mut self, physical: u64, data: &[u8]) -> bool {
+        #[cfg(feature = "linux-boot")]
+        {
+            static WRITES: AtomicUsize = AtomicUsize::new(0);
+            if WRITES.fetch_add(1, Ordering::Relaxed) < 96 {
+                let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
+                let word = data.get(..8).and_then(|s| s.try_into().ok()).map_or(0, u64::from_le_bytes);
+                crate::thunks::slog(b"WR-RAM phys=0x");
+                crate::thunks::slog_u64(physical);
+                crate::thunks::slog(b" rel=0x");
+                crate::thunks::slog_u64(physical.wrapping_sub(base));
+                crate::thunks::slog(b" len=");
+                crate::thunks::slog_u64(data.len() as u64);
+                crate::thunks::slog(b" val=0x");
+                crate::thunks::slog_u64(word);
+                crate::thunks::slog(b"\n");
+            }
+        }
         if data.is_empty() { return true; }
         unsafe {
             core::ptr::copy_nonoverlapping(data.as_ptr(), physical as *mut u8, data.len());
@@ -953,9 +983,20 @@ impl Host for UefiHost {
             static ALLOCS: AtomicUsize = AtomicUsize::new(0);
             if pc == 0xffff_8000_8144_2dbc {
                 let n = ALLOCS.fetch_add(1, Ordering::Relaxed);
-                if n % 256 == 0 {
+                if n < 48 {
+                    let pgd = 0xffff_8000_8142_b000u64;
+                    let e0 = unsafe { core::ptr::read_volatile(pgd as *const u64) };
+                    let e511 = unsafe {
+                        core::ptr::read_volatile(pgd.wrapping_add(511 * 8) as *const u64)
+                    };
                     crate::thunks::slog(b"EARLY-ALLOC #");
                     crate::thunks::slog_u64(n as u64);
+                    crate::thunks::slog(b" shift=");
+                    crate::thunks::slog_u64(guest.x[0]);
+                    crate::thunks::slog(b" pgd0=0x");
+                    crate::thunks::slog_u64(e0);
+                    crate::thunks::slog(b" pgd511=0x");
+                    crate::thunks::slog_u64(e511);
                     crate::thunks::slog(b"\n");
                 }
             }
