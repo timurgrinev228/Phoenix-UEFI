@@ -27,6 +27,11 @@ const PLACEMENT_ALIGN: usize = 2 * 1024 * 1024;
 const STACK_SLACK: usize = 64 * 1024 * 1024;
 const MIN_RAM: usize = 512 * 1024 * 1024;
 
+#[cfg(target_os = "uefi")]
+pub static PTE_WRITE_PHYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "uefi")]
+pub static PTE_WRITE_VALUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Separate zeroed page pool used by the BRK exception hook when the kernel
 /// needs a page-table page from `create_mapping_noalloc()` (its allocator is
 /// NULL there). The pages live inside the guest RAM window already covered
@@ -1271,6 +1276,29 @@ pub fn run_linux_image(
         let stop = machine.run(next_limit);
         #[cfg(not(feature = "diag"))]
         let stop = machine.run(block_limit);
+        #[cfg(target_os = "uefi")]
+        {
+            use stela_engine::machine::Host as _;
+            let phys = PTE_WRITE_PHYS.swap(0, core::sync::atomic::Ordering::Relaxed);
+            if phys != 0 {
+                let expected = PTE_WRITE_VALUE.load(core::sync::atomic::Ordering::Relaxed);
+                let mut word = [0u8; 8];
+                let actual = if machine.host.read_ram(phys, &mut word) {
+                    u64::from_le_bytes(word)
+                } else {
+                    0
+                };
+                crate::thunks::slog(b"PTE-WR-AFTER phys=0x");
+                crate::thunks::slog_u64(phys);
+                crate::thunks::slog(b" expect=0x");
+                crate::thunks::slog_u64(expected);
+                crate::thunks::slog(b" actual=0x");
+                crate::thunks::slog_u64(actual);
+                crate::thunks::slog(b" match=");
+                crate::thunks::slog_u64((actual == expected) as u64);
+                crate::thunks::slog(b"\n");
+            }
+        }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         {
             // `__delay_cycles`, `__delay`, `__const_udelay` and `__udelay`

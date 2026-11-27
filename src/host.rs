@@ -958,6 +958,56 @@ impl Host for UefiHost {
                 crate::thunks::slog_u64(window);
                 crate::thunks::slog(b"\n");
             }
+            // Sample the PTE write loop. x1 at +0x3b0 is the value just
+            // read back from [x4], so it is the expected guest-RAM word.
+            static PTE_SAMPLE: AtomicUsize = AtomicUsize::new(0);
+            if pc == 0xffff_8000_8003_b658 {
+                let n = PTE_SAMPLE.fetch_add(1, Ordering::Relaxed);
+                let ptr = guest.x[4];
+                let alias = 0xffff_8000_0000_0000u64
+                    .wrapping_add(LINUX_RAM_BASE.load(Ordering::Relaxed) as u64);
+                let phys = if ptr >= alias && ptr.wrapping_sub(alias) < 0x2000_0000 {
+                    ptr.wrapping_sub(alias)
+                } else {
+                    0
+                };
+                crate::linux::PTE_WRITE_PHYS.store(phys, Ordering::Relaxed);
+                crate::linux::PTE_WRITE_VALUE.store(guest.x[1], Ordering::Relaxed);
+                if n % 512 == 0 {
+                    let cr3: u64;
+                    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)) };
+                    let mut table = cr3 & 0x000f_ffff_ffff_f000;
+                    let mut leaf = 0u64;
+                    for shift in [39u32, 30, 21, 12] {
+                        leaf = unsafe {
+                            core::ptr::read_volatile(
+                                (table.wrapping_add(((ptr >> shift) & 0x1ff) * 8)) as *const u64,
+                            )
+                        };
+                        if leaf & 1 == 0 || shift == 12 { break; }
+                        table = leaf & 0x000f_ffff_ffff_f000;
+                    }
+                    let direct = unsafe { core::ptr::read_volatile(ptr as *const u64) };
+                    let mut word = [0u8; 8];
+                    let back = (leaf & 0x000f_ffff_ffff_f000).wrapping_add(ptr & 0xfff);
+                    let raw = if self.read_ram(back, &mut word) {
+                        u64::from_le_bytes(word)
+                    } else {
+                        0
+                    };
+                    crate::thunks::slog(b"PTE-WR ptr=0x");
+                    crate::thunks::slog_u64(ptr);
+                    crate::thunks::slog(b" back=0x");
+                    crate::thunks::slog_u64(back);
+                    crate::thunks::slog(b" direct=0x");
+                    crate::thunks::slog_u64(direct);
+                    crate::thunks::slog(b" raw=0x");
+                    crate::thunks::slog_u64(raw);
+                    crate::thunks::slog(b" x86pte=0x");
+                    crate::thunks::slog_u64(leaf);
+                    crate::thunks::slog(b"\n");
+                }
+            }
             // Inner PTE loop state: does the mapped VA advance monotonically?
             static LOOP_STATE: AtomicUsize = AtomicUsize::new(0);
             if false && pc == 0xffff_8000_8003_b658 {
