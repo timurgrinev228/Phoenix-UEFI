@@ -31,6 +31,8 @@ const MIN_RAM: usize = 512 * 1024 * 1024;
 pub static PTE_WRITE_PHYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(target_os = "uefi")]
 pub static PTE_WRITE_VALUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "uefi")]
+static ALLOC_TOTAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Separate zeroed page pool used by the BRK exception hook when the kernel
 /// needs a page-table page from `create_mapping_noalloc()` (its allocator is
@@ -1188,10 +1190,6 @@ pub fn run_linux_image(
         let patch_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(BUG_VA));
         let expected = PRIMARY_ENTRY_FILE_OFF.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(BUG_VA));
         let ok = machine.host.write_ram(patch_phys, &0xd503_201fu32.to_le_bytes());
-        // The `cbz x0,0x3b660` guard is taken even with a valid PTE in x0,
-        // reallocating the same PUD table on every pass. Replace it with
-        // `tbz w0,#0,0x3b660`, which only branches for a genuinely missing
-        // entry (bit 0 clear) and preserves first-time allocation.
         const CBZ_VA: u64 = 0xffff_8000_8003_b350;
         const TBZ: u32 = 0x3600_1880;
         let cbz_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(CBZ_VA));
@@ -1225,6 +1223,7 @@ pub fn run_linux_image(
     // pgtable walk instead of losing the slice inside one long chain.
     machine.set_max_chain(256);
     machine.set_breakpoints(&[SENTINEL_PC]);
+    machine.set_traces(&[0xffff_8000_8144_2dbc]);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     crate::host::reset_gpc_log();
@@ -1276,6 +1275,13 @@ pub fn run_linux_image(
         let stop = machine.run(next_limit);
         #[cfg(not(feature = "diag"))]
         let stop = machine.run(block_limit);
+        #[cfg(target_os = "uefi")]
+        {
+            ALLOC_TOTAL.fetch_add(
+                machine.take_trace_hits().len() as u64,
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
         #[cfg(target_os = "uefi")]
         {
             use stela_engine::machine::Host as _;
@@ -1628,6 +1634,11 @@ pub fn run_linux_image(
                 }) {
                     crate::thunks::slog(b"KALLSYMS-LOG buf=0x");
                     crate::thunks::slog_u64(log_phys);
+                    crate::thunks::slog(b"\n");
+                    crate::thunks::slog(b"ALLOC-TOTAL ");
+                    crate::thunks::slog_u64(
+                        ALLOC_TOTAL.load(core::sync::atomic::Ordering::Relaxed),
+                    );
                     crate::thunks::slog(b"\n");
                     let mut emitted = 0;
                     let mut run_start = 0usize;
