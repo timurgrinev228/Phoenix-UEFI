@@ -105,6 +105,38 @@ static CON: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_con(con: &Con) { CON.store(con.0 as usize, Ordering::Relaxed); }
 
+#[cfg(feature = "linux-boot")]
+static ALLOC_RING_INDEX: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "linux-boot")]
+static ALLOC_RING_PGD: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+#[cfg(feature = "linux-boot")]
+static ALLOC_RING_PUD: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+#[cfg(feature = "linux-boot")]
+static ALLOC_RING_DESC: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+#[cfg(feature = "linux-boot")]
+static ALLOC_RING_VIRT: [core::sync::atomic::AtomicU64; 64] = [const { core::sync::atomic::AtomicU64::new(0) }; 64];
+
+#[cfg(feature = "linux-boot")]
+pub fn dump_alloc_ring() {
+    let count = ALLOC_RING_INDEX.load(Ordering::Relaxed);
+    crate::thunks::slog(b"ALLOC-RING n=");
+    crate::thunks::slog_u64(count as u64);
+    crate::thunks::slog(b"\n");
+    for slot in 0..count.min(64) {
+        crate::thunks::slog(b"RING ");
+        crate::thunks::slog_u64(slot as u64);
+        crate::thunks::slog(b" pgdidx=");
+        crate::thunks::slog_u64(ALLOC_RING_PGD[slot].load(Ordering::Relaxed));
+        crate::thunks::slog(b" pudidx=");
+        crate::thunks::slog_u64(ALLOC_RING_PUD[slot].load(Ordering::Relaxed));
+        crate::thunks::slog(b" desc=0x");
+        crate::thunks::slog_u64(ALLOC_RING_DESC[slot].load(Ordering::Relaxed));
+        crate::thunks::slog(b" virt=0x");
+        crate::thunks::slog_u64(ALLOC_RING_VIRT[slot].load(Ordering::Relaxed));
+        crate::thunks::slog(b"\n");
+    }
+}
+
 pub fn con() -> Con {
     #[cfg(feature = "linux-boot")]
     if linux_mmu_ready() {
@@ -963,43 +995,32 @@ impl Host for UefiHost {
                 }
             }
             static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-            if false && pc == 0xffff_8000_8144_2dbc {
+            if pc == 0xffff_8000_8144_2dbc {
                 let n = ALLOCS.fetch_add(1, Ordering::Relaxed);
-                if n < 48 {
-                    let pgd = 0xffff_8000_8142_b000u64;
-                    let e0 = unsafe { core::ptr::read_volatile(pgd as *const u64) };
-                    let e511 = unsafe {
-                        core::ptr::read_volatile(pgd.wrapping_add(511 * 8) as *const u64)
-                    };
-                    crate::thunks::slog(b"EARLY-ALLOC #");
-                    crate::thunks::slog_u64(n as u64);
-                    crate::thunks::slog(b" shift=");
-                    crate::thunks::slog_u64(guest.x[0]);
-                    crate::thunks::slog(b" pgd0=0x");
-                    crate::thunks::slog_u64(e0);
-                    crate::thunks::slog(b" pgd511=0x");
-                    crate::thunks::slog_u64(e511);
-                    crate::thunks::slog(b" lr=0x");
-                    crate::thunks::slog_u64(guest.x[30]);
-                    crate::thunks::slog(b" x21=0x");
-                    crate::thunks::slog_u64(guest.x[21]);
-                    crate::thunks::slog(b" x24=0x");
-                    crate::thunks::slog_u64(guest.x[24]);
-                    crate::thunks::slog(b" sp=0x");
-                    crate::thunks::slog_u64(guest.sp);
-                    crate::thunks::slog(b" stack=");
-                    for offset in [0u64, 8, 16, 24, 32, 40, 48, 56] {
-                        let mut word = [0u8; 8];
-                        let v = if self.read_ram(guest.sp.wrapping_add(offset), &mut word) {
-                            u64::from_le_bytes(word)
-                        } else {
-                            0
-                        };
-                        crate::thunks::slog_u64(v);
-                        crate::thunks::slog(b",");
-                    }
-                    crate::thunks::slog(b"\n");
+                use stela_engine::machine::Host as _;
+                let alias = 0xffff_8000_0000_0000u64
+                    .wrapping_add(LINUX_RAM_BASE.load(Ordering::Relaxed) as u64);
+                let mut word = [0u8; 8];
+                let mut caller = |offset: u64| -> u64 {
+                    let mut w = [0u8; 8];
+                    if self.read_ram(guest.sp.wrapping_add(offset).wrapping_sub(alias), &mut w) {
+                        u64::from_le_bytes(w)
+                    } else { 0 }
+                };
+                let pgd = caller(24);
+                let virt = caller(40);
+                let pidx = (virt >> 39) & 0x1ff;
+                let uidx = (virt >> 30) & 0x1ff;
+                let desc_ptr = pgd.wrapping_add(pidx * 8);
+                let desc = unsafe { core::ptr::read_volatile(desc_ptr as *const u64) };
+                unsafe {
+                    let slot = ALLOC_RING_INDEX.fetch_add(1, Ordering::Relaxed) % 64;
+                    ALLOC_RING_PGD[slot].store(pidx, Ordering::Relaxed);
+                    ALLOC_RING_PUD[slot].store(uidx, Ordering::Relaxed);
+                    ALLOC_RING_DESC[slot].store(desc, Ordering::Relaxed);
+                    ALLOC_RING_VIRT[slot].store(virt, Ordering::Relaxed);
                 }
+                let _ = (n, word);
             }
             static ALLOC_RET: AtomicUsize = AtomicUsize::new(0);
             if false && pc == 0xffff_8000_8144_2e10 {

@@ -1640,6 +1640,7 @@ pub fn run_linux_image(
                         ALLOC_TOTAL.load(core::sync::atomic::Ordering::Relaxed),
                     );
                     crate::thunks::slog(b"\n");
+                    crate::host::dump_alloc_ring();
                     let mut emitted = 0;
                     let mut run_start = 0usize;
                     for cursor in 0..=region.len() {
