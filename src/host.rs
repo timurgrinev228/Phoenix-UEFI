@@ -826,6 +826,80 @@ impl Host for UefiHost {
         {
             let cpu = self.cpu;
             let pc = if cpu.is_null() { 0 } else { unsafe { (*cpu).pc } };
+            // Sparse argument trace at __create_pgd_mapping entry. A near-
+            // infinite loop here usually means virt/size is negative or a
+            // huge range, not a slow body.
+            static MAP_ARGS: AtomicUsize = AtomicUsize::new(0);
+            static mut SEEN_ARGS: [[u64; 6]; 50] = [[0; 6]; 50];
+            if pc == 0xffff_8000_8003_b9f0 || pc == 0xffff_8000_8003_b2a8 {
+                let tuple = [
+                    guest.x[0], guest.x[1], guest.x[2], guest.x[3], guest.x[4], guest.x[5],
+                ];
+                let mut known = false;
+                let count = MAP_ARGS.load(Ordering::Relaxed);
+                for slot in unsafe { SEEN_ARGS.iter() }.take(count.min(50)) {
+                    if *slot == tuple {
+                        known = true;
+                        break;
+                    }
+                }
+                if !known {
+                    let index = MAP_ARGS.fetch_add(1, Ordering::Relaxed);
+                    if index < 50 {
+                        unsafe {
+                            core::ptr::write_volatile(
+                                core::ptr::addr_of_mut!(SEEN_ARGS[index]),
+                                tuple,
+                            )
+                        };
+                        crate::thunks::slog(b"MAP-ARG #");
+                        crate::thunks::slog_u64(index as u64);
+                        for (label, value) in [
+                            (b" pgd=" as &[u8], tuple[0]),
+                            (b" phys=", tuple[1]),
+                            (b" virt=", tuple[2]),
+                            (b" size=", tuple[3]),
+                            (b" prot=", tuple[4]),
+                            (b" alloc=", tuple[5]),
+                        ] {
+                            crate::thunks::slog(label);
+                            crate::thunks::slog_u64(value);
+                        }
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+            }
+            // Inner PTE loop state: does the mapped VA advance monotonically?
+            static LOOP_STATE: AtomicUsize = AtomicUsize::new(0);
+            if pc == 0xffff_8000_8003_b658 {
+                let n = LOOP_STATE.fetch_add(1, Ordering::Relaxed);
+                if n % 1024 == 0 {
+                    crate::thunks::slog(b"MAP-LOOP #");
+                    crate::thunks::slog_u64(n as u64);
+                    for (label, value) in [
+                        (b" x4=" as &[u8], guest.x[4]),
+                        (b" x5=", guest.x[5]),
+                        (b" x6=", guest.x[6]),
+                        (b" x7=", guest.x[7]),
+                        (b" x8=", guest.x[8]),
+                        (b" x0=", guest.x[0]),
+                        (b" x1=", guest.x[1]),
+                    ] {
+                        crate::thunks::slog(label);
+                        crate::thunks::slog_u64(value);
+                    }
+                    crate::thunks::slog(b"\n");
+                }
+            }
+            static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+            if pc == 0xffff_8000_8144_2dbc {
+                let n = ALLOCS.fetch_add(1, Ordering::Relaxed);
+                if n % 256 == 0 {
+                    crate::thunks::slog(b"EARLY-ALLOC #");
+                    crate::thunks::slog_u64(n as u64);
+                    crate::thunks::slog(b"\n");
+                }
+            }
             static KPTI_LOG: AtomicUsize = AtomicUsize::new(0);
             if ((0xffff_8000_8003_b2a8..0xffff_8000_8003_b420).contains(&pc)
                 || (0xffff_8000_8143_aa00..0xffff_8000_8143_aa40).contains(&pc))
