@@ -997,6 +997,25 @@ impl Host for UefiHost {
                     crate::thunks::slog_u64(e0);
                     crate::thunks::slog(b" pgd511=0x");
                     crate::thunks::slog_u64(e511);
+                    crate::thunks::slog(b" lr=0x");
+                    crate::thunks::slog_u64(guest.x[30]);
+                    crate::thunks::slog(b" x21=0x");
+                    crate::thunks::slog_u64(guest.x[21]);
+                    crate::thunks::slog(b" x24=0x");
+                    crate::thunks::slog_u64(guest.x[24]);
+                    crate::thunks::slog(b" sp=0x");
+                    crate::thunks::slog_u64(guest.sp);
+                    crate::thunks::slog(b" stack=");
+                    for offset in [0u64, 8, 16, 24, 32, 40, 48, 56] {
+                        let mut word = [0u8; 8];
+                        let v = if self.read_ram(guest.sp.wrapping_add(offset), &mut word) {
+                            u64::from_le_bytes(word)
+                        } else {
+                            0
+                        };
+                        crate::thunks::slog_u64(v);
+                        crate::thunks::slog(b",");
+                    }
                     crate::thunks::slog(b"\n");
                 }
             }
