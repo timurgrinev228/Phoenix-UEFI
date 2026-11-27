@@ -335,6 +335,331 @@ pub fn reset_gpc_log() {
     GPC_LOG.store(0, Ordering::Relaxed);
 }
 
+// ---- Shadow paging ---------------------------------------------------------
+// Native x86 blocks bypass the engine MMU. Guest ARM64 page-table writes must
+// therefore be mirrored into *our* x86 tables. The mirror never copies ARM
+// attribute bits: x86 treats several of them as reserved and faults with #PF.
+
+/// Host huge-page bit, set internally by the 2 MiB granule. Caller flags are
+/// ignored; this constant is exposed only for diagnostics and tests.
+#[cfg(feature = "linux-boot")]
+pub const SHADOW_FLAG_PS: u64 = 1 << 7;
+#[cfg(feature = "linux-boot")]
+const X86_PHYS_MASK: u64 = 0x000f_ffff_ffff_f000;
+#[cfg(feature = "linux-boot")]
+const ARM_PHYS_MASK_4K: u64 = 0x0000_ffff_ffff_f000;
+#[cfg(feature = "linux-boot")]
+const ARM_PHYS_MASK_2M: u64 = 0x0000_ffff_ffe0_0000;
+#[cfg(feature = "linux-boot")]
+const SHADOW_PENDING_LEN: usize = 64;
+#[cfg(feature = "linux-boot")]
+const SHADOW_PT_SLOTS: usize = 3;
+/// Page in the UEFI allocation used to store the global `ShadowMmu` object.
+#[cfg(feature = "linux-boot")]
+const SHADOW_OBJ_PAGE: usize = 15;
+/// Canonical VA of the first 2 MiB fixmap block (PML4/PDPT index 511, PD
+/// index `FIX_PD_FIRST`). Shifts alone give the non-canonical low-half form;
+/// `contains()` needs the real high-half address the guest uses.
+#[cfg(feature = "linux-boot")]
+const FIX_WINDOW_BASE: u64 = 0xffff_ffff_ff40_0000;
+#[cfg(feature = "linux-boot")]
+const FIX_WINDOW_SIZE: u64 = 3 * TWO_MIB;
+
+/// Build one host x86 4 KiB PTE. ARM attributes, x86-reserved high bits and
+/// caller-supplied flags are all discarded: only the physical frame and
+/// present/RW/user survive. `flags` is accepted for API compatibility.
+#[cfg(feature = "linux-boot")]
+pub const fn host_pte_word(phys: u64, flags: u64) -> u64 {
+    let _ = flags;
+    (phys & X86_PHYS_MASK) | 0x7
+}
+
+/// Build one host x86 2 MiB leaf PTE with the same sanitisation. The PS bit is
+/// selected by the granule, never by caller flags.
+#[cfg(feature = "linux-boot")]
+pub const fn host_huge_pte_word(phys: u64, flags: u64) -> u64 {
+    let _ = flags;
+    (phys & X86_PHYS_MASK) | 0x87
+}
+
+#[cfg(feature = "linux-boot")]
+const fn arm_pte_phys_4k(arm: u64) -> u64 {
+    arm & ARM_PHYS_MASK_4K
+}
+
+#[cfg(feature = "linux-boot")]
+const fn arm_pte_phys_2m(arm: u64) -> u64 {
+    arm & ARM_PHYS_MASK_2M
+}
+
+/// Granularity of a shadow VA window. The fixmap window uses 4 KiB pages;
+/// the ARM linear RAM alias uses 2 MiB leaves.
+#[cfg(feature = "linux-boot")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowGranule {
+    FourKiB,
+    TwoMiB,
+}
+
+/// Host-side shadow paging layer for one contiguous VA window.
+///
+/// The struct owns the four-level x86 table pages that back the window. It
+/// only ever writes table *data*: `map_page`, `unmap_page` and
+/// `sync_from_guest_pte` queue an invalidation instead of executing `invlpg`
+/// inside a native block (that faults in our context). `flush()` performs the
+/// CR3 reload and must only be called from a safe run-loop boundary.
+#[cfg(feature = "linux-boot")]
+pub struct ShadowMmu {
+    pml4: u64,
+    pdpt: u64,
+    pd: u64,
+    pts: [u64; SHADOW_PT_SLOTS],
+    pt_count: usize,
+    window_base: u64,
+    window_size: u64,
+    granule: ShadowGranule,
+    pending: [u64; SHADOW_PENDING_LEN],
+    pending_len: usize,
+    flush_all: bool,
+    flushes: u64,
+}
+
+#[cfg(feature = "linux-boot")]
+impl ShadowMmu {
+    /// `pts` holds one 4 KiB PT page per 2 MiB block in the window. Pass an
+    /// empty slice for a 2 MiB-granule window (its PD entries are leaves).
+    pub fn new(
+        pml4: u64,
+        pdpt: u64,
+        pd: u64,
+        pts: &[u64],
+        window_base: u64,
+        window_size: u64,
+        granule: ShadowGranule,
+    ) -> Self {
+        let mut pt_array = [0u64; SHADOW_PT_SLOTS];
+        let count = pts.len().min(SHADOW_PT_SLOTS);
+        pt_array[..count].copy_from_slice(&pts[..count]);
+        Self {
+            pml4,
+            pdpt,
+            pd,
+            pts: pt_array,
+            pt_count: count,
+            window_base,
+            window_size,
+            granule,
+            pending: [0; SHADOW_PENDING_LEN],
+            pending_len: 0,
+            flush_all: false,
+            flushes: 0,
+        }
+    }
+
+    fn align(&self, va: u64) -> u64 {
+        match self.granule {
+            ShadowGranule::FourKiB => va & !0xfff,
+            ShadowGranule::TwoMiB => va & !(TWO_MIB - 1),
+        }
+    }
+
+    fn base_pd_index(&self) -> usize {
+        ((self.window_base >> 21) & 0x1ff) as usize
+    }
+
+    /// Whether `guest_va` lies inside this shadow window.
+    pub fn contains(&self, guest_va: u64) -> bool {
+        self.window_size != 0
+            && guest_va >= self.window_base
+            && guest_va.wrapping_sub(self.window_base) < self.window_size
+    }
+
+    unsafe fn read_entry(table: u64, index: usize) -> u64 {
+        core::ptr::read_volatile(table.wrapping_add(index as u64 * 8) as *const u64)
+    }
+
+    unsafe fn write_entry(table: u64, index: usize, value: u64) {
+        core::ptr::write_volatile(table.wrapping_add(index as u64 * 8) as *mut u64, value);
+    }
+
+    fn record_invalidation(&mut self, guest_va: u64) {
+        if self.pending_len < SHADOW_PENDING_LEN {
+            self.pending[self.pending_len] = self.align(guest_va);
+            self.pending_len += 1;
+        } else {
+            // Ring overflow: the reload at the boundary flushes everything.
+            self.flush_all = true;
+        }
+    }
+
+    /// Number of queued per-page invalidations.
+    pub fn pending_count(&self) -> usize {
+        self.pending_len
+    }
+
+    /// True if a CR3 reload is required at the next safe boundary.
+    pub fn needs_flush(&self) -> bool {
+        self.flush_all || self.pending_len != 0
+    }
+
+    /// Reload CR3 from our PML4 and clear the invalidation ring.
+    ///
+    /// This is the only place that executes a translation invalidation. It
+    /// must never be called from within a chained native block.
+    pub fn flush(&mut self) -> u64 {
+        let did_flush = u64::from(self.needs_flush());
+        #[cfg(target_os = "uefi")]
+        if did_flush != 0 && self.pml4 != 0 {
+            unsafe {
+                core::arch::asm!("mov cr3, {}", in(reg) self.pml4, options(nostack));
+            }
+        }
+        self.pending_len = 0;
+        self.flush_all = false;
+        self.flushes = self.flushes.wrapping_add(did_flush);
+        self.flushes
+    }
+
+    /// Total CR3 reloads performed by this instance (diagnostics).
+    pub fn flush_count(&self) -> u64 {
+        self.flushes
+    }
+
+    /// Map `guest_va` at `guest_phys` in the host x86 table.
+    ///
+    /// `flags` is accepted for API compatibility but ignored: PTE attributes
+    /// are fixed to present/RW/user/cacheable, and the granule (not the caller)
+    /// selects the 2 MiB PS bit. Returns false for an out-of-window VA or a
+    /// missing PT page.
+    pub fn map_page(&mut self, guest_va: u64, guest_phys: u64, flags: u64) -> bool {
+        if !self.contains(guest_va) {
+            return false;
+        }
+        let pml4_i = ((guest_va >> 39) & 0x1ff) as usize;
+        let pdpt_i = ((guest_va >> 30) & 0x1ff) as usize;
+        let pd_i = ((guest_va >> 21) & 0x1ff) as usize;
+        match self.granule {
+            ShadowGranule::FourKiB => {
+                let slot = pd_i.wrapping_sub(self.base_pd_index());
+                if slot >= self.pt_count || self.pts[slot] == 0 {
+                    return false;
+                }
+                let pt_i = ((guest_va >> 12) & 0x1ff) as usize;
+                let pte = host_pte_word(guest_phys, flags);
+                unsafe {
+                    if Self::read_entry(self.pml4, pml4_i) != self.pdpt | 0x7 {
+                        Self::write_entry(self.pml4, pml4_i, self.pdpt | 0x7);
+                    }
+                    if Self::read_entry(self.pdpt, pdpt_i) != self.pd | 0x7 {
+                        Self::write_entry(self.pdpt, pdpt_i, self.pd | 0x7);
+                    }
+                    let pd_entry = self.pts[slot] | 0x7;
+                    if Self::read_entry(self.pd, pd_i) != pd_entry {
+                        Self::write_entry(self.pd, pd_i, pd_entry);
+                    }
+                    let pt = self.pts[slot];
+                    if Self::read_entry(pt, pt_i) != pte {
+                        Self::write_entry(pt, pt_i, pte);
+                    }
+                }
+            }
+            ShadowGranule::TwoMiB => {
+                if guest_va & (TWO_MIB - 1) != 0 {
+                    return false;
+                }
+                let pde = host_huge_pte_word(guest_phys, flags);
+                unsafe {
+                    if Self::read_entry(self.pml4, pml4_i) != self.pdpt | 0x7 {
+                        Self::write_entry(self.pml4, pml4_i, self.pdpt | 0x7);
+                    }
+                    if Self::read_entry(self.pdpt, pdpt_i) != self.pd | 0x7 {
+                        Self::write_entry(self.pdpt, pdpt_i, self.pd | 0x7);
+                    }
+                    if Self::read_entry(self.pd, pd_i) != pde {
+                        Self::write_entry(self.pd, pd_i, pde);
+                    }
+                }
+            }
+        }
+        self.record_invalidation(guest_va);
+        true
+    }
+
+    /// Clear the host mapping for `guest_va` and queue its invalidation.
+    pub fn unmap_page(&mut self, guest_va: u64) -> bool {
+        if !self.contains(guest_va) {
+            return false;
+        }
+        match self.granule {
+            ShadowGranule::FourKiB => {
+                let pd_i = ((guest_va >> 21) & 0x1ff) as usize;
+                let slot = pd_i.wrapping_sub(self.base_pd_index());
+                if slot >= self.pt_count || self.pts[slot] == 0 {
+                    return false;
+                }
+                let pt_i = ((guest_va >> 12) & 0x1ff) as usize;
+                unsafe { Self::write_entry(self.pts[slot], pt_i, 0) };
+            }
+            ShadowGranule::TwoMiB => {
+                if guest_va & (TWO_MIB - 1) != 0 {
+                    return false;
+                }
+                let pd_i = ((guest_va >> 21) & 0x1ff) as usize;
+                unsafe { Self::write_entry(self.pd, pd_i, 0) };
+            }
+        }
+        self.record_invalidation(guest_va);
+        true
+    }
+
+    /// Mirror one guest ARM64 PTE word into the host x86 table.
+    ///
+    /// Only the ARM physical frame is consumed. ARM attribute/permission bits
+    /// are discarded and rebuilt as x86 present/RW/user, so reserved-bit #PF
+    /// cannot occur. A non-present or out-of-window descriptor unmaps the VA.
+    pub fn sync_from_guest_pte(&mut self, guest_va: u64, guest_pte_word: u64) -> bool {
+        if guest_pte_word & 1 == 0 {
+            return self.unmap_page(guest_va);
+        }
+        let phys = match self.granule {
+            ShadowGranule::FourKiB => arm_pte_phys_4k(guest_pte_word),
+            ShadowGranule::TwoMiB => arm_pte_phys_2m(guest_pte_word),
+        };
+        self.map_page(guest_va, phys, 0)
+    }
+}
+
+#[cfg(feature = "linux-boot")]
+const _: () = assert!(core::mem::size_of::<ShadowMmu>() <= 4096);
+
+/// Pointer to the installed shadow MMU. Agent hook for guest page-table write
+/// traps: call `sync_from_guest_pte` on the returned instance.
+#[cfg(feature = "linux-boot")]
+pub fn shadow_mmu() -> Option<&'static mut ShadowMmu> {
+    let ptr = SHADOW_PTR.load(Ordering::Acquire);
+    if ptr == 0 {
+        None
+    } else {
+        Some(unsafe { &mut *(ptr as *mut ShadowMmu) })
+    }
+}
+
+/// Flush queued shadow invalidations. Call this ONLY from the run-loop
+/// boundary in `src/linux.rs`, never from a native block or a trap handler.
+#[cfg(feature = "linux-boot")]
+pub fn flush_pending() -> u64 {
+    if !linux_mmu_ready() {
+        return 0;
+    }
+    match shadow_mmu() {
+        Some(mmu) if mmu.needs_flush() => mmu.flush(),
+        _ => 0,
+    }
+}
+
+#[cfg(feature = "linux-boot")]
+static SHADOW_PTR: AtomicUsize = AtomicUsize::new(0);
+
 #[cfg(feature = "linux-boot")]
 pub fn linux_mmu_ready() -> bool {
     LINUX_MMU_READY.load(Ordering::Relaxed) != 0
@@ -402,6 +727,7 @@ pub unsafe fn install_linux_mmu(
     let pt_fix2 = tables + 40960;
     let pd_fix = tables + 45056;
     let fix_backing = tables + 49152;
+    let shadow_ptr = tables.wrapping_add(SHADOW_OBJ_PAGE as u64 * 4096);
     let bounce = tables + (TABLE_PAGES as u64) * 4096;
     BOUNCE_PTR.store(bounce as usize, Ordering::Relaxed);
     core::ptr::write_bytes(tables as *mut u8, 0, total_pages * 4096);
@@ -410,6 +736,14 @@ pub unsafe fn install_linux_mmu(
     core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
     let old_pml4 = cr3 & !0xfffu64;
     core::ptr::copy_nonoverlapping(old_pml4 as *const u8, pml4 as *mut u8, 4096);
+    // Copy the PDPT behind firmware's pml4[511] as well. Our PDPT replaces
+    // that entry, but its other descriptors still point at firmware's high-
+    // half page tables until they are overwritten by our own mappings.
+    let old_pdpt = core::ptr::read_volatile((old_pml4.wrapping_add(511 * 8)) as *const u64)
+        & !0xfffu64;
+    if old_pdpt != 0 {
+        core::ptr::copy_nonoverlapping(old_pdpt as *const u8, pdpt as *mut u8, 4096);
+    }
 
     let va_offset = HIGH_VA.wrapping_add(ram_base);
     LINUX_RAM_BASE.store(ram_base as usize, Ordering::Relaxed);
@@ -448,8 +782,9 @@ pub unsafe fn install_linux_mmu(
     // The arm64 fixmap sits in the last PML4 entry. Native code reads and
     // writes through those VAs directly, so a scratch alias would hide the
     // guest's own fixmap PTEs. Install 4 KiB tables for the three 2 MiB blocks
-    // the kernel uses and let `sync_fixmap()` mirror the guest's `bm_pte`
-    // entries into them. Firmware's pml4[511] itself stays intact.
+    // the kernel uses. Firmware's PML4 was copied verbatim above; pml4[511]
+    // becomes our PDPT, whose copied entries keep the firmware high half
+    // reachable until the console is switched off.
     set(pml4, 511, pdpt | 0x7);
     set(pdpt, 511, pd_fix | 0x7);
     for (slot, table) in [pt_fix0, pt_fix1, pt_fix2].into_iter().enumerate() {
@@ -463,20 +798,33 @@ pub unsafe fn install_linux_mmu(
             set(table, i, backing | 0x7);
         }
     }
+    // The shadow layer owns the fixmap hierarchy. Guest page-table writes are
+    // mirrored through it; invalidation is queued, never done in-slice.
+    let shadow = ShadowMmu::new(
+        pml4,
+        pdpt,
+        pd_fix,
+        &[pt_fix0, pt_fix1, pt_fix2],
+        FIX_WINDOW_BASE,
+        FIX_WINDOW_SIZE,
+        ShadowGranule::FourKiB,
+    );
+    core::ptr::write(shadow_ptr as *mut ShadowMmu, shadow);
+    SHADOW_PTR.store(shadow_ptr as usize, Ordering::Release);
+    let shadow = &mut *(shadow_ptr as *mut ShadowMmu);
     // Pre-seed the DTB fixmap slot. The guest installs the same PTE when it
     // calls `fixmap_remap_fdt`, but if that write is lost or not mirrored in
     // time the native read of the FDT header must still reach our staged DTB.
     let fdt_slot = (((FIX_FDT_VA >> 21) & 0x1ff) as usize).saturating_sub(FIX_PD_FIRST);
     if fdt_slot < HOST_FIXMAP_PTS.len() {
-        let table = HOST_FIXMAP_PTS[fdt_slot].load(Ordering::Relaxed) as u64;
         let index = ((FIX_FDT_VA >> 12) & 0x1ff) as usize;
         // The full-FDT remap spans `offset + size` bytes, so cover the next
         // page too; both point at the staged/patched DTB in guest RAM.
         for page in 0..2usize {
-            set(
-                table,
-                index + page,
-                dtb_phys.wrapping_add(page as u64 * 4096) | 0x7,
+            shadow.map_page(
+                FIX_FDT_VA.wrapping_add(page as u64 * 4096),
+                dtb_phys.wrapping_add(page as u64 * 4096),
+                0,
             );
         }
         let magic = core::ptr::read_volatile(dtb_phys as *const u32);
@@ -503,10 +851,12 @@ pub unsafe fn install_linux_mmu(
         set(
             table,
             index,
-            ram_base.wrapping_add(i * TWO_MIB) | 0x87,
+            host_huge_pte_word(ram_base.wrapping_add(i * TWO_MIB), 0),
         );
     }
-
+    // CR3 is installed once here. Every later relocation change is mirrored
+    // into the shadow tables and made visible by `flush_pending()` at a
+    // run-loop boundary.
     core::arch::asm!("mov cr3, {}", in(reg) pml4, options(nostack));
     con.puts(b"LINUX MMU alias=");
     con.hex(va_offset, 16);
@@ -633,6 +983,7 @@ impl UefiHost {
         }
         let cpu = unsafe { &*(self.cpu as *const stela_engine::machine::Cpu) };
         let ttbr = cpu.registers.get(Register::TTBR1_EL1, 0) & 0x0000_ffff_ffff_f000;
+        let mut shadow = shadow_mmu();
         for &slot in slots {
             let host = HOST_FIXMAP_PTS[slot].load(Ordering::Relaxed) as u64;
             if host == 0 {
@@ -673,12 +1024,15 @@ impl UefiHost {
                     continue;
                 }
                 let arm = u64::from_le_bytes(word);
+                let va = FIX_WINDOW_BASE
+                    .wrapping_add(slot as u64 * TWO_MIB)
+                    .wrapping_add(i as u64 * 4096);
                 // Only the PFN crosses into the host PTE; ARM attribute bits
                 // are x86-reserved and would fault.
                 let desired = if arm & 1 != 0 {
-                    (arm & 0x0000_ffff_ffff_f000) | 0x7
+                    host_pte_word(arm_pte_phys_4k(arm), 0)
                 } else {
-                    backing | 0x7
+                    host_pte_word(backing, 0)
                 };
                 let pte = unsafe { (host.wrapping_add(i as u64 * 8)) as *mut u64 };
                 if unsafe { core::ptr::read_volatile(pte) } != desired {
@@ -692,12 +1046,17 @@ impl UefiHost {
                         crate::thunks::slog_u64(desired);
                         crate::thunks::slog(b"\n");
                     }
-                    unsafe { core::ptr::write_volatile(pte, desired) };
-                    let va = (0x1ffu64 << 39)
-                        | (0x1ffu64 << 30)
-                        | ((pd as u64) << 21)
-                        | ((i as u64) << 12);
-                    unsafe { core::arch::asm!("invlpg [{0}]", in(reg) va, options(nostack)) };
+                    if let Some(mmu) = shadow.as_deref_mut() {
+                        if arm & 1 != 0 {
+                            mmu.sync_from_guest_pte(va, arm);
+                        } else {
+                            mmu.map_page(va, backing, 0);
+                        }
+                    } else {
+                        unsafe { core::ptr::write_volatile(pte, desired) };
+                    }
+                    // No in-slice invlpg: it faults here. The CR3 reload is
+                    // deferred to `flush_pending()` at the run-loop boundary.
                 }
             }
         }
@@ -2017,4 +2376,131 @@ extern "C" {
     fn phx_diag_ss();
     fn phx_diag_gp();
     fn phx_diag_pf();
+}
+
+#[cfg(all(test, feature = "linux-boot"))]
+mod shadow_tests {
+    use super::*;
+
+    struct Tables {
+        pml4: Box<[u64; 512]>,
+        pdpt: Box<[u64; 512]>,
+        pd: Box<[u64; 512]>,
+        pts: Box<[[u64; 512]; 3]>,
+    }
+
+    impl Tables {
+        fn new() -> (Self, ShadowMmu) {
+            let tables = Self {
+                pml4: Box::new([0; 512]),
+                pdpt: Box::new([0; 512]),
+                pd: Box::new([0; 512]),
+                pts: Box::new([[0; 512]; 3]),
+            };
+            let pt_ptrs = [
+                tables.pts[0].as_ptr() as u64,
+                tables.pts[1].as_ptr() as u64,
+                tables.pts[2].as_ptr() as u64,
+            ];
+            let mmu = ShadowMmu::new(
+                tables.pml4.as_ptr() as u64,
+                tables.pdpt.as_ptr() as u64,
+                tables.pd.as_ptr() as u64,
+                &pt_ptrs,
+                FIX_WINDOW_BASE,
+                FIX_WINDOW_SIZE,
+                ShadowGranule::FourKiB,
+            );
+            (tables, mmu)
+        }
+    }
+
+    #[test]
+    fn host_pte_encoding_drops_arm_attribute_and_reserved_bits() {
+        // Bits 2..11 and 58..63 are attributes/reserved on ARM64 and either
+        // attributes or reserved on x86. None may survive into the host PTE.
+        let dirty = 0xc000_0000_1234_50ffu64;
+        let four_k = host_pte_word(dirty, u64::MAX);
+        assert_eq!(four_k, 0x0000_0000_1234_5007);
+        assert_eq!(four_k & !0xfff, 0x1234_5000);
+
+        let two_m = host_huge_pte_word(dirty, u64::MAX);
+        assert_eq!(two_m, 0x0000_0000_1234_5087);
+        assert_eq!(two_m & SHADOW_FLAG_PS, SHADOW_FLAG_PS);
+        assert_eq!(two_m & 0xfff, 0x087);
+    }
+
+    #[test]
+    fn sync_from_guest_pte_uses_only_the_arm_frame() {
+        let (tables, mut mmu) = Tables::new();
+        let va = FIX_WINDOW_BASE + 0x11 * 4096;
+        let arm = 0xc000_0000_1234_50ffu64;
+        assert!(mmu.sync_from_guest_pte(va, arm));
+
+        let pt_index = ((va >> 12) & 0x1ff) as usize;
+        assert_eq!(tables.pts[0][pt_index], 0x1234_5007);
+        assert_eq!(tables.pd[FIX_PD_FIRST], tables.pts[0].as_ptr() as u64 | 0x7);
+        assert_eq!(mmu.pending_count(), 1);
+        assert!(mmu.needs_flush());
+        assert_eq!(mmu.flush(), 1);
+        assert!(!mmu.needs_flush());
+        assert_eq!(mmu.flush_count(), 1);
+    }
+
+    #[test]
+    fn non_present_guest_pte_clears_the_host_mapping() {
+        let (tables, mut mmu) = Tables::new();
+        let va = FIX_WINDOW_BASE + 0x22 * 4096;
+        assert!(mmu.map_page(va, 0x1234_5000, 0));
+        let pt_index = ((va >> 12) & 0x1ff) as usize;
+        assert_eq!(tables.pts[0][pt_index], 0x1234_5007);
+
+        assert!(mmu.sync_from_guest_pte(va, 0));
+        assert_eq!(tables.pts[0][pt_index], 0);
+        assert_eq!(mmu.pending_count(), 2);
+    }
+
+    #[test]
+    fn pending_ring_collapses_to_full_flush_on_overflow() {
+        let (_tables, mut mmu) = Tables::new();
+        for i in 0..SHADOW_PENDING_LEN + 1 {
+            assert!(mmu.map_page(
+                FIX_WINDOW_BASE + i as u64 * 4096,
+                0x2000_0000 + i as u64 * 4096,
+                0,
+            ));
+        }
+        assert_eq!(mmu.pending_count(), SHADOW_PENDING_LEN);
+        assert!(mmu.flush_all);
+        assert!(mmu.needs_flush());
+        assert_eq!(mmu.flush(), 1);
+        assert_eq!(mmu.pending_count(), 0);
+        assert!(!mmu.flush_all);
+    }
+
+    #[test]
+    fn two_mib_window_installs_leaves_without_arm_attrs() {
+        let pml4 = Box::new([0u64; 512]);
+        let pdpt = Box::new([0u64; 512]);
+        let pd = Box::new([0u64; 512]);
+        let base = 0xffff_8000_0000_0000u64;
+        let mut mmu = ShadowMmu::new(
+            pml4.as_ptr() as u64,
+            pdpt.as_ptr() as u64,
+            pd.as_ptr() as u64,
+            &[],
+            base,
+            4 * TWO_MIB,
+            ShadowGranule::TwoMiB,
+        );
+
+        let va = base + TWO_MIB;
+        let arm_block = 0xc000_0000_1000_00e3u64;
+        assert!(mmu.sync_from_guest_pte(va, arm_block));
+        let pd_index = ((va >> 21) & 0x1ff) as usize;
+        assert_eq!(pd[pd_index], 0x1000_0087);
+        assert!(mmu.needs_flush());
+        assert!(!mmu.contains(base.wrapping_sub(TWO_MIB)));
+        assert!(!mmu.unmap_page(base.wrapping_sub(TWO_MIB)));
+    }
 }
