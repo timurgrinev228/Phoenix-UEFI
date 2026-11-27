@@ -495,7 +495,7 @@ impl UefiHost {
         use stela_engine::machine::Host as _;
         let ram_base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
         let alias = 0xffff_8000_0000_0000u64.wrapping_add(ram_base);
-        if va >= alias && va.wrapping_sub(alias) < 0x0800_0000 {
+        if va >= alias && va.wrapping_sub(alias) < 0x2000_0000 {
             return Some(va.wrapping_sub(alias) & !0xfff);
         }
         if self.cpu.is_null() {

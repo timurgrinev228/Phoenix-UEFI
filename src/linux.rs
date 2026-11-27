@@ -25,7 +25,7 @@ const FDT_END: u32 = 9;
 const GUEST_BASE: u64 = 0x4000_0000;
 const PLACEMENT_ALIGN: usize = 2 * 1024 * 1024;
 const STACK_SLACK: usize = 64 * 1024 * 1024;
-const MIN_RAM: usize = 256 * 1024 * 1024;
+const MIN_RAM: usize = 512 * 1024 * 1024;
 
 /// Separate zeroed page pool used by the BRK exception hook when the kernel
 /// needs a page-table page from `create_mapping_noalloc()` (its allocator is
@@ -1459,14 +1459,23 @@ pub fn run_linux_image(
         #[cfg(feature = "linux-boot")]
         {
             static PANIC_SCAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-            if PANIC_SCAN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) == 400 {
+            static PANIC_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            if PANIC_SCAN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 1000 == 0 {
+                use core::sync::atomic::Ordering::Relaxed;
                 let ram = unsafe {
                     core::slice::from_raw_parts(boot.ram_base as *const u8, boot.ram_size)
                 };
-                for needle in [
+                for (index, needle) in [
                     &b"Kernel panic"[..], &b"BUG:"[..], &b"Oops"[..],
                     &b"Unable to handle"[..], &b"WARNING:"[..],
-                ] {
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let bit = 1u64 << index;
+                    if PANIC_SEEN.load(Relaxed) & bit != 0 {
+                        continue;
+                    }
                     let mut from = 0;
                     while let Some(rel) = ram[from..].windows(needle.len()).position(|w| w == needle) {
                         let pos = from + rel;
@@ -1478,6 +1487,8 @@ pub fn run_linux_image(
                             crate::thunks::slog(b"PANIC-STR ");
                             crate::thunks::slog(line);
                             crate::thunks::slog(b"\n");
+                            PANIC_SEEN.fetch_or(bit, Relaxed);
+                            break;
                         }
                         if from >= ram.len() { break; }
                     }

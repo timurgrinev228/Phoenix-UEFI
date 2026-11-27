@@ -207,6 +207,11 @@ impl Con {
         if self.0.is_null() {
             return;
         }
+        #[cfg(target_os = "uefi")]
+        if crate::host::linux_mmu_ready() {
+            crate::thunks::slog(b"CON-AFTER-MMU\n");
+            return;
+        }
         let mut buf = [0u16; 512];
         let n = core::cmp::min(text.len(), buf.len() - 1);
         for (i, b) in text[..n].iter().enumerate() {
@@ -218,6 +223,11 @@ impl Con {
 
     pub fn hex(&self, value: u64, digits: usize) {
         if self.0.is_null() {
+            return;
+        }
+        #[cfg(target_os = "uefi")]
+        if crate::host::linux_mmu_ready() {
+            crate::thunks::slog(b"CON-AFTER-MMU\n");
             return;
         }
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -233,6 +243,11 @@ impl Con {
 
     pub fn u64dec(&self, value: u64) {
         if self.0.is_null() {
+            return;
+        }
+        #[cfg(target_os = "uefi")]
+        if crate::host::linux_mmu_ready() {
+            crate::thunks::slog(b"CON-AFTER-MMU\n");
             return;
         }
         let mut tmp = [0u8; 20];
