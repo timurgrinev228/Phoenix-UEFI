@@ -900,6 +900,17 @@ impl Host for UefiHost {
                     crate::thunks::slog(b"\n");
                 }
             }
+            static ALLOC_RET: AtomicUsize = AtomicUsize::new(0);
+            if pc == 0xffff_8000_8144_2e10 {
+                let n = ALLOC_RET.fetch_add(1, Ordering::Relaxed);
+                if n < 64 {
+                    crate::thunks::slog(b"ALLOC-RET #");
+                    crate::thunks::slog_u64(n as u64);
+                    crate::thunks::slog(b" x0=0x");
+                    crate::thunks::slog_u64(guest.x[0]);
+                    crate::thunks::slog(b"\n");
+                }
+            }
             static KPTI_LOG: AtomicUsize = AtomicUsize::new(0);
             if ((0xffff_8000_8003_b2a8..0xffff_8000_8003_b420).contains(&pc)
                 || (0xffff_8000_8143_aa00..0xffff_8000_8143_aa40).contains(&pc))
