@@ -130,6 +130,11 @@ const REQUIRED_BOOTARGS: &[&[u8]] = &[
     b"loglevel=4",
     b"nosmp",
     b"kpti=off",
+    // The native kernel defaults to CONFIG_RODATA_FULL_DEFAULT_ENABLED, so
+    // it maps the whole 1 GiB linear window at 4 KiB granularity. That is
+    // ~262k PTE writes, which our translator needs minutes to execute.
+    // Block mappings are sufficient here and cut paging_init to seconds.
+    b"rodata=off",
     // We never emulate SetVirtualAddressMap; keep the kernel out of the
     // EFI runtime path entirely instead of faking a successful remap.
     b"efi=noruntime",
@@ -2484,7 +2489,7 @@ mod tests {
         let scan = scan_fdt(&patched, &info).unwrap();
         // The input ends in a space, so adding the three missing required
         // arguments leaves a double separator before them.
-        let expected = b"console=ttyAMA0,115200 loglevel=4 nosmp  kpti=off efi=noruntime earlycon=pl011,0x9000000\0";
+        let expected = b"console=ttyAMA0,115200 loglevel=4 nosmp  kpti=off rodata=off efi=noruntime earlycon=pl011,0x9000000\0";
         assert_eq!(
             prop_value(&patched, find_prop(&scan, b"/chosen", b"bootargs").unwrap()),
             expected
