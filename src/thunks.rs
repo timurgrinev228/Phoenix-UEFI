@@ -42,6 +42,20 @@ struct FileMap {
 
 const EFI_UNSUPPORTED: u64 = 0x8000_0000_0000_0003;
 const EFI_NOT_FOUND: u64 = 0x8000_0000_0000_000E;
+const EFI_INVALID_PARAMETER: u64 = 0x8000_0000_0000_0002;
+
+/// Refuse a firmware call whose function pointer or interface is missing.
+/// Firmware dereferences `This` before validating it; passing zero makes it
+/// fault inside boot services with a null `RSI`.
+unsafe fn native_guard(slot: usize, reason: &[u8]) -> u64 {
+    slog(b"NATIVE-GUARD slot=");
+    slog_u64(slot as u64);
+    slog(b" reason=");
+    slog(reason);
+    slog(b"
+");
+    EFI_INVALID_PARAMETER
+}
 const EFI_BUFFER_TOO_SMALL: u64 = 0x8000_0000_0000_0005;
 const EFI_NOT_READY: u64 = 0x8000_0000_0000_0006;
 /// BootServices slot for WaitForEvent. Slot 10 is SetTimer and must never be
@@ -1587,6 +1601,10 @@ unsafe fn exit_boot_services(tables: &mut GuestTables) -> u64 {
 /// # Safety
 /// `f` must be a live native UEFI function pointer and `args` must match.
 pub unsafe fn call_native_uefi(f: usize, args: &[u64; 8]) -> u64 {
+    if f == 0 {
+        slog(b"NATIVE-GUARD null-fn\n");
+        return EFI_UNSUPPORTED;
+    }
     #[cfg(target_os = "uefi")]
     if crate::host::linux_mmu_ready() {
         // The Linux handoff never returns to firmware. Any native UEFI call
@@ -1691,6 +1709,15 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
             return load_file2(args);
         }
     }
+    // Never hand our post-handoff page tables to firmware's memory-map
+    // walker, and never forward event bookkeeping that can dereference a
+    // synthetic handle as a host pointer.
+    if slot == 5 || slot == 9 || slot == 12 {
+        slog(b"NATIVE-GUARD synthetic slot=");
+        slog_u64(slot as u64);
+        slog(b"\n");
+        return if slot == 9 || slot == 12 { 0 } else { EFI_UNSUPPORTED };
+    }
     // A successful lookup of a protocol we cannot wrap would hand rEFInd a
     // raw host x86 pointer. Report those protocols as absent instead.
     if slot == 17 || slot == 33 || slot == 38 {
@@ -1705,7 +1732,11 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
         }
     }
     if slot == 38 {
-        let guid = *(args[0] as *const Guid);
+        let gptr = args[0] as *const Guid;
+        if gptr.is_null() || tables.native[37] == 0 {
+            return native_guard(slot, b"locate-guid-or-fn");
+        }
+        let guid = *gptr;
         // LocateProtocol: copy the GUID and the returned interface through
         // host-local storage so no guest buffer is handed to the firmware.
         let f: LocateProtocolFn = core::mem::transmute::<usize, LocateProtocolFn>(tables.native[37]);
@@ -1835,10 +1866,21 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
     if let Some(ret) = fake_handle_protocol(tables, slot, args) { return ret; }
     if tables.close_slots[slot - 1] { return 0; } // EFI_SUCCESS, no native Close
     let f = tables.native[slot - 1];
-    if tables.native_this[slot - 1] == usize::MAX { return 0x8000_0000_0000_000E; }
-    if f == 0 { return usize::MAX as u64 }
+    if f == 0 { return native_guard(slot, b"null-fn"); }
+    if tables.native_this[slot - 1] == usize::MAX { return EFI_NOT_FOUND; }
     let mut forwarded = *args;
     let mut this = tables.native_this[slot - 1];
+    // Protocol/runtime methods always need a real `This`. Boot services do
+    // not, so only enforce this above the 44 BootServices slots.
+    let runtime_slot = (RUNTIME_BASE..RUNTIME_BASE + RUNTIME_METHODS).contains(&slot);
+    if slot > BOOT_SLOTS && !runtime_slot && this == 0 {
+        return native_guard(slot, b"null-this");
+    }
+    // A synthetic guest protocol handle must never reach firmware. resolve
+    // it through the file map (done below) or reject the call.
+    if slot > FILE_BASE && this == 0 {
+        return native_guard(slot, b"null-file-this");
+    }
     if slot > FILE_BASE && slot <= FILE_BASE + DUMMY_FILE_METHODS {
         for e in tables.file_map.iter() {
             if e.guest == args[0] && e.host != 0 {
