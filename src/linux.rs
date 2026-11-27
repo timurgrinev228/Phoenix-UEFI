@@ -48,6 +48,70 @@ pub fn pgtable_hook_base() -> u64 {
     PGTABLE_HOOK_BASE.load(Ordering::Relaxed) as u64
 }
 
+/// Coherent shadow paging bridge.
+///
+/// The run loop must never touch host page tables while native blocks run.
+/// Both entry points are called only at a `Machine::run` slice boundary:
+/// `sync_from_guest_pte` stages one guest fixmap PTE, `flush_pending` commits
+/// the staged set before native execution resumes. This trait is the
+/// late-bound fallback for trees that do not yet expose the inherent
+/// `UefiHost` methods; inherent methods of the same name take precedence, so
+/// agent 1's `ShadowMmu` API replaces the fallback without touching this file.
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+trait ShadowMmuBridge {
+    fn flush_pending(&mut self);
+    fn sync_from_guest_pte(&mut self, guest_va: u64, guest_pte_word: u64);
+}
+
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+impl ShadowMmuBridge for crate::host::UefiHost {
+    fn flush_pending(&mut self) {
+        // Until the inherent shadow API lands, retain the legacy mirror at
+        // the only point where it is safe: between run slices.
+        self.sync_fixmap();
+    }
+
+    fn sync_from_guest_pte(&mut self, _guest_va: u64, _guest_pte_word: u64) {
+        // The fallback mirror re-reads the whole table in `flush_pending`.
+    }
+}
+
+/// Guest physical page holding the fixmap's final stage-1 table (`bm_pte`).
+/// `GUEST_BASE + 0x017f_f000`, i.e. the linear alias `BM_PTE_VA` minus
+/// `HIGH_VA` and the RAM base.
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+const SHADOW_BM_PTE_PHYS: u64 = 0x417f_f000;
+/// `FIX_FDT` in this kernel; fixes the 2 MiB block base for the PTE slots.
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+const SHADOW_FIX_FDT_VA: u64 = 0xffff_ffff_ff5f_e000;
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+const SHADOW_FIXMAP_SLOTS: usize = 512;
+/// Last word handed to `sync_from_guest_pte`. `u64::MAX` is not a valid ARM
+/// descriptor, so every slot is staged once on the first boundary.
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+static SHADOW_FIXMAP_SEEN: [core::sync::atomic::AtomicU64; SHADOW_FIXMAP_SLOTS] =
+    [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; SHADOW_FIXMAP_SLOTS];
+
+/// Stage changed guest fixmap PTEs into the shadow MMU. The table is one
+/// bounded 4 KiB guest page; only words that differ from the last staged
+/// value are forwarded. Called before `machine.run`, never from a callback.
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+fn sync_shadow_fixmap(host: &mut crate::host::UefiHost) {
+    use stela_engine::machine::Host as _;
+    let block_base = SHADOW_FIX_FDT_VA & !0x001f_ffffu64;
+    for index in 0..SHADOW_FIXMAP_SLOTS {
+        let mut bytes = [0u8; 8];
+        if !host.read_ram(SHADOW_BM_PTE_PHYS + index as u64 * 8, &mut bytes) {
+            continue;
+        }
+        let word = u64::from_le_bytes(bytes);
+        if SHADOW_FIXMAP_SEEN[index].swap(word, core::sync::atomic::Ordering::Relaxed) == word {
+            continue;
+        }
+        host.sync_from_guest_pte(block_base | ((index as u64) << 12), word);
+    }
+}
+
 /// Value published in `CNTFRQ_EL0`. The DTB timer node is aligned to it.
 const CNTFRQ_HZ: u64 = 1_000_000;
 /// Boot arguments the emulated machine cannot boot without.
@@ -1271,7 +1335,11 @@ pub fn run_linux_image(
 
     loop {
         let now = crate::clock::rdtsc();
-        machine.host.sync_fixmap();
+        // Coherent shadow paging: stage the guest's fixmap PTEs, then commit
+        // the pending host PTE changes before any native code can run. No
+        // flush is performed inside a run slice or from a host callback.
+        sync_shadow_fixmap(&mut machine.host);
+        machine.host.flush_pending();
         machine.refresh_mirrors();
         if now >= next_tick {
             inject_timer_ppi(&mut machine);
