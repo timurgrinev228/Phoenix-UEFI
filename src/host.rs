@@ -1028,7 +1028,22 @@ impl Host for UefiHost {
                     ALLOC_RING_DESC[slot].store(desc, Ordering::Relaxed);
                     ALLOC_RING_VIRT[slot].store(virt, Ordering::Relaxed);
                 }
-                let _ = (n, word);
+                if n % 512 == 0 {
+                    crate::thunks::slog(b"LOOPREG #");
+                    crate::thunks::slog_u64(n as u64);
+                    crate::thunks::slog(b" x19=0x");
+                    crate::thunks::slog_u64(guest.x[19]);
+                    crate::thunks::slog(b" x21=0x");
+                    crate::thunks::slog_u64(guest.x[21]);
+                    crate::thunks::slog(b" x23=0x");
+                    crate::thunks::slog_u64(guest.x[23]);
+                    crate::thunks::slog(b" x28=0x");
+                    crate::thunks::slog_u64(guest.x[28]);
+                    crate::thunks::slog(b" x2=0x");
+                    crate::thunks::slog_u64(guest.x[2]);
+                    crate::thunks::slog(b"\n");
+                }
+                let _ = word;
             }
             static ALLOC_RET: AtomicUsize = AtomicUsize::new(0);
             if false && pc == 0xffff_8000_8144_2e10 {
