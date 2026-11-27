@@ -869,6 +869,65 @@ impl Host for UefiHost {
                     }
                 }
             }
+            // Compare what the guest sees through its fixmap pointer with
+            // both the raw guest RAM bytes and our host x86 mirror PTE.
+            static PTE_CMP: AtomicUsize = AtomicUsize::new(0);
+            if pc == 0xffff_8000_8003_b658 && PTE_CMP.fetch_add(1, Ordering::Relaxed) < 24 {
+                use stela_engine::machine::Host as _;
+                let va = guest.x[4];
+                let direct = unsafe { core::ptr::read_volatile(va as *const u64) };
+                let mut table = (*self.cpu).registers.get(Register::TTBR1_EL1, 0)
+                    & 0x0000_ffff_ffff_f000;
+                for shift in [39u32, 30, 21] {
+                    let mut word = [0u8; 8];
+                    if !self.read_ram(
+                        table.wrapping_add(((va >> shift) & 0x1ff) * 8),
+                        &mut word,
+                    ) {
+                        break;
+                    }
+                    let descriptor = u64::from_le_bytes(word);
+                    if descriptor & 3 != 3 {
+                        break;
+                    }
+                    table = descriptor & 0x0000_ffff_ffff_f000;
+                }
+                let mut word = [0u8; 8];
+                let window = if self.read_ram(
+                    table.wrapping_add(((va >> 12) & 0x1ff) * 8),
+                    &mut word,
+                ) {
+                    u64::from_le_bytes(word)
+                } else {
+                    0
+                };
+                let target_phys =
+                    (window & 0x0000_ffff_ffff_f000).wrapping_add(va & 0xfff);
+                let mut target_word = [0u8; 8];
+                let raw = if self.read_ram(target_phys, &mut target_word) {
+                    u64::from_le_bytes(target_word)
+                } else {
+                    0
+                };
+                let index = (va >> 12) & 0x1ff;
+                let host_pt = HOST_FIXMAP_PTS[0].load(Ordering::Relaxed) as u64;
+                let mirror = unsafe {
+                    core::ptr::read_volatile((host_pt.wrapping_add(index * 8)) as *const u64)
+                };
+                crate::thunks::slog(b"PTE-CMP va=0x");
+                crate::thunks::slog_u64(va);
+                crate::thunks::slog(b" x5=0x");
+                crate::thunks::slog_u64(guest.x[5]);
+                crate::thunks::slog(b" direct=0x");
+                crate::thunks::slog_u64(direct);
+                crate::thunks::slog(b" raw=0x");
+                crate::thunks::slog_u64(raw);
+                crate::thunks::slog(b" mirror=0x");
+                crate::thunks::slog_u64(mirror);
+                crate::thunks::slog(b" window=0x");
+                crate::thunks::slog_u64(window);
+                crate::thunks::slog(b"\n");
+            }
             // Inner PTE loop state: does the mapped VA advance monotonically?
             static LOOP_STATE: AtomicUsize = AtomicUsize::new(0);
             if pc == 0xffff_8000_8003_b658 {
