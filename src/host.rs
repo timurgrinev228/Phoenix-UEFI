@@ -895,7 +895,7 @@ impl UefiHost {
     /// Physical page of a guest `clear_page()` destination. Linear aliases
     /// are a direct subtraction; the fixmap window is walked through TTBR1.
     #[cfg(feature = "linux-boot")]
-    fn clear_page_phys(&mut self, va: u64) -> Option<u64> {
+    pub fn clear_page_phys(&mut self, va: u64) -> Option<u64> {
         use stela_engine::machine::Host as _;
         let ram_base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
         let alias = 0xffff_8000_0000_0000u64.wrapping_add(ram_base);
@@ -905,27 +905,50 @@ impl UefiHost {
         if self.cpu.is_null() {
             return None;
         }
-        let mut table = unsafe { (*self.cpu).registers.get(Register::TTBR1_EL1, 0) }
-            & 0x0000_ffff_ffff_f000;
-        for shift in [39u32, 30, 21] {
+        let mut guest_walk = || -> Option<u64> {
+            let mut table = unsafe { (*self.cpu).registers.get(Register::TTBR1_EL1, 0) }
+                & 0x0000_ffff_ffff_f000;
+            for shift in [39u32, 30, 21] {
+                let mut word = [0u8; 8];
+                if !self.read_ram(
+                    table.wrapping_add(((va >> shift) & 0x1ff) * 8),
+                    &mut word,
+                ) {
+                    return None;
+                }
+                let descriptor = u64::from_le_bytes(word);
+                if descriptor & 3 != 3 {
+                    return None;
+                }
+                table = descriptor & 0x0000_ffff_ffff_f000;
+            }
             let mut word = [0u8; 8];
-            if !self.read_ram(
-                table.wrapping_add(((va >> shift) & 0x1ff) * 8),
-                &mut word,
-            ) {
+            if !self.read_ram(table.wrapping_add(((va >> 12) & 0x1ff) * 8), &mut word) {
                 return None;
             }
-            let descriptor = u64::from_le_bytes(word);
-            if descriptor & 3 != 3 {
-                return None;
+            Some(u64::from_le_bytes(word) & 0x0000_ffff_ffff_f000)
+        };
+        if let Some(phys) = guest_walk() {
+            return Some(phys);
+        }
+        // The shadow MMU is authoritative for fixmap VAs whose guest PTE is
+        // no longer valid in RAM. Fall back to the host x86 translation.
+        let cr3: u64;
+        unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)) };
+        let mut table = cr3 & 0x000f_ffff_ffff_f000;
+        let mut leaf = 0u64;
+        for shift in [39u32, 30, 21, 12] {
+            leaf = unsafe {
+                core::ptr::read_volatile(
+                    (table.wrapping_add(((va >> shift) & 0x1ff) * 8)) as *const u64,
+                )
+            };
+            if leaf & 1 == 0 || shift == 12 {
+                break;
             }
-            table = descriptor & 0x0000_ffff_ffff_f000;
+            table = leaf & 0x000f_ffff_ffff_f000;
         }
-        let mut word = [0u8; 8];
-        if !self.read_ram(table.wrapping_add(((va >> 12) & 0x1ff) * 8), &mut word) {
-            return None;
-        }
-        Some(u64::from_le_bytes(word) & 0x0000_ffff_ffff_f000)
+        (leaf & 1 != 0).then_some(leaf & 0x000f_ffff_ffff_f000)
     }
 
     pub fn new(exec_base: usize, code_bytes: usize, tsc_hz: u64) -> Self {

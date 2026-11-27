@@ -1334,6 +1334,20 @@ pub fn run_linux_image(
     }
 
     loop {
+        // `clear_page()` zeroes one page with a DC ZVA loop. Intercept it at
+        // a slice boundary too: chains often end inside the loop, where the
+        // Host::execute entry hook cannot see the function start.
+        #[cfg(target_os = "uefi")]
+        {
+            use stela_engine::machine::Host as _;
+            let pc = machine.cpu.pc;
+            if (0xffff_8000_80bf_5340..0xffff_8000_80bf_5390).contains(&pc) {
+                if let Some(phys) = machine.host.clear_page_phys(machine.cpu.state.x[0]) {
+                    machine.host.write_ram(phys, &[0u8; 4096]);
+                    machine.cpu.pc = machine.cpu.state.x[30];
+                }
+            }
+        }
         let now = crate::clock::rdtsc();
         // Coherent shadow paging: stage the guest's fixmap PTEs, then commit
         // the pending host PTE changes before any native code can run. No
