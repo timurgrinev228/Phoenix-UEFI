@@ -625,7 +625,7 @@ impl UefiHost {
                 if unsafe { core::ptr::read_volatile(host_pte) } != desired {
                     unsafe { core::ptr::write_volatile(host_pte, desired) };
                     static MIRRORS: AtomicUsize = AtomicUsize::new(0);
-                    if MIRRORS.fetch_add(1, Ordering::Relaxed) < 24 {
+                    if false && MIRRORS.fetch_add(1, Ordering::Relaxed) < 24 {
                         let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
                         crate::thunks::slog(b"MIRROR-WRITE target=0x");
                         crate::thunks::slog_u64(host_pte as u64);
@@ -695,7 +695,7 @@ impl Host for UefiHost {
         #[cfg(feature = "linux-boot")]
         {
             static WRITES: AtomicUsize = AtomicUsize::new(0);
-            if WRITES.fetch_add(1, Ordering::Relaxed) < 96 {
+            if false && WRITES.fetch_add(1, Ordering::Relaxed) < 96 {
                 let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
                 let word = data.get(..8).and_then(|s| s.try_into().ok()).map_or(0, u64::from_le_bytes);
                 crate::thunks::slog(b"WR-RAM phys=0x");
@@ -861,7 +861,7 @@ impl Host for UefiHost {
             // huge range, not a slow body.
             static MAP_ARGS: AtomicUsize = AtomicUsize::new(0);
             static mut SEEN_ARGS: [[u64; 6]; 50] = [[0; 6]; 50];
-            if pc == 0xffff_8000_8003_b9f0 || pc == 0xffff_8000_8003_b2a8 {
+            if false && (pc == 0xffff_8000_8003_b9f0 || pc == 0xffff_8000_8003_b2a8) {
                 let tuple = [
                     guest.x[0], guest.x[1], guest.x[2], guest.x[3], guest.x[4], guest.x[5],
                 ];
@@ -902,7 +902,7 @@ impl Host for UefiHost {
             // Compare what the guest sees through its fixmap pointer with
             // both the raw guest RAM bytes and our host x86 mirror PTE.
             static PTE_CMP: AtomicUsize = AtomicUsize::new(0);
-            if pc == 0xffff_8000_8003_b658 && PTE_CMP.fetch_add(1, Ordering::Relaxed) < 24 {
+            if false && pc == 0xffff_8000_8003_b658 && PTE_CMP.fetch_add(1, Ordering::Relaxed) < 24 {
                 use stela_engine::machine::Host as _;
                 let va = guest.x[4];
                 let direct = unsafe { core::ptr::read_volatile(va as *const u64) };
@@ -960,7 +960,7 @@ impl Host for UefiHost {
             }
             // Inner PTE loop state: does the mapped VA advance monotonically?
             static LOOP_STATE: AtomicUsize = AtomicUsize::new(0);
-            if pc == 0xffff_8000_8003_b658 {
+            if false && pc == 0xffff_8000_8003_b658 {
                 let n = LOOP_STATE.fetch_add(1, Ordering::Relaxed);
                 if n % 1024 == 0 {
                     crate::thunks::slog(b"MAP-LOOP #");
@@ -981,7 +981,7 @@ impl Host for UefiHost {
                 }
             }
             static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-            if pc == 0xffff_8000_8144_2dbc {
+            if false && pc == 0xffff_8000_8144_2dbc {
                 let n = ALLOCS.fetch_add(1, Ordering::Relaxed);
                 if n < 48 {
                     let pgd = 0xffff_8000_8142_b000u64;
@@ -1020,7 +1020,7 @@ impl Host for UefiHost {
                 }
             }
             static ALLOC_RET: AtomicUsize = AtomicUsize::new(0);
-            if pc == 0xffff_8000_8144_2e10 {
+            if false && pc == 0xffff_8000_8144_2e10 {
                 let n = ALLOC_RET.fetch_add(1, Ordering::Relaxed);
                 if n < 64 {
                     crate::thunks::slog(b"ALLOC-RET #");
@@ -1031,7 +1031,7 @@ impl Host for UefiHost {
                 }
             }
             static KPTI_LOG: AtomicUsize = AtomicUsize::new(0);
-            if ((0xffff_8000_8003_b2a8..0xffff_8000_8003_b420).contains(&pc)
+            if false && ((0xffff_8000_8003_b2a8..0xffff_8000_8003_b420).contains(&pc)
                 || (0xffff_8000_8143_aa00..0xffff_8000_8143_aa40).contains(&pc))
                 && KPTI_LOG.fetch_add(1, Ordering::Relaxed) < 64
             {
@@ -1067,7 +1067,7 @@ impl Host for UefiHost {
                 crate::thunks::slog(b"\n");
             }
             static DELAY_LOG: AtomicUsize = AtomicUsize::new(0);
-            if (pc == 0xffff_8000_80bf_5c2c || pc == 0xffff_8000_80bf_5ce0 || pc == 0xffff_8000_80bf_5dc0)
+            if false && (pc == 0xffff_8000_80bf_5c2c || pc == 0xffff_8000_80bf_5ce0 || pc == 0xffff_8000_80bf_5dc0)
                 && DELAY_LOG.fetch_add(1, Ordering::Relaxed) < 20
             {
                 crate::thunks::slog(b"DELAY pc=");
@@ -1084,7 +1084,7 @@ impl Host for UefiHost {
             let cpu = self.cpu;
             let pc = if cpu.is_null() { 0 } else { unsafe { (*cpu).pc } };
             static RET_LOG: AtomicUsize = AtomicUsize::new(0);
-            if pc == 0xffff_8000_803b_42c && RET_LOG.fetch_add(1, Ordering::Relaxed) < 6 {
+            if false && pc == 0xffff_8000_803b_42c && RET_LOG.fetch_add(1, Ordering::Relaxed) < 6 {
                 crate::thunks::slog(b"ALLOC-RET x0=");
                 crate::thunks::slog_u64(guest.x[0]);
                 crate::thunks::slog(b"\n");
@@ -1095,7 +1095,7 @@ impl Host for UefiHost {
             let cpu = self.cpu;
             let pc = if cpu.is_null() { 0 } else { unsafe { (*cpu).pc } };
             static MEMSET_LOG: AtomicUsize = AtomicUsize::new(0);
-            if pc == 0xffff_8000_80bf_87c8 && MEMSET_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+            if false && pc == 0xffff_8000_80bf_87c8 && MEMSET_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
                 crate::thunks::slog(b"MEMSET dst=");
                 crate::thunks::slog_u64(guest.x[8]);
                 crate::thunks::slog(b" left=");
@@ -1112,7 +1112,7 @@ impl Host for UefiHost {
             let cpu = self.cpu;
             let pc = if cpu.is_null() { 0 } else { unsafe { (*cpu).pc } };
             static UD_LOG: AtomicUsize = AtomicUsize::new(0);
-            if pc == 0xffff_8000_80bf_5dc0 && UD_LOG.fetch_add(1, Ordering::Relaxed) < 4 {
+            if false && pc == 0xffff_8000_80bf_5dc0 && UD_LOG.fetch_add(1, Ordering::Relaxed) < 4 {
                 crate::thunks::slog(b"UDELAY-LIVE cycles=");
                 crate::thunks::slog_u64(guest.x[0]);
                 crate::thunks::slog(b" sp=");
