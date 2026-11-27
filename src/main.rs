@@ -655,7 +655,20 @@ fn try_linux_boot(con: &Con, system_table: &SystemTable, bs: &BootServices, tsc_
     }
     log_linux_handoff(con, &boot, code_base, code_bytes);
     unsafe { uefi_alloc::init(bs) };
-    linux::run_linux_image(con, &boot, code_base as usize, code_bytes, tsc_hz) as Status
+    let status = linux::run_linux_image(con, &boot, code_base as usize, code_bytes, tsc_hz);
+    linux_no_return(status)
+}
+
+/// The Linux handoff must never return to firmware: our PML4 is loaded and
+/// firmware's ConOut/UEFI pointers are no longer valid. Halt if that happens.
+#[cfg(all(target_os = "uefi", feature = "linux-boot"))]
+fn linux_no_return(status: u64) -> ! {
+    crate::thunks::slog(b"LINUX handoff returned status=0x");
+    crate::thunks::slog_u64(status);
+    crate::thunks::slog(b" halting\n");
+    loop {
+        unsafe { core::arch::asm!("cli", "hlt", options(nostack)); }
+    }
 }
 
 const MIDR_M1_PRO_FIRESTORM: u64 = 0x611F_0240;
@@ -738,7 +751,14 @@ fn linux_boot_cb(tables: &mut thunks::GuestTables) -> u64 {
     }
     log_linux_handoff(&con, &boot, tables.code_base as u64, tables.code_bytes);
     con.puts(b"LINUX chain direct handoff\r\n");
-    linux::run_linux_image(&con, &boot, tables.code_base, tables.code_bytes, tables.tsc_hz)
+    let status = linux::run_linux_image(
+        &con,
+        &boot,
+        tables.code_base,
+        tables.code_bytes,
+        tables.tsc_hz,
+    );
+    linux_no_return(status)
 }
 
 /// Bounded, verbose run loop used only by `--features diag`. The default

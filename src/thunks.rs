@@ -1587,6 +1587,15 @@ unsafe fn exit_boot_services(tables: &mut GuestTables) -> u64 {
 /// # Safety
 /// `f` must be a live native UEFI function pointer and `args` must match.
 pub unsafe fn call_native_uefi(f: usize, args: &[u64; 8]) -> u64 {
+    #[cfg(target_os = "uefi")]
+    if crate::host::linux_mmu_ready() {
+        // The Linux handoff never returns to firmware. Any native UEFI call
+        // after our CR3 is loaded would use unmapped firmware pointers.
+        crate::thunks::slog(b"UEFI-CALL-AFTER-MMU f=");
+        crate::thunks::slog_u64(f as u64);
+        crate::thunks::slog(b"\n");
+        return 0x8000_0000_0000_0003; // EFI_UNSUPPORTED
+    }
     let (a0, a1, a2, a3) = (args[0], args[1], args[2], args[3]);
     let stack_args = [
         args[4], args[5], args[6], args[7],
