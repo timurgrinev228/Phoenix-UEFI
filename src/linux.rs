@@ -1227,7 +1227,7 @@ pub fn run_linux_image(
     }
     // Bound native chaining so the host regains control at the early
     // pgtable walk instead of losing the slice inside one long chain.
-    machine.set_max_chain(256);
+    machine.set_max_chain(8);
     const ALLOC_ENTRY_BP: u64 = 0xffff_8000_8144_2dbc;
     machine.set_breakpoints(&[SENTINEL_PC, ALLOC_ENTRY_BP]);
     machine.set_traces(&[0xffff_8000_8144_2dbc]);
