@@ -25,7 +25,7 @@ const FDT_END: u32 = 9;
 const GUEST_BASE: u64 = 0x4000_0000;
 const PLACEMENT_ALIGN: usize = 2 * 1024 * 1024;
 const STACK_SLACK: usize = 64 * 1024 * 1024;
-const MIN_RAM: usize = 512 * 1024 * 1024;
+const MIN_RAM: usize = 768 * 1024 * 1024;
 
 #[cfg(target_os = "uefi")]
 pub static PTE_WRITE_PHYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -132,6 +132,12 @@ pub fn load_linux_image_detailed(
         .saturating_add(STACK_SLACK);
     let ram_size = align_up(needed.max(MIN_RAM), PLACEMENT_ALIGN);
     let (base, allocated) = alloc_guest_region(ram_size, GUEST_BASE)?;
+    #[cfg(target_os = "uefi")]
+    // The high alias and DTB assume RAM starts at GUEST_BASE; never accept
+    // the allocator's fallback to an arbitrary address.
+    if base != GUEST_BASE {
+        return Err(LinuxError::AllocationFailed);
+    }
     if allocated < ram_size {
         return Err(LinuxError::AllocationFailed);
     }

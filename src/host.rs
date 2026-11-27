@@ -387,6 +387,8 @@ pub unsafe fn install_linux_mmu(
     let pdpt = tables + 4096;
     let pd_gic = tables + 8192;
     let pd_ram = tables + 12288;
+    // Second 1 GiB of RAM leaves (512 × 2 MiB per PD page).
+    let pd_ram_spill = tables + 14 * 4096;
     let pt_gic = tables + 16384;
     let pt_uart = tables + 20480;
     let pdpt_low = tables + 24576;
@@ -424,6 +426,7 @@ pub unsafe fn install_linux_mmu(
     set(pml4, pml4_index, pdpt | 0x7);
     set(pdpt, pdpt_gic_index, pd_gic | 0x7);
     set(pdpt, pdpt_ram_index, pd_ram | 0x7);
+    set(pdpt, pdpt_ram_index + 1, pd_ram_spill | 0x7);
     set(pd_gic, pd_gic_index, pt_gic | 0x7);
     set(pd_gic, pd_uart_index, pt_uart | 0x7);
     // GICD 64 KiB and GICR 128 KiB in the same 2 MiB VA block.
@@ -487,9 +490,14 @@ pub unsafe fn install_linux_mmu(
     }
     let ram_pages = (ram_size.max(0x0400_0000) as u64).div_ceil(TWO_MIB);
     for i in 0..ram_pages {
+        let (table, index) = if i < 512 {
+            (pd_ram, pd_ram_start + i as usize)
+        } else {
+            (pd_ram_spill, (i - 512) as usize)
+        };
         set(
-            pd_ram,
-            pd_ram_start + i as usize,
+            table,
+            index,
             ram_base.wrapping_add(i * TWO_MIB) | 0x87,
         );
     }
