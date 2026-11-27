@@ -1178,6 +1178,38 @@ impl Host for UefiHost {
         #[cfg(feature = "linux-boot")]
         {
             let pc = if self.cpu.is_null() { 0 } else { unsafe { (*self.cpu).pc } };
+            static PINNED: AtomicUsize = AtomicUsize::new(0);
+            if (0xffff_8000_8003_b2e0..0xffff_8000_8003_b360).contains(&pc)
+                && {
+                    let n = PINNED.fetch_add(1, Ordering::Relaxed);
+                    n % 1024 == 0 && n < 1024 * 40
+                }
+            {
+                use stela_engine::machine::Host as _;
+                let pinned = unsafe {
+                    core::ptr::read_unaligned(
+                        (guest as *mut GuestState as *const u8).add(0xb8) as *const u64,
+                    )
+                };
+                let mut word = [0u8; 8];
+                let raw = if self.read_ram(pinned, &mut word) {
+                    u64::from_le_bytes(word)
+                } else {
+                    0
+                };
+                let cpu_x23 = if self.cpu.is_null() { 0 } else { unsafe { (*self.cpu).state.x[23] } };
+                crate::thunks::slog(b"PINNED pc=0x");
+                crate::thunks::slog_u64(pc);
+                crate::thunks::slog(b" slot=0x");
+                crate::thunks::slog_u64(pinned);
+                crate::thunks::slog(b" raw=0x");
+                crate::thunks::slog_u64(raw);
+                crate::thunks::slog(b" guestx23=0x");
+                crate::thunks::slog_u64(guest.x[23]);
+                crate::thunks::slog(b" cpux23=0x");
+                crate::thunks::slog_u64(cpu_x23);
+                crate::thunks::slog(b"\n");
+            }
             static ENTERED: AtomicUsize = AtomicUsize::new(0);
             if (0xffff_8000_8003_b200..0xffff_8000_8003_b400).contains(&pc)
                 && pc != 0xffff_8000_8003_b3a0
