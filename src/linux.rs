@@ -942,11 +942,25 @@ fn patch_bootargs(
         let end = data.iter().position(|&byte| byte == 0).unwrap_or(data.len());
         let mut args = data[..end].to_vec();
         append_required_args(&mut args);
+        if !args.is_empty() && *args.last().unwrap() == 0 { args.pop(); }
+        #[cfg(target_os = "uefi")]
+        {
+            crate::thunks::slog(b"DTB-BOOTARGS ");
+            crate::thunks::slog(&args);
+            crate::thunks::slog(b"\n");
+        }
         args.push(0);
         editor.replace_prop(&prop, &args)
     } else if has_node(&editor.scan, CHOSEN) {
         let mut args = Vec::new();
         append_required_args(&mut args);
+        if !args.is_empty() && *args.last().unwrap() == 0 { args.pop(); }
+        #[cfg(target_os = "uefi")]
+        {
+            crate::thunks::slog(b"DTB-BOOTARGS ");
+            crate::thunks::slog(&args);
+            crate::thunks::slog(b"\n");
+        }
         args.push(0);
         editor.insert_prop(CHOSEN, b"bootargs", &args, strings)
     } else {
@@ -1340,7 +1354,7 @@ pub fn run_linux_image(
     machine.set_breakpoints(&[SENTINEL_PC, ALT_RETURN_PC]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
-    machine.set_traces(&[0xffff_8000_8144_2dbc, 0xffff_8000_8003_b950]);
+    machine.set_traces(&[0xffff_8000_8144_2dbc, 0xffff_8000_8003_b950, 0xffff_8000_8003_b2a8]);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     crate::host::reset_gpc_log();
@@ -1392,6 +1406,72 @@ pub fn run_linux_image(
                 if let Some(phys) = machine.host.clear_page_phys(machine.cpu.state.x[0]) {
                     machine.host.write_ram(phys, &[0u8; 4096]);
                     machine.cpu.pc = machine.cpu.state.x[30];
+                }
+            }
+        }
+        #[cfg(target_os = "uefi")]
+        {
+            use stela_engine::machine::Host as _;
+            static DELAY_LOG: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let pc = machine.cpu.pc;
+            if (0xffff_8000_80bf_5c20..0xffff_8000_80bf_5e00).contains(&pc)
+                && DELAY_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24
+            {
+                let x0 = machine.cpu.state.x[0];
+                let c = machine.debug_counter_state();
+                let host = crate::clock::rdtsc();
+                let live = if c.1 != 0 {
+                    ((((host.wrapping_sub(c.0)) as u128 * c.1 as u128) >> 64) as u64)
+                        .wrapping_sub(c.4)
+                } else {
+                    0
+                };
+                crate::thunks::slog(b"DELAY pc=0x");
+                crate::thunks::slog_u64(pc);
+                crate::thunks::slog(b" x0=0x");
+                crate::thunks::slog_u64(x0);
+                crate::thunks::slog(b" w0=0x");
+                crate::thunks::slog_u64(x0 & 0xffff_ffff);
+                crate::thunks::slog(b" lr=0x");
+                crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                crate::thunks::slog(b" sp=0x");
+                crate::thunks::slog_u64(machine.cpu.state.sp);
+                crate::thunks::slog(b" base=0x");
+                crate::thunks::slog_u64(c.0);
+                crate::thunks::slog(b" scale=0x");
+                crate::thunks::slog_u64(c.1);
+                crate::thunks::slog(b" last=0x");
+                crate::thunks::slog_u64(c.2);
+                crate::thunks::slog(b" off=0x");
+                crate::thunks::slog_u64(c.4);
+                crate::thunks::slog(b" cnt=0x");
+                crate::thunks::slog_u64(c.5);
+                crate::thunks::slog(b" live=0x");
+                crate::thunks::slog_u64(live);
+                crate::thunks::slog(b"\n");
+                let alias = 0xffff_8000_0000_0000u64
+                    .wrapping_add(crate::host::linux_ram_base());
+                let mut fp = machine.cpu.state.sp;
+                for level in 0..4u64 {
+                    let phys = fp.wrapping_sub(alias);
+                    let mut lr = [0u8; 8];
+                    let mut next = [0u8; 8];
+                    let a = machine.host.read_ram(phys, &mut next);
+                    let b = machine.host.read_ram(phys.wrapping_add(8), &mut lr);
+                    if !a || !b { break; }
+                    let ret = u64::from_le_bytes(lr);
+                    if ret == 0 { break; }
+                    crate::thunks::slog(b"FRAME ");
+                    crate::thunks::slog_u64(level);
+                    crate::thunks::slog(b" fp=0x");
+                    crate::thunks::slog_u64(fp);
+                    crate::thunks::slog(b" lr=0x");
+                    crate::thunks::slog_u64(ret);
+                    crate::thunks::slog(b"\n");
+                    let prev = u64::from_le_bytes(next);
+                    if prev == 0 || prev <= fp { break; }
+                    fp = prev;
                 }
             }
         }
@@ -2177,6 +2257,26 @@ unsafe fn le64_unchecked(p: *const u8) -> u64 {
 #[cfg(target_os = "uefi")]
 fn inject_timer_ppi(machine: &mut Machine<crate::host::UefiHost, crate::host::LinuxDevices>) {
     use stela_engine::machine::registers::Outcome;
+    #[cfg(target_os = "uefi")]
+    {
+        static TIMER_LOG: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        let n = TIMER_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n < 16 || n % 1024 == 0 {
+            let ctx = machine.cpu.vgic_context(false);
+            let lr = match machine.cpu.vgic.access(ICH_LR0_EL2, None, &ctx) {
+                Some(Outcome::Read(word)) => word,
+                _ => 0,
+            };
+            crate::thunks::slog(b"TIMER-PPI #");
+            crate::thunks::slog_u64(n as u64);
+            crate::thunks::slog(b" lr0=0x");
+            crate::thunks::slog_u64(lr);
+            crate::thunks::slog(b" imask=");
+            crate::thunks::slog_u64((machine.cpu.pstate.daif & 2) as u64);
+            crate::thunks::slog(b"\n");
+        }
+    }
     let saved = machine.cpu.pstate;
     let mut elevated = saved;
     elevated.el = 2;

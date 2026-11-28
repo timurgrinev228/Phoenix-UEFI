@@ -277,6 +277,11 @@ impl Devices for LinuxDevices {
 #[cfg(feature = "linux-boot")]
 const HIGH_VA: u64 = 0xffff_8000_0000_0000;
 #[cfg(feature = "linux-boot")]
+#[cfg(feature = "linux-boot")]
+pub fn linux_ram_base() -> u64 {
+    LINUX_RAM_BASE.load(Ordering::Relaxed) as u64
+}
+
 fn linux_linear_phys(va: u64) -> Option<u64> {
     let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
     let offset = HIGH_VA.wrapping_add(base);
@@ -1475,6 +1480,19 @@ impl Host for UefiHost {
                 crate::thunks::slog_u64(guest.x[21]);
                 crate::thunks::slog(b"\n");
             }
+            static MAP2_LOG: AtomicUsize = AtomicUsize::new(0);
+            if pc == 0xffff_8000_8003_b2e0
+                && MAP2_LOG.fetch_add(1, Ordering::Relaxed) < 48
+            {
+                crate::thunks::slog(b"MAP2 ");
+                for i in 0..6u64 {
+                    crate::thunks::slog(b" x");
+                    crate::thunks::slog_u64(i);
+                    crate::thunks::slog(b"=0x");
+                    crate::thunks::slog_u64(guest.x[i as usize]);
+                }
+                crate::thunks::slog(b"\n");
+            }
             static ALLOCS: AtomicUsize = AtomicUsize::new(0);
             if pc == 0xffff_8000_8144_2dbc {
                 let n = ALLOCS.fetch_add(1, Ordering::Relaxed);
@@ -1482,24 +1500,41 @@ impl Host for UefiHost {
                 let alias = 0xffff_8000_0000_0000u64
                     .wrapping_add(LINUX_RAM_BASE.load(Ordering::Relaxed) as u64);
                 let mut word = [0u8; 8];
-                let mut caller = |offset: u64| -> u64 {
-                    let mut w = [0u8; 8];
-                    if self.read_ram(guest.sp.wrapping_add(offset).wrapping_sub(alias), &mut w) {
-                        u64::from_le_bytes(w)
-                    } else { 0 }
-                };
-                let pgd = caller(24);
-                let virt = caller(40);
+                macro_rules! read_off {
+                    ($offset:expr) => {{
+                        let mut w = [0u8; 8];
+                        let phys = guest.sp.wrapping_add($offset).wrapping_sub(alias);
+                        if self.read_ram(phys, &mut w) { u64::from_le_bytes(w) } else { 0 }
+                    }};
+                }
+                let pgd = read_off!(24u64);
+                let virt = read_off!(40u64);
                 let pidx = (virt >> 39) & 0x1ff;
                 let uidx = (virt >> 30) & 0x1ff;
                 let desc_ptr = pgd.wrapping_add(pidx * 8);
-                let desc = unsafe { core::ptr::read_volatile(desc_ptr as *const u64) };
+                let mut dbuf = [0u8; 8];
+                let desc = if self.read_ram(desc_ptr, &mut dbuf) {
+                    u64::from_le_bytes(dbuf)
+                } else {
+                    0
+                };
                 unsafe {
                     let slot = ALLOC_RING_INDEX.fetch_add(1, Ordering::Relaxed) % 64;
                     ALLOC_RING_PGD[slot].store(pidx, Ordering::Relaxed);
                     ALLOC_RING_PUD[slot].store(uidx, Ordering::Relaxed);
                     ALLOC_RING_DESC[slot].store(desc, Ordering::Relaxed);
                     ALLOC_RING_VIRT[slot].store(virt, Ordering::Relaxed);
+                }
+                if n < 24 || n % 4096 == 0 {
+                    crate::thunks::slog(b"ALLOC-MAP #");
+                    crate::thunks::slog_u64(n as u64);
+                    for off in [16u64, 24, 32, 40, 48, 56, 64, 72] {
+                        crate::thunks::slog(b" s");
+                        crate::thunks::slog_u64(off);
+                        crate::thunks::slog(b"=0x");
+                        crate::thunks::slog_u64(read_off!(off));
+                    }
+                    crate::thunks::slog(b"\n");
                 }
                 if n % 512 == 0 {
                     crate::thunks::slog(b"LOOPREG #");
