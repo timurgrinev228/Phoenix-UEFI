@@ -246,7 +246,11 @@ pub fn load_linux_image_detailed(
     )?;
     // Keep the BRK hook's page-table pool out of memblock's free list.
     let hook_pool = base.wrapping_add(PGTABLE_HOOK_POOL_OFFSET);
-    let patched = fdt_reserve_memory(&patched, &[(hook_pool, 16 * 4096)])?;
+    let mut reserves = alloc::vec![(hook_pool, 16 * 4096u64), (dtb_addr, patched.len() as u64)];
+    if let (Some(address), Some(len)) = (initrd_addr, if initramfs.is_some() { Some(initrd_len as u64) } else { None }) {
+        reserves.push((address, len));
+    }
+    let patched = fdt_reserve_memory(&patched, &reserves)?;
 
     unsafe {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), image_addr as *mut u8, bytes.len());
@@ -1454,9 +1458,26 @@ pub fn run_linux_image(
             use stela_engine::machine::Host as _;
             let pc = machine.cpu.pc;
             if (0xffff_8000_80bb_721c..0xffff_8000_80bb_7290).contains(&pc) {
-                if let Some(phys) = machine.host.clear_page_phys(machine.cpu.state.x[0]) {
+                static CLEAR_FAST: AtomicUsize = AtomicUsize::new(0);
+                if let Some(phys) = machine.host.clear_page_phys(machine.cpu.state.x[0])
+                    .filter(|&p| p >= boot.ram_base as u64
+                        && p.wrapping_sub(boot.ram_base as u64) < boot.ram_size as u64)
+                {
                     machine.host.write_ram(phys, &[0u8; 4096]);
                     machine.cpu.pc = machine.cpu.state.x[30];
+                    if CLEAR_FAST.fetch_add(1, Ordering::Relaxed) < 40 {
+                        crate::thunks::slog(b"CLEAR-FAST x0=0x");
+                        crate::thunks::slog_u64(machine.cpu.state.x[0]);
+                        crate::thunks::slog(b" lr=0x");
+                        crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                        crate::thunks::slog(b" phys=0x");
+                        crate::thunks::slog_u64(phys);
+                        crate::thunks::slog(b"\n");
+                    }
+                } else if CLEAR_FAST.fetch_add(1, Ordering::Relaxed) < 40 {
+                    crate::thunks::slog(b"CLEAR-MISS x0=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[0]);
+                    crate::thunks::slog(b"\n");
                 }
             }
         }

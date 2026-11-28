@@ -948,6 +948,27 @@ impl UefiHost {
         if let Some(phys) = guest_walk() {
             return Some(phys);
         }
+        // Rebuilt kernel clear_page() runs on fixmap VAs whose guest tables
+        // are not yet mirrored into guest RAM at a slice boundary. The host
+        // fixmap PTE already carries the true guest-RAM frame.
+        if va >= FIX_WINDOW_BASE
+            && va.wrapping_sub(FIX_WINDOW_BASE) < FIX_WINDOW_SIZE
+        {
+            let slot = ((va.wrapping_sub(FIX_WINDOW_BASE)) >> 21) as usize;
+            if slot < HOST_FIXMAP_PTS.len() {
+                let table = HOST_FIXMAP_PTS[slot].load(Ordering::Relaxed) as u64;
+                if table != 0 {
+                    let index = ((va >> 12) & 0x1ff) * 8;
+                    let mut w = [0u8; 8];
+                    if self.read_ram(table.wrapping_add(index), &mut w) {
+                        let leaf = u64::from_le_bytes(w);
+                        if leaf & 1 != 0 {
+                            return Some((leaf & X86_PHYS_MASK) & !0xfff);
+                        }
+                    }
+                }
+            }
+        }
         // The shadow MMU is authoritative for fixmap VAs whose guest PTE is
         // no longer valid in RAM. Fall back to the host x86 translation.
         let cr3: u64;
@@ -1243,8 +1264,11 @@ impl Host for UefiHost {
         if crate::host::linux_mmu_ready() && !self.cpu.is_null() {
             use stela_compiler::block::ExitKind;
             let pc = (*self.cpu).pc;
-            if false && (0xffff_8000_80bf_5340..0xffff_8000_80bf_5390).contains(&pc) {
-                if let Some(phys) = self.clear_page_phys(guest.x[0]) {
+            if (0xffff_8000_80bb_721c..0xffff_8000_80bb_7290).contains(&pc) {
+                let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
+                if let Some(phys) = self.clear_page_phys(guest.x[0])
+                    .filter(|&p| p >= base && p.wrapping_sub(base) < 0x3000_0000)
+                {
                     self.write_ram(phys, &[0u8; 4096]);
                     static FAST: AtomicUsize = AtomicUsize::new(0);
                     let n = FAST.fetch_add(1, Ordering::Relaxed);
