@@ -1480,6 +1480,20 @@ pub fn run_linux_image(
             static ARENA_LOG: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
             if ARENA_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 1024 == 0 {
+                use stela_engine::machine::Host as _;
+                static FLAG_LOG: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if FLAG_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+                    let alias = 0xffff_8000_4000_0000u64;
+                    let mut b = [0u8; 1];
+                    let ro = if machine.host.read_ram(0xffff_8000_80fb_3000u64 - alias, &mut b) { b[0] } else { 0xff };
+                    let kf = if machine.host.read_ram(0xffff_8000_80fa_c000u64 - alias, &mut b) { b[0] } else { 0xff };
+                    crate::thunks::slog(b"MAPFLAGS ro=0x");
+                    crate::thunks::slog_u64(ro as u64);
+                    crate::thunks::slog(b" kf=0x");
+                    crate::thunks::slog_u64(kf as u64);
+                    crate::thunks::slog(b"\n");
+                }
                 crate::thunks::slog(b"POST-EBS-EXHAUSTED ");
                 crate::thunks::slog_u64(crate::uefi_alloc::POST_EBS_EXHAUSTED.load(
                     core::sync::atomic::Ordering::Relaxed,

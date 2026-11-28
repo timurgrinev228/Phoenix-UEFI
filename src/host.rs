@@ -1528,6 +1528,25 @@ impl Host for UefiHost {
                 if n < 24 || n % 4096 == 0 {
                     crate::thunks::slog(b"ALLOC-MAP #");
                     crate::thunks::slog_u64(n as u64);
+                    crate::thunks::slog(b" lr=0x");
+                    crate::thunks::slog_u64(guest.x[30]);
+                    let mut fp = guest.sp;
+                    for level in 0..4u64 {
+                        let mut lr = [0u8; 8];
+                        let mut nx = [0u8; 8];
+                        let a = self.read_ram(fp.wrapping_sub(alias), &mut nx);
+                        let b = self.read_ram(fp.wrapping_add(8).wrapping_sub(alias), &mut lr);
+                        if !a || !b { break; }
+                        let ret = u64::from_le_bytes(lr);
+                        if ret == 0 { break; }
+                        crate::thunks::slog(b" f");
+                        crate::thunks::slog_u64(level);
+                        crate::thunks::slog(b"=0x");
+                        crate::thunks::slog_u64(ret);
+                        let prev = u64::from_le_bytes(nx);
+                        if prev == 0 || prev <= fp { break; }
+                        fp = prev;
+                    }
                     for off in [16u64, 24, 32, 40, 48, 56, 64, 72] {
                         crate::thunks::slog(b" s");
                         crate::thunks::slog_u64(off);
@@ -1806,6 +1825,56 @@ impl Host for UefiHost {
                 static PAGES: AtomicUsize = AtomicUsize::new(0);
                 let count = PAGES.fetch_add(1, Ordering::Relaxed);
                 let cpu = unsafe { &mut *(self.cpu as *mut stela_engine::machine::Cpu) };
+                // Capture the still-live caller frame. These BRKs are the
+                // only point where the mapping arguments have not yet been
+                // clobbered by the allocator path.
+                {
+                    let alias = 0xffff_8000_0000_0000u64
+                        .wrapping_add(LINUX_RAM_BASE.load(Ordering::Relaxed) as u64);
+                    macro_rules! sp_word {
+                        ($offset:expr) => {{
+                            let mut w = [0u8; 8];
+                            let phys = cpu.state.sp.wrapping_add($offset).wrapping_sub(alias);
+                            if self.read_ram(phys, &mut w) { u64::from_le_bytes(w) } else { 0 }
+                        }};
+                    }
+                    let pgd = sp_word!(24u64);
+                    let phys = sp_word!(32u64);
+                    let virt = sp_word!(40u64);
+                    let size = sp_word!(48u64);
+                    let prot = sp_word!(56u64);
+                    let alloc = sp_word!(64u64);
+                    let pidx = (virt >> 39) & 0x1ff;
+                    let desc_ptr = pgd.wrapping_add(pidx * 8);
+                    let mut dbuf = [0u8; 8];
+                    let desc = if self.read_ram(desc_ptr, &mut dbuf) {
+                        u64::from_le_bytes(dbuf)
+                    } else { 0 };
+                    static BRK_ARGS: AtomicUsize = AtomicUsize::new(0);
+                    if BRK_ARGS.fetch_add(1, Ordering::Relaxed) < 40 {
+                        crate::thunks::slog(b"BRK-ARG #");
+                        crate::thunks::slog_u64(count as u64);
+                        crate::thunks::slog(b" pc=0x");
+                        crate::thunks::slog_u64(*return_address);
+                        crate::thunks::slog(b" lr=0x");
+                        crate::thunks::slog_u64(cpu.state.x[30]);
+                        crate::thunks::slog(b" pgd=0x");
+                        crate::thunks::slog_u64(pgd);
+                        crate::thunks::slog(b" phys=0x");
+                        crate::thunks::slog_u64(phys);
+                        crate::thunks::slog(b" virt=0x");
+                        crate::thunks::slog_u64(virt);
+                        crate::thunks::slog(b" size=0x");
+                        crate::thunks::slog_u64(size);
+                        crate::thunks::slog(b" prot=0x");
+                        crate::thunks::slog_u64(prot);
+                        crate::thunks::slog(b" alloc=0x");
+                        crate::thunks::slog_u64(alloc);
+                        crate::thunks::slog(b" desc=0x");
+                        crate::thunks::slog_u64(desc);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
                 // Resume just after the indirect allocator call: x0 already
                 // holds the page we supply, so no callback in [sp+104] is
                 // needed. Page pools are zeroed before the run loop starts.
