@@ -919,6 +919,36 @@ impl UefiHost {
         if va >= alias && va.wrapping_sub(alias) < 0x2000_0000 {
             return Some(va.wrapping_sub(alias) & !0xfff);
         }
+        // Rebuilt kernel: clear_page() destinations are fixmap VAs whose
+        // guest PTE lives in bm_pte. Read that PTE from guest RAM and use
+        // its PFN, never the host scratch leaf backing the fixmap slot.
+        const BM_PTE_PHYS: u64 = 0x4174_f000;
+        if va >= FIX_WINDOW_BASE
+            && va.wrapping_sub(FIX_WINDOW_BASE) < FIX_WINDOW_SIZE
+        {
+            let slot = ((va >> 12) & 0x1ff) * 8;
+            let ptep = BM_PTE_PHYS.wrapping_add(slot);
+            let mut w = [0u8; 8];
+            if self.read_ram(ptep, &mut w) {
+                let pte = u64::from_le_bytes(w);
+                if pte & 1 != 0 {
+                    let phys = pte & 0x0000_ffff_ffff_f000;
+                    if phys >= ram_base && phys.wrapping_sub(ram_base) < 0x3000_0000 {
+                        static CFIX: AtomicUsize = AtomicUsize::new(0);
+                        if CFIX.fetch_add(1, Ordering::Relaxed) < 16 {
+                            crate::thunks::slog(b"CLEAR-FIX slot=0x");
+                            crate::thunks::slog_u64(slot / 8);
+                            crate::thunks::slog(b" pte=0x");
+                            crate::thunks::slog_u64(pte);
+                            crate::thunks::slog(b" phys=0x");
+                            crate::thunks::slog_u64(phys);
+                            crate::thunks::slog(b"\n");
+                        }
+                        return Some(phys);
+                    }
+                }
+            }
+        }
         if self.cpu.is_null() {
             return None;
         }
