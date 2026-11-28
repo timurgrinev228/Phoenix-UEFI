@@ -1264,6 +1264,26 @@ impl Host for UefiHost {
         if crate::host::linux_mmu_ready() && !self.cpu.is_null() {
             use stela_compiler::block::ExitKind;
             let pc = (*self.cpu).pc;
+            // Rebuilt early_pgtable_alloc: return a pre-zeroed ring page
+            // instead of consuming a fresh memblock page for every level.
+            if pc == 0xffff_8000_813e_a19c {
+                static RING: AtomicUsize = AtomicUsize::new(0);
+                let n = RING.fetch_add(1, Ordering::Relaxed);
+                let page = 0x4380_0000u64.wrapping_add(((n % 512) as u64) * 4096);
+                self.write_ram(page, &[0u8; 4096]);
+                guest.x[0] = page;
+                if n % 4096 == 0 {
+                    crate::thunks::slog(b"ALLOC-RING #");
+                    crate::thunks::slog_u64(n as u64);
+                    crate::thunks::slog(b" phys=0x");
+                    crate::thunks::slog_u64(page);
+                    crate::thunks::slog(b"\n");
+                }
+                return NativeExit::Exit {
+                    next_pc: guest.x[30],
+                    kind: ExitKind::Return as u64,
+                };
+            }
             if (0xffff_8000_80bb_721c..0xffff_8000_80bb_7290).contains(&pc) {
                 let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
                 if let Some(phys) = self.clear_page_phys(guest.x[0])
@@ -2010,7 +2030,15 @@ impl Host for UefiHost {
                     _ => 0xffff_8000_8003_b42c,
                 };
                 let base = crate::linux::pgtable_hook_base();
-                let page = base.wrapping_add((count as u64 % 16) * 4096);
+                let page = base.wrapping_add((count as u64 % 64) * 4096);
+                let _ = self.write_ram(page, &[0u8; 4096]);
+                if count % 4096 == 0 {
+                    crate::thunks::slog(b"BRK-RING #");
+                    crate::thunks::slog_u64(count as u64);
+                    crate::thunks::slog(b" phys=0x");
+                    crate::thunks::slog_u64(page);
+                    crate::thunks::slog(b"\n");
+                }
                 // The pool lives at RAM+0x3800000, well past the kernel's
                 // swapper/bm_p*/text tables near RAM+0x14..0x18 MiB.
                 let zeroes = [0u8; 4096];
