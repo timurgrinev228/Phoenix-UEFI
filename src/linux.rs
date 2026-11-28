@@ -1397,6 +1397,7 @@ pub fn run_linux_image(
         let mut ok = true;
         for va in [
             0xffff_8000_8003_98b4u64, // mmu.c:185 pgattr check
+            0xffff_8000_8003_9bac,    // mmu.c:348 pgattr check
             0xffff_8000_8003_9be0,    // mmu.c:270
             0xffff_8000_8003_9be4,
         ] {
