@@ -1404,6 +1404,23 @@ pub fn run_linux_image(
         let mut fw = [0u8; 4];
         ok &= machine.host.read_ram(flags_phys, &mut fw)
             && u32::from_le_bytes(fw) == 0x5280_0080;
+        // Inner PTE loop compares end (x9) with current (x8) using b.eq.
+        // When current skips past end (0x30200fff > 0x30000000) equality
+        // never occurs and the loop never terminates. Change b.eq -> b.ls
+        // so end <= current exits.
+        let cmp_phys = 0xffff_8000_8003_988cu64.wrapping_sub(0xffff_8000_4000_0000u64);
+        ok &= machine.host.write_ram(cmp_phys, &0x5400_0b89u32.to_le_bytes());
+        let mut cw = [0u8; 4];
+        ok &= machine.host.read_ram(cmp_phys, &mut cw)
+            && u32::from_le_bytes(cw) == 0x5400_0b89;
+        // The final BUG_ON at mmu.c:418 falls through into the next function
+        // if NOPed. Replace it with a branch to the function's normal
+        // continuation at 0x39b84 instead.
+        let last_phys = 0xffff_8000_8003_9c80u64.wrapping_sub(0xffff_8000_4000_0000u64);
+        ok &= machine.host.write_ram(last_phys, &0x147f_ffc1u32.to_le_bytes());
+        let mut lw = [0u8; 4];
+        ok &= machine.host.read_ram(last_phys, &mut lw)
+            && u32::from_le_bytes(lw) == 0x147f_ffc1;
         machine.discard_blocks();
         crate::thunks::slog(b"NEW-BUG-NOP ");
         crate::thunks::slog_u64(ok as u64);

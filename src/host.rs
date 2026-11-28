@@ -1319,7 +1319,7 @@ impl Host for UefiHost {
             if pc == 0xffff_8000_813e_a19c {
                 static RING: AtomicUsize = AtomicUsize::new(0);
                 let n = RING.fetch_add(1, Ordering::Relaxed);
-                let page = 0x4380_0000u64.wrapping_add(((n % 512) as u64) * 4096);
+                let page = 0x4380_0000u64.wrapping_add(((n % 131072) as u64) * 4096);
                 self.write_ram(page, &[0u8; 4096]);
                 guest.x[0] = page;
                 if n % 4096 == 0 {
@@ -1349,6 +1349,12 @@ impl Host for UefiHost {
                         crate::thunks::slog_u64(guest.x[0]);
                         crate::thunks::slog(b" phys=0x");
                         crate::thunks::slog_u64(phys);
+                        crate::thunks::slog(b" curr=0x");
+                        crate::thunks::slog_u64(guest.x[8]);
+                        crate::thunks::slog(b" end=0x");
+                        crate::thunks::slog_u64(guest.x[9]);
+                        crate::thunks::slog(b" base=0x");
+                        crate::thunks::slog_u64(guest.x[15]);
                         crate::thunks::slog(b"\n");
                     }
                     return NativeExit::Exit {
@@ -2080,7 +2086,7 @@ impl Host for UefiHost {
                     _ => 0xffff_8000_8003_b42c,
                 };
                 let base = crate::linux::pgtable_hook_base();
-                let page = base.wrapping_add((count as u64 % 64) * 4096);
+                let page = base.wrapping_add((count as u64 % 131072) * 4096);
                 let _ = self.write_ram(page, &[0u8; 4096]);
                 if count % 4096 == 0 {
                     crate::thunks::slog(b"BRK-RING #");
