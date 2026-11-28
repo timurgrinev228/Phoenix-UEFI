@@ -157,6 +157,8 @@ const CPU_ALLOC_PC: u64 = 0xffff_8000_814e_54e0;
 const SPARSE_ALLOC_PC: u64 = 0xffff_8000_8147_d78c;
 /// sparse_index_alloc: `bl memblock_alloc_try_nid` with size 0x1000.
 const SPARSE_INDEX_ALLOC_PC: u64 = 0xffff_8000_80c4_5b10;
+/// sparse_init_nid: `bl memblock_alloc_try_nid` for the section usemap.
+const USEMAP_ALLOC_PC: u64 = 0xffff_8000_8147_d230;
 /// Boot arguments the emulated machine cannot boot without.
 const REQUIRED_BOOTARGS: &[&[u8]] = &[
     b"console=ttyAMA0,115200",
@@ -1661,6 +1663,7 @@ pub fn run_linux_image(
         CPU_ALLOC_PC,
         SPARSE_ALLOC_PC,
         SPARSE_INDEX_ALLOC_PC,
+        USEMAP_ALLOC_PC,
     ]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
@@ -2440,6 +2443,27 @@ pub fn run_linux_image(
                     }
                 }
                 machine.cpu.pc = pc + 4;
+                continue;
+            }
+            if pc == USEMAP_ALLOC_PC {
+                let size = machine.cpu.state.x[0];
+                let pages = size.div_ceil(4096);
+                let phys = match crate::host::alloc_unreserved_pages(pages) {
+                    Some(p) => p,
+                    None => {
+                        crate::thunks::slog(b"USEMAP-ALLOC exhausted\n");
+                        machine.cpu.pc = pc + 4;
+                        continue;
+                    }
+                };
+                let va = phys.wrapping_add(0xffff_8000_0000_0000)
+                    .wrapping_add(crate::host::linux_ram_base());
+                machine.cpu.state.x[0] = va;
+                machine.cpu.pc = pc + 4;
+                crate::thunks::slog(b"USEMAP-ALLOC size=0x"); crate::thunks::slog_u64(size);
+                crate::thunks::slog(b" phys=0x"); crate::thunks::slog_u64(phys);
+                crate::thunks::slog(b" va=0x"); crate::thunks::slog_u64(va);
+                crate::thunks::slog(b"\n");
                 continue;
             }
             if pc == SPARSE_ALLOC_PC || pc == SPARSE_INDEX_ALLOC_PC {

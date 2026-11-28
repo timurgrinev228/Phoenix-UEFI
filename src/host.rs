@@ -932,6 +932,28 @@ pub unsafe fn install_linux_mmu(
     // reachable until the console is switched off.
     set(pml4, 511, pdpt | 0x7);
     set(pdpt, 511, pd_fix | 0x7);
+    // Pre-seed host mappings for the ARM64 vmalloc window the kernel uses
+    // while unflattening/sparsely populating memory. Backing pages come from
+    // the TOP of the post-EBS arena, never guest RAM. 16 x 2 MiB huge PTEs.
+    {
+        const VM_LO: u64 = 0xffff_fdff_c000_0000;
+        const VM_HI: u64 = 0xffff_fdff_c200_0000;
+        const VM_BACK: u64 = 0x3e00_0000;
+        const VM_PDPT: u64 = 0x3ffe_0000;
+        const VM_PD: u64 = 0x3fff_0000;
+        core::ptr::write_bytes(VM_PDPT as *mut u8, 0, 4096);
+        core::ptr::write_bytes(VM_PD as *mut u8, 0, 4096);
+        core::ptr::write_bytes(VM_BACK as *mut u8, 0, 0x200_0000);
+        set(pml4, ((VM_LO >> 39) & 0x1ff) as usize, VM_PDPT | 0x7);
+        set(VM_PDPT, ((VM_LO >> 30) & 0x1ff) as usize, VM_PD | 0x7);
+        for i in 0..16u64 {
+            set(VM_PD, i as usize, VM_BACK.wrapping_add(i * 0x20_0000) | 0x87);
+        }
+        crate::thunks::slog(b"VMALLOC-MAP lo=0x"); crate::thunks::slog_u64(VM_LO);
+        crate::thunks::slog(b" hi=0x"); crate::thunks::slog_u64(VM_HI);
+        crate::thunks::slog(b" pte=0x"); crate::thunks::slog_u64(VM_BACK | 0x87);
+        crate::thunks::slog(b"\n");
+    }
     for (slot, table) in [pt_fix0, pt_fix1, pt_fix2].into_iter().enumerate() {
         HOST_FIXMAP_PTS[slot].store(table as usize, Ordering::Relaxed);
         set(pd_fix, FIX_PD_FIRST + slot, table | 0x7);
