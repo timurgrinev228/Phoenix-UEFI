@@ -1154,7 +1154,10 @@ fn install_efi_tables(ram_base: u64, ram_size: usize) -> (u64, u64, u32, u32, u3
         core::ptr::write_volatile(d.add(8) as *mut u64, ram_base);
         core::ptr::write_volatile(d.add(16) as *mut u64, 0);
         core::ptr::write_volatile(d.add(24) as *mut u64, (ram_size / 4096) as u64);
-        core::ptr::write_volatile(d.add(32) as *mut u64, 0);
+        // EFI_MEMORY_WB: arm64 reserve_regions() clears memblock and only
+        // re-adds descriptors with a cache bit (attribute & 0xe). With 0
+        // the DT-added RAM is wiped and never restored.
+        core::ptr::write_volatile(d.add(32) as *mut u64, 8);
         let st = BASE as *mut u8;
         core::ptr::write_volatile(st as *mut u64, 0x5453_5953_2049_4249); // "IBI SYST"
         // Kernel formats (u16)revision in decimal: 0x46 = 70 -> "v2.7".
@@ -2603,7 +2606,7 @@ pub fn run_linux_image(
                 if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
                     let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
                     let alias = phys.wrapping_add(0xffff_8000_0000_0000)
-                        .wrapping_add(crate::host::linux_ram_base());
+                        .wrapping_add(crate::host::linux_ram_base().wrapping_mul(2));
                     machine.cpu.state.x[21] = alias;
                     machine.cpu.state.x[19] = alias;
                     static V2: AtomicUsize = AtomicUsize::new(0);
@@ -2622,7 +2625,8 @@ pub fn run_linux_image(
                 if raw >= 0xffff_0000_0000_0000 && raw < 0xffff_8000_0000_0000 {
                     let ram_base = crate::host::linux_ram_base();
                     let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
-                    let alias = phys.wrapping_add(0xffff_8000_0000_0000).wrapping_add(ram_base);
+                    let alias = phys.wrapping_add(0xffff_8000_0000_0000)
+                        .wrapping_add(ram_base.wrapping_mul(2));
                     machine.cpu.state.x[23] = alias.wrapping_add(machine.cpu.state.x[7]);
                     static V: AtomicUsize = AtomicUsize::new(0);
                     if V.fetch_add(1, Ordering::Relaxed) < 8 {
