@@ -245,17 +245,26 @@ pub fn load_linux_image_detailed(
     };
     let initrd = initrd_addr
         .map(|address| (address, address.wrapping_add(initrd_len as u64)));
+    #[cfg(target_os = "uefi")]
+    let efi = Some(install_efi_tables(base, ram_size));
+    #[cfg(not(target_os = "uefi"))]
+    let efi = None;
     let patched = fdt_patch(
         dtb,
         FdtPatchOptions {
             ram_base: base,
             ram_size,
             initrd,
+            efi,
         },
     )?;
     // Keep the BRK hook's page-table pool out of memblock's free list.
     let hook_pool = base.wrapping_add(PGTABLE_HOOK_POOL_OFFSET);
-    let mut reserves = alloc::vec![(hook_pool, 131_072u64 * 4096), (dtb_addr, patched.len() as u64)];
+    let mut reserves = alloc::vec![
+        (hook_pool, 131_072u64 * 4096),
+        (dtb_addr, patched.len() as u64),
+        (0x6f00_0000, 0x10_0000),
+    ];
     if let (Some(address), Some(len)) = (initrd_addr, if initramfs.is_some() { Some(initrd_len as u64) } else { None }) {
         reserves.push((address, len));
     }
@@ -526,6 +535,7 @@ pub(crate) struct FdtPatchOptions {
     pub ram_base: u64,
     pub ram_size: usize,
     pub initrd: Option<(u64, u64)>,
+    pub efi: Option<(u64, u64, u32, u32, u32)>,
 }
 
 impl Default for FdtPatchOptions {
@@ -534,6 +544,7 @@ impl Default for FdtPatchOptions {
             ram_base: 0,
             ram_size: 0,
             initrd: None,
+            efi: None,
         }
     }
 }
@@ -942,6 +953,44 @@ fn append_required_args(args: &mut Vec<u8>) {
     }
 }
 
+fn patch_efi(
+    editor: &mut FdtEditor<'_>,
+    strings: &mut StringTable<'_>,
+    systab: u64,
+    mmap: u64,
+    mmap_size: u32,
+    desc_size: u32,
+    desc_ver: u32,
+) -> Result<(), LinuxError> {
+    const CHOSEN: &[u8] = b"/chosen";
+    editor.insert_prop(
+        CHOSEN,
+        b"linux,uefi-system-table",
+        &systab.to_be_bytes(),
+        strings,
+    )?;
+    editor.insert_prop(CHOSEN, b"linux,uefi-mmap-start", &mmap.to_be_bytes(), strings)?;
+    editor.insert_prop(
+        CHOSEN,
+        b"linux,uefi-mmap-size",
+        &mmap_size.to_be_bytes(),
+        strings,
+    )?;
+    editor.insert_prop(
+        CHOSEN,
+        b"linux,uefi-mmap-desc-size",
+        &desc_size.to_be_bytes(),
+        strings,
+    )?;
+    editor.insert_prop(
+        CHOSEN,
+        b"linux,uefi-mmap-desc-ver",
+        &desc_ver.to_be_bytes(),
+        strings,
+    )?;
+    Ok(())
+}
+
 fn patch_bootargs(
     editor: &mut FdtEditor<'_>,
     strings: &mut StringTable<'_>,
@@ -1034,6 +1083,74 @@ fn be64(bytes: &[u8], offset: usize) -> Result<u64, LinuxError> {
 }
 
 /// Apply all DTB fixups needed by the guest before it sees the blob.
+/// Build a guest-visible ARM64 UEFI system table in RAM. Every pointer is a
+/// guest physical address; function pointers are SVC thunks into our layer.
+#[cfg(target_os = "uefi")]
+fn install_efi_tables(ram_base: u64, ram_size: usize) -> (u64, u64, u32, u32, u32) {
+    const BASE: u64 = 0x6f00_0000;
+    const VENDOR: u64 = BASE + 0x0100;
+    const THUNKS: u64 = BASE + 0x0200;
+    const CFG: u64 = BASE + 0x0400;
+    const MMAP: u64 = BASE + 0x0800;
+    unsafe {
+        // UTF-16LE "EDK II" + NUL.
+        let vendor = [b'E' as u16, b'D' as u16, b'K' as u16, b' ' as u16,
+            b'I' as u16, b'I' as u16, 0];
+        for (i, c) in vendor.iter().enumerate() {
+            core::ptr::write_volatile((VENDOR + i as u64 * 2) as *mut u16, *c);
+        }
+        // 44 BootServices SVC thunks; guest slots map into thunks::svc_dispatch.
+        for slot in 1..=44usize {
+            let bytes = crate::thunks::thunk_bytes(slot);
+            for (i, b) in bytes.iter().enumerate() {
+                core::ptr::write_volatile((THUNKS + (slot as u64 - 1) * 8 + i as u64) as *mut u8, *b);
+            }
+        }
+        // ACPI/SMBIOS config tables written into guest RAM.
+        let mut off = 0usize;
+        let (config, entries) = crate::thunks::acpi::install(CFG as *mut u8, &mut off);
+        // One conventional-memory descriptor for the whole guest RAM.
+        let d = MMAP as *mut u8;
+        core::ptr::write_volatile(d.add(0), 7); // EfiConventionalMemory
+        core::ptr::write_volatile(d.add(4) as *mut u32, 0u32);
+        core::ptr::write_volatile(d.add(8) as *mut u64, ram_base);
+        core::ptr::write_volatile(d.add(16) as *mut u64, 0);
+        core::ptr::write_volatile(d.add(24) as *mut u64, (ram_size / 4096) as u64);
+        core::ptr::write_volatile(d.add(32) as *mut u64, 0);
+        let st = BASE as *mut u8;
+        core::ptr::write_volatile(st as *mut u64, 0x5453_5953_2049_4249); // "IBI SYST"
+        core::ptr::write_volatile(st.add(8) as *mut u32, 0x0002_0070); // 2.70
+        core::ptr::write_volatile(st.add(12) as *mut u32, 112);
+        core::ptr::write_volatile(st.add(16) as *mut u32, 0); // CRC unchecked
+        core::ptr::write_volatile(st.add(24) as *mut u64, VENDOR);
+        core::ptr::write_volatile(st.add(32) as *mut u32, 0); // firmware revision
+        core::ptr::write_volatile(st.add(40) as *mut u64, 0); // console in handle
+        core::ptr::write_volatile(st.add(48) as *mut u64, 0); // con_in
+        core::ptr::write_volatile(st.add(56) as *mut u64, 0);
+        core::ptr::write_volatile(st.add(64) as *mut u64, 0); // con_out
+        core::ptr::write_volatile(st.add(72) as *mut u64, 0);
+        core::ptr::write_volatile(st.add(80) as *mut u64, 0); // std_err
+        core::ptr::write_volatile(st.add(88) as *mut u64, 0); // runtime (noruntime)
+        core::ptr::write_volatile(st.add(96) as *mut u64, THUNKS);
+        core::ptr::write_volatile(st.add(104) as *mut u64, entries as u64);
+        core::ptr::write_volatile(st.add(112) as *mut u64, config);
+        crate::thunks::slog(b"EFI-TABLE systab=0x");
+        crate::thunks::slog_u64(BASE);
+        crate::thunks::slog(b" vendor=0x");
+        crate::thunks::slog_u64(VENDOR);
+        crate::thunks::slog(b" boot=0x");
+        crate::thunks::slog_u64(THUNKS);
+        crate::thunks::slog(b" cfg=0x");
+        crate::thunks::slog_u64(config);
+        crate::thunks::slog(b" entries=");
+        crate::thunks::slog_u64(entries as u64);
+        crate::thunks::slog(b" mmap=0x");
+        crate::thunks::slog_u64(MMAP);
+        crate::thunks::slog(b"\n");
+    }
+    (BASE, MMAP, 48, 48, 1)
+}
+
 pub(crate) fn fdt_patch(dtb: &[u8], options: FdtPatchOptions) -> Result<Vec<u8>, LinuxError> {
     let info = fdt_info(dtb)?;
     let scan = scan_fdt(dtb, &info)?;
@@ -1045,6 +1162,17 @@ pub(crate) fn fdt_patch(dtb: &[u8], options: FdtPatchOptions) -> Result<Vec<u8>,
     patch_memory(&mut editor, options.ram_base, options.ram_size)?;
     patch_timer(&mut editor, &mut strings)?;
     patch_bootargs(&mut editor, &mut strings)?;
+    if let Some((systab, mmap, mmap_size, desc_size, desc_ver)) = options.efi {
+        patch_efi(
+            &mut editor,
+            &mut strings,
+            systab,
+            mmap,
+            mmap_size,
+            desc_size,
+            desc_ver,
+        )?;
+    }
     editor.finish(&strings)
 }
 
@@ -2390,6 +2518,7 @@ pub fn boot_from_loaded_kernel(
                 initrd_addr,
                 initrd_addr.wrapping_add(initrd.len() as u64),
             )),
+            efi: None,
         },
     ) {
         Ok(bytes) => bytes,
@@ -2703,6 +2832,7 @@ mod tests {
             ram_base: 0x4000_0000,
             ram_size: 0x1000_0000,
             initrd: Some((0x4100_0000, 0x4110_0000)),
+            efi: None,
         };
         let patched = fdt_patch(&dtb, options).unwrap();
         let info = fdt_info(&patched).unwrap();
@@ -2754,6 +2884,7 @@ mod tests {
                 ram_base: 0x4000_0000,
                 ram_size: 0x0800_0000,
                 initrd: None,
+                efi: None,
             },
         )
         .unwrap();

@@ -13,7 +13,7 @@ use alloc::alloc::{alloc, dealloc, Layout};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "acpi.rs"]
-mod acpi;
+pub(crate) mod acpi;
 
 pub const RET: [u8; 4] = [0xc0, 0x03, 0x5f, 0xd6];
 pub const MAX_SLOTS: usize = 256;
