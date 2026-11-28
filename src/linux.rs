@@ -327,9 +327,6 @@ fn parse_image(bytes: &[u8]) -> Result<(u64, u64), LinuxError> {
         if bytes[0] == 0x7f && &bytes[1..4] == b"ELF" { return Err(LinuxError::ElfImage); }
         return Err(LinuxError::BadImageMagic);
     }
-    #[cfg(target_os = "uefi")]
-    let text_offset = 0x13d40a0u64;
-    #[cfg(not(target_os = "uefi"))]
     let text_offset = pe_text_offset(bytes).unwrap_or(le64(bytes, 0x08)?);
     let header_size = le64(bytes, 0x10)?;
     if text_offset >= bytes.len() as u64 {

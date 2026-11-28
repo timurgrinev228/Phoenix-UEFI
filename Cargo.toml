@@ -9,6 +9,9 @@ description = "x86-64 UEFI loader that translates ARM64 rEFInd and chains an ARM
 hw-real = []
 linux-boot = []
 diag = []
+# Original vmlinuz-virt EFI-stub execution; disabled by default. The default
+# path is the proven raw Image handoff of the same original kernel.
+efi-stub-boot = []
 
 [target.'cfg(target_os = "uefi")'.dependencies]
 stela-engine = { path = "crates/stela-engine", default-features = false }

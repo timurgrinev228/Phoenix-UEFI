@@ -709,10 +709,11 @@ fn start_image_cb(tables: &mut thunks::GuestTables, rec: thunks::Loaded) -> u64 
 #[cfg(all(target_os = "uefi", feature = "linux-boot"))]
 fn linux_boot_cb(tables: &mut thunks::GuestTables) -> u64 {
     let con = host::con();
-    // Original vmlinuz-virt path: run the ARM64 EFI stub itself at top level,
-    // matching the native call sequence in arm64-ref3.log. The stub generates
-    // its own DTB and fills linux,uefi-* from the synthetic system table.
+    // Original vmlinuz-virt EFI-stub path. Disabled by default: the proven
+    // path is the raw Image handoff below, now with synthetic UEFI tables.
+    #[cfg(feature = "efi-stub-boot")]
     let kh = thunks::staged_kernel_handle();
+    #[cfg(feature = "efi-stub-boot")]
     if kh != 0 {
         if let Some(rec) = thunks::loaded_by_handle(kh) {
             con.puts(b"LINUX chain: executing original EFI stub\r\n");
