@@ -1996,6 +1996,8 @@ impl Host for UefiHost {
                         | 0xffff_8000_8003_9b58
                         | 0xffff_8000_8003_9b5c
                         | 0xffff_8000_8003_9b60
+                        | 0xffff_8000_8003_9c70
+                        | 0xffff_8000_8003_9c80
                 )
                 && !self.cpu.is_null()
             {
@@ -2083,6 +2085,8 @@ impl Host for UefiHost {
                     0xffff_8000_8003_9b58 => 0xffff_8000_8003_965c, // PUD level
                     0xffff_8000_8003_9b5c => 0xffff_8000_8003_97a4, // PMD level
                     0xffff_8000_8003_9b60 => 0xffff_8000_8003_9a48, // bad PTE
+                    0xffff_8000_8003_9c70 => 0xffff_8000_8003_9a48, // stale PGD
+                    0xffff_8000_8003_9c80 => 0xffff_8000_8003_9b84, // stale PMD
                     _ => 0xffff_8000_8003_b42c,
                 };
                 let base = crate::linux::pgtable_hook_base();
