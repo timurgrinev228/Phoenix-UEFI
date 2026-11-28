@@ -1429,8 +1429,9 @@ pub fn run_linux_image(
         let mut l2w = [0u8; 4];
         ok &= machine.host.read_ram(l2_phys, &mut l2w)
             && u32::from_le_bytes(l2w) == 0x5400_0869;
-        // The stale-PUD check at 0x39bac is entered only by `tbz w0,#1,0x39bac`
-        // at 0x395b4. NOP that branch so normal flow falls into 0x395b8.
+        // Restore the original `tbz w0,#1,0x39bac` at 0x395b4 and make the
+        // pgattr stub return 2 (bit1 set), so the branch is NOT taken and
+        // control falls naturally into 0x395b8 with all register effects.
         let entry_phys = 0xffff_8000_8003_95b4u64.wrapping_sub(0xffff_8000_4000_0000u64);
         ok &= machine.host.write_ram(entry_phys, &0xd503_201fu32.to_le_bytes());
         let mut ew = [0u8; 4];
