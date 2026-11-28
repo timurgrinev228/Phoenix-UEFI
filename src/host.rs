@@ -1294,6 +1294,26 @@ impl Host for UefiHost {
         if crate::host::linux_mmu_ready() && !self.cpu.is_null() {
             use stela_compiler::block::ExitKind;
             let pc = (*self.cpu).pc;
+            static CPG_LOG: AtomicUsize = AtomicUsize::new(0);
+            if pc == 0xffff_8000_8003_9500
+                && CPG_LOG.fetch_add(1, Ordering::Relaxed) < 40
+            {
+                crate::thunks::slog(b"CPG-ARGS pgd=0x");
+                crate::thunks::slog_u64(guest.x[0]);
+                crate::thunks::slog(b" phys=0x");
+                crate::thunks::slog_u64(guest.x[1]);
+                crate::thunks::slog(b" virt=0x");
+                crate::thunks::slog_u64(guest.x[2]);
+                crate::thunks::slog(b" size=0x");
+                crate::thunks::slog_u64(guest.x[3]);
+                crate::thunks::slog(b" prot=0x");
+                crate::thunks::slog_u64(guest.x[4]);
+                crate::thunks::slog(b" alloc=0x");
+                crate::thunks::slog_u64(guest.x[5]);
+                crate::thunks::slog(b" flags=0x");
+                crate::thunks::slog_u64(guest.x[6]);
+                crate::thunks::slog(b"\n");
+            }
             // Rebuilt early_pgtable_alloc: return a pre-zeroed ring page
             // instead of consuming a fresh memblock page for every level.
             if pc == 0xffff_8000_813e_a19c {
