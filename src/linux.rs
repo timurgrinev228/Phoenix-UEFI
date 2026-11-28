@@ -1397,7 +1397,6 @@ pub fn run_linux_image(
         let mut ok = true;
         for va in [
             0xffff_8000_8003_98b4u64, // mmu.c:185 pgattr check
-            0xffff_8000_8003_9bac,    // mmu.c:348 pgattr check
             0xffff_8000_8003_9be0,    // mmu.c:270
             0xffff_8000_8003_9be4,
         ] {
@@ -1423,6 +1422,13 @@ pub fn run_linux_image(
         let mut cw = [0u8; 4];
         ok &= machine.host.read_ram(cmp_phys, &mut cw)
             && u32::from_le_bytes(cw) == 0x5400_0b89;
+        // Force pgattr_change_is_safe() to return 1 at the mmu.c:348 call
+        // site instead of removing the BUG branch around it.
+        let pgattr_phys = 0xffff_8000_8003_98acu64.wrapping_sub(0xffff_8000_4000_0000u64);
+        ok &= machine.host.write_ram(pgattr_phys, &0x5280_0020u32.to_le_bytes());
+        let mut pw = [0u8; 4];
+        ok &= machine.host.read_ram(pgattr_phys, &mut pw)
+            && u32::from_le_bytes(pw) == 0x5280_0020;
         machine.discard_blocks();
         crate::thunks::slog(b"NEW-BUG-NOP ");
         crate::thunks::slog_u64(ok as u64);

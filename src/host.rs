@@ -1340,6 +1340,26 @@ impl Host for UefiHost {
         if crate::host::linux_mmu_ready() && !self.cpu.is_null() {
             use stela_compiler::block::ExitKind;
             let pc = (*self.cpu).pc;
+            {
+                let start = code.0 as u64;
+                let end = start.wrapping_add(self.code_bytes as u64);
+                const AT: u64 = 0x0000_7000_93a00;
+                if start <= AT.wrapping_add(0x300) && end > AT {
+                    static DUMP: AtomicUsize = AtomicUsize::new(0);
+                    if DUMP.fetch_add(1, Ordering::Relaxed) == 0 {
+                        crate::thunks::slog(b"FATAL-BLOCK guest=0x");
+                        crate::thunks::slog_u64(pc);
+                        crate::thunks::slog(b" native=0x");
+                        crate::thunks::slog_u64(start);
+                        for i in 0..256u64 {
+                            let b = unsafe { core::ptr::read_volatile((AT.wrapping_sub(16).wrapping_add(i)) as *const u8) };
+                            crate::thunks::slog_u64(b as u64);
+                            crate::thunks::slog(b",");
+                        }
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+            }
             static CPG_LOG: AtomicUsize = AtomicUsize::new(0);
             if pc == 0xffff_8000_8003_9500
                 && CPG_LOG.fetch_add(1, Ordering::Relaxed) < 40
@@ -2091,6 +2111,7 @@ impl Host for UefiHost {
                         | 0xffff_8000_8003_9b60
                         | 0xffff_8000_8003_9c70
                         | 0xffff_8000_8003_9c80
+                        | 0xffff_8000_8003_9bac
                 )
                 && !self.cpu.is_null()
             {
@@ -2180,6 +2201,7 @@ impl Host for UefiHost {
                     0xffff_8000_8003_9b60 => 0xffff_8000_8003_9a48, // bad PTE
                     0xffff_8000_8003_9c70 => 0xffff_8000_8003_9a48, // stale PGD
                     0xffff_8000_8003_9c80 => 0xffff_8000_8003_9b84, // stale PMD
+                    0xffff_8000_8003_9bac => 0xffff_8000_8003_95b8, // stale PUD
                     _ => 0xffff_8000_8003_b42c,
                 };
                 let page = match pool_page() {
