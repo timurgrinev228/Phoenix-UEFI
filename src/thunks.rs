@@ -61,6 +61,9 @@ const EFI_NOT_READY: u64 = 0x8000_0000_0000_0006;
 /// BootServices slot for WaitForEvent. Slot 10 is SetTimer and must never be
 /// hijacked or have its third argument (FireTriggerTime) dereferenced.
 const WAIT_FOR_EVENT_SLOT: usize = 11;
+const GET_MEMORY_MAP_SLOT: usize = 5;
+const ALLOCATE_PAGES_SLOT: usize = 3;
+const FREE_PAGES_SLOT: usize = 4;
 const EXIT_BOOT_SERVICES_SLOT: usize = 27;
 const LOAD_FILE2_GUID: Guid = Guid {
     data1: 0x4006_c0c1,
@@ -75,6 +78,20 @@ const INITRD_MEDIA_GUID: Guid = Guid {
     data4: [0xac, 0x74, 0xca, 0x55, 0x52, 0x31, 0xcc, 0x68],
 };
 const LF2_HANDLE: u64 = 0x3000;
+/// Exact native-reference load options (UEFI UTF-16LE), with efi=noruntime
+/// added for the translation layer. rEFInd's own options carry a dtb= path
+/// that makes the stub try to load a DTB from the filesystem.
+#[cfg(feature = "linux-boot")]
+const STUB_OPTIONS_ASCII: &[u8] = b"console=ttyAMA0,115200 earlycon=pl011,0x9000000 initrd=\\EFI\\arm64\\initramfs.cpio.gz efi=noruntime\0";
+#[cfg(feature = "linux-boot")]
+const fn stub_options_utf16() -> [u16; 98] {
+    let mut out = [0u16; 98];
+    let mut i = 0;
+    while i < 98 { out[i] = STUB_OPTIONS_ASCII[i] as u16; i += 1; }
+    out
+}
+#[cfg(feature = "linux-boot")]
+static STUB_OPTIONS: [u16; 98] = stub_options_utf16();
 
 /// Staged Linux boot files. The outer loader reads them from ESP before
 /// handing control to rEFInd; the kernel stub's LoadFile2 calls and the
@@ -163,6 +180,57 @@ pub fn mark_staged_kernel_handle(handle: u64) {
 pub fn is_staged_kernel_handle(handle: u64) -> bool {
     let expected = STAGED_KERNEL_HANDLE.load(Ordering::Relaxed);
     expected != 0 && expected == handle
+}
+
+#[cfg(feature = "linux-boot")]
+pub fn staged_kernel_handle() -> u64 {
+    STAGED_KERNEL_HANDLE.load(Ordering::Relaxed)
+}
+
+/// Set while the original vmlinuz-virt EFI stub runs at top level. Its
+/// ExitBootServices must return to the stub instead of redirecting to the
+/// raw-Image handoff used by the legacy chain.
+#[cfg(feature = "linux-boot")]
+static STUB_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "linux-boot")]
+pub fn set_stub_active() { STUB_ACTIVE.store(1, Ordering::Relaxed); }
+#[cfg(feature = "linux-boot")]
+pub fn clear_stub_active() { STUB_ACTIVE.store(0, Ordering::Relaxed); }
+#[cfg(feature = "linux-boot")]
+pub fn stub_active() -> bool { STUB_ACTIVE.load(Ordering::Relaxed) != 0 }
+
+/// Bump cursor for stub AllocatePages calls, inside guest RAM and below the
+/// synthetic UEFI table. Initialised before the stub starts.
+#[cfg(feature = "linux-boot")]
+static STUB_ALLOC_NEXT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0x6000_0000);
+#[cfg(feature = "linux-boot")]
+pub fn reset_stub_allocator() { STUB_ALLOC_NEXT.store(0x6000_0000, Ordering::Relaxed); }
+
+#[cfg(feature = "linux-boot")]
+pub fn restore_stub_load_options() {
+    let p = LAST_LOADED_IFACE.load(Ordering::Relaxed);
+    if p != 0 {
+        unsafe {
+            let q = p as *mut u64;
+            *q.add(5) = (STUB_OPTIONS.len() * 2) as u64;
+            *q.add(6) = STUB_OPTIONS.as_ptr() as u64;
+        }
+    }
+}
+
+/// Reserve and map guest RAM before our handoff. This must use the native
+/// firmware allocator; after the handoff no BootServices call may reach it.
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+pub unsafe fn reserve_stub_guest_ram(tables: &mut GuestTables) -> bool {
+    type AP = extern "efiapi" fn(usize, usize, usize, *mut u64) -> usize;
+    let f: AP = core::mem::transmute(tables.native[ALLOCATE_PAGES_SLOT - 1]);
+    if (f as usize) == 0 { return false; }
+    let mut addr = 0x4000_0000u64;
+    let st = f(2, 2, 0x30000, &mut addr); // AllocateAddress, LoaderData, 768 MiB
+    slog(b"STUB-RAM reserve=0x40000000 ret=0x"); slog_u64(st as u64);
+    slog(b" addr=0x"); slog_u64(addr); slog(b"\n");
+    st == 0 && addr == 0x4000_0000
 }
 
 #[cfg(feature = "linux-boot")]
@@ -309,6 +377,9 @@ fn reset_load_file2_state() {
     LF2_IFACE.store(0, Ordering::Relaxed);
     LAST_LOADED_IFACE.store(0, Ordering::Relaxed);
 }
+
+#[cfg(feature = "linux-boot")]
+pub fn reset_lf2_for_stub() { reset_load_file2_state(); }
 
 #[cfg(feature = "linux-boot")]
 fn restore_load_file2_state(state: (usize, usize, usize)) {
@@ -1038,37 +1109,45 @@ impl GuestTables {
     }
 
     /// Fake LoadedImage interface for images installed by our LoadImage hook.
-    unsafe fn loaded_image_iface(&mut self, rec: Loaded) -> Option<u64> {
+    unsafe fn loaded_image_iface(&mut self, rec: Loaded, spec_layout: bool) -> Option<u64> {
         if self.alloc_off + 96 > ARENA_BYTES { return None; }
         let p = self.arena.add(self.alloc_off) as *mut u64;
         core::ptr::write_bytes(p, 0, 96);
-        *p = 0x1000;                 // EFI_LOADED_IMAGE_PROTOCOL_REVISION
-        *p.add(2) = &self.system as *const _ as u64; // SystemTable
-        *p.add(3) = self.fs_handle as u64;            // DeviceHandle (SimpleFileSystem handle)
+        *p = 0x1000;                                  // Revision
+        *p.add(2) = &self.system as *const _ as u64;   // SystemTable
         // Non-NULL FilePath is not survivable here: verbatim firmware path gives
         // #PF at 0x7FB88944 (CR2=FFFFFFFFFFFFFFF0), synthetic path gives
         // "Load Error while (re)opening our installation volume". Keep NULL.
-        *p.add(4) = 0;
-        *p.add(5) = 0;                                // Reserved
-        *p.add(6) = 0;                                // LoadOptionsSize
-        *p.add(7) = 0;                                // LoadOptions
-        // `rec.base` is the entry point; the PE header starts at ImageBase.
-        *p.add(8) = rec.base.wrapping_sub(rec.entry as u64); // ImageBase
-        *p.add(9) = rec.size as u64;                          // ImageSize
-        *p.add(10) = 1 | (2u64 << 32); // CodeType=EfiLoaderCode, DataType=EfiLoaderData
+        if spec_layout {
+            // EFI_LOADED_IMAGE_PROTOCOL: DeviceHandle(+8), SystemTable(+16),
+            // FilePath(+24), Reserved(+32), LoadOptionsSize(+40),
+            // LoadOptions(+48), ImageBase(+56), ImageSize(+64), CodeType(+72).
+            *p.add(1) = self.fs_handle as u64;
+            *p.add(5) = (STUB_OPTIONS.len() * 2) as u64;
+            *p.add(6) = STUB_OPTIONS.as_ptr() as u64;
+            *p.add(7) = rec.base.wrapping_sub(rec.entry as u64);
+            *p.add(8) = rec.size as u64;
+            *p.add(9) = 1 | (2u64 << 32);
+        } else {
+            // Preserve the legacy layout rEFInd has already booted with.
+            *p.add(3) = self.fs_handle as u64;
+            *p.add(8) = rec.base.wrapping_sub(rec.entry as u64);
+            *p.add(9) = rec.size as u64;
+            *p.add(10) = 1 | (2u64 << 32);
+        }
         #[cfg(feature = "linux-boot")]
         {
             // rEFInd writes LoadOptions into one HandleProtocol result; a later
-            // HandleProtocol by the kernel stub gets a fresh interface, so carry
-            // the options over.
+            // HandleProtocol by the kernel stub gets a fresh interface. Copy
+            // them using the spec offsets rEFInd writes to.
             let previous = LAST_LOADED_IFACE.load(Ordering::Relaxed);
             if previous != 0 {
                 let q = previous as *const u64;
-                let size = *q.add(6);
-                let options = *q.add(7);
+                let size = *q.add(5);
+                let options = *q.add(6);
                 if size != 0 && options != 0 {
-                    *p.add(6) = size;
-                    *p.add(7) = options;
+                    *p.add(5) = size;
+                    *p.add(6) = options;
                 }
             }
             LAST_LOADED_IFACE.store(p as usize, Ordering::Relaxed);
@@ -1287,7 +1366,9 @@ unsafe fn load_image(args: &[u64; 8]) -> u64 {
         log(b"LoadImage FAIL: not ARM64\r\n");
         return EFI_UNSUPPORTED;
     }
-    let layout = match Layout::from_size_align(info.size_of_image as usize, 8) {
+    // ADRP/ADR in ARM64 PE code resolve relative to the image base rounded
+    // down to 4 KiB; an 8-byte-aligned load shifts every such address.
+    let layout = match Layout::from_size_align(info.size_of_image as usize, 4096) {
         Ok(l) => l,
         Err(_) => return EFI_UNSUPPORTED,
     };
@@ -1410,6 +1491,18 @@ unsafe fn fake_handle_protocol(tables: &mut GuestTables, slot: usize, args: &[u6
     let guid_idx = match slot { 17 | 33 => 1, 38 => 0, _ => return None };
     let g = &*(args[guid_idx] as *const Guid);
     let handle = match slot { 17 | 33 => args[0], _ => return None };
+    // The stub opens SimpleFileSystem with a null handle on its second lookup.
+    // Resolve it to the real handle before forwarding so the DTB path can be
+    // reached; wrap the returned protocol before the guest sees a host pointer.
+    if (slot == 17 || slot == 33) && handle == 0 && guid_eq(g, &efi::SIMPLE_FILE_SYSTEM) {
+        let real = tables.fs_handle as u64;
+        if real != 0 {
+            let mut a = *args;
+            a[0] = real;
+            let status = call_native_uefi(tables.native[slot - 1], &a);
+            return tables.wrap_protocol_result(slot, &a, status);
+        }
+    }
     #[cfg(feature = "linux-boot")]
     if handle == LF2_HANDLE && guid_eq(g, &LOAD_FILE2_GUID) {
         let iface = tables.install_synthetic_load_file2()?;
@@ -1428,7 +1521,8 @@ unsafe fn fake_handle_protocol(tables: &mut GuestTables, slot: usize, args: &[u6
     }
     if !guid_eq(g, &efi::LOADED_IMAGE) { return None; }
     let rec = loaded_by_handle(handle)?;
-    let iface = tables.loaded_image_iface(rec)?;
+    let spec_layout = is_staged_kernel_handle(handle);
+    let iface = tables.loaded_image_iface(rec, spec_layout)?;
     let out = args[2] as *mut u64;
     if out.is_null() { return None; }
     *out = iface;
@@ -1571,11 +1665,98 @@ unsafe fn load_file2(args: &[u64; 8]) -> u64 {
 }
 
 #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
-/// ExitBootServices hook. The kernel EFI stub has already decompressed the
-/// real ARM64 Image into guest RAM. Hand that image and the staged files to
-/// the direct Linux path instead of letting the host firmware exit services.
-unsafe fn exit_boot_services(tables: &mut GuestTables) -> u64 {
+/// GetMemoryMap for the original ARM64 EFI stub. The native x86 map describes
+/// firmware memory the ARM kernel cannot use; return the synthetic descriptor
+/// in guest RAM.
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+unsafe fn get_memory_map_for_stub(args: &[u64; 8]) -> u64 {
+    const DESC_SIZE: usize = 48;
+    const MAP_PHYS: usize = 0x6f00_0800;
+    slog(b"STUB GetMemoryMap\n");
+    let size_ptr = args[0] as *mut usize;
+    let buffer = args[1] as *mut u8;
+    if size_ptr.is_null() { return EFI_INVALID_PARAMETER; }
+    if args[2] != 0 { *(args[2] as *mut usize) = 1; }
+    if args[3] != 0 { *(args[3] as *mut usize) = DESC_SIZE; }
+    if args[4] != 0 { *(args[4] as *mut u32) = 1; }
+    if buffer.is_null() || *size_ptr < DESC_SIZE {
+        *size_ptr = DESC_SIZE;
+        return EFI_BUFFER_TOO_SMALL;
+    }
+    core::ptr::copy_nonoverlapping(MAP_PHYS as *const u8, buffer, DESC_SIZE);
+    *size_ptr = DESC_SIZE;
+    0
+}
+
+/// AllocatePages for the original ARM64 EFI stub. The x86 firmware allocator
+/// cannot serve the guest RAM window; serve it from a bounded guest-RAM arena
+/// while honouring the stub's fixed-address kernel reservation.
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+unsafe fn allocate_pages_for_stub(args: &[u64; 8]) -> u64 {
+    const START: u64 = 0x6000_0000;
+    const END: u64 = 0x6e00_0000;
+    const OUT_OF_RESOURCES: u64 = 0x8000_0000_0000_0009;
+    let ty = args[0];
+    let pages = args[2];
+    let out = args[3] as *mut u64;
+    let result = if out.is_null() {
+        EFI_INVALID_PARAMETER
+    } else if pages == 0 {
+        // The zboot stub probes its preferred load address with a zero-page
+        // AllocateAddress before decompressing; EDK II accepts the probe.
+        let addr = *out;
+        if ty == 2 && addr >= 0x4000_0000 && addr < 0x6f00_0000 { 0 } else { EFI_INVALID_PARAMETER }
+    } else {
+        let bytes = pages.wrapping_mul(4096);
+        let mut base = STUB_ALLOC_NEXT.load(Ordering::Relaxed);
+        let status = match ty {
+            1 => {
+                let max = *out;
+                if max < START || base.wrapping_add(bytes) > max.wrapping_add(1) {
+                    OUT_OF_RESOURCES
+                } else { 0 }
+            }
+            2 => {
+                base = *out;
+                if base < 0x4000_0000 || base.wrapping_add(bytes) > END {
+                    OUT_OF_RESOURCES
+                } else { 0 }
+            }
+            _ => if base.wrapping_add(bytes) > END { OUT_OF_RESOURCES } else { 0 },
+        };
+        if status == 0 {
+            core::ptr::write_bytes(base as *mut u8, 0, bytes as usize);
+            if base >= START { STUB_ALLOC_NEXT.store(base.wrapping_add(bytes), Ordering::Relaxed); }
+            *out = base;
+        }
+        status
+    };
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n < 32 || result != 0 {
+        slog(b"GPAGES type="); slog_u64(ty);
+        slog(b" pages="); slog_u64(pages);
+        slog(b" ret=0x"); slog_u64(result);
+        if result == 0 { slog(b" base=0x"); slog_u64(*out); }
+        if result != 0 { slog(b" EXHAUSTED count="); slog_u64(n as u64); }
+        slog(b"\n");
+    }
+    result
+}
+
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+/// ExitBootServices hook. For the original vmlinuz-virt EFI stub, return to
+/// the stub so it can jump to the decompressed kernel. Only the legacy raw
+/// Image handoff redirects to boot_from_loaded_kernel.
+unsafe fn exit_boot_services(tables: &mut GuestTables, args: &[u64; 8]) -> u64 {
     CHAIN_ACTIVE.store(0, Ordering::Relaxed);
+    if stub_active() {
+        clear_stub_active();
+        slog(b"STUB ExitBootServices: forwarding to firmware\n");
+        let f = tables.native[EXIT_BOOT_SERVICES_SLOT - 1];
+        if f == 0 { return EFI_UNSUPPORTED; }
+        return call_native_uefi(f, args);
+    }
     log(b"LINUX chain: ExitBootServices hook\r\n");
     slog(b"CHAIN ExitBootServices hook\n");
     let (dtb, initrd) = match staged_linux_files() {
@@ -1712,6 +1893,12 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
     // Never hand our post-handoff page tables to firmware's memory-map
     // walker, and never forward event bookkeeping that can dereference a
     // synthetic handle as a host pointer.
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+    if stub_active() {
+        if slot == GET_MEMORY_MAP_SLOT { return get_memory_map_for_stub(args); }
+        if slot == ALLOCATE_PAGES_SLOT { return allocate_pages_for_stub(args); }
+        if slot == FREE_PAGES_SLOT { return 0; }
+    }
     if slot == 5 || slot == 9 || slot == 12 {
         slog(b"NATIVE-GUARD synthetic slot=");
         slog_u64(slot as u64);
@@ -1861,7 +2048,7 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
     if slot == EXIT_BOOT_SERVICES_SLOT && CHAIN_ACTIVE.load(Ordering::Relaxed) != 0 {
         // Only a staged Linux chain may redirect ExitBootServices; otherwise
         // let the firmware exit normally.
-        return exit_boot_services(tables);
+        return exit_boot_services(tables, args);
     }
     if let Some(ret) = fake_handle_protocol(tables, slot, args) { return ret; }
     if tables.close_slots[slot - 1] { return 0; } // EFI_SUCCESS, no native Close

@@ -1085,6 +1085,11 @@ fn be64(bytes: &[u8], offset: usize) -> Result<u64, LinuxError> {
 /// Apply all DTB fixups needed by the guest before it sees the blob.
 /// Build a guest-visible ARM64 UEFI system table in RAM. Every pointer is a
 /// guest physical address; function pointers are SVC thunks into our layer.
+/// Install the synthetic EDK II system table for the original EFI stub path.
+/// The stub writes the corresponding linux,uefi-* DTB properties itself.
+#[cfg(target_os = "uefi")]
+pub fn install_efi_tables_for_stub() { install_efi_tables(GUEST_BASE, MIN_RAM); }
+
 #[cfg(target_os = "uefi")]
 fn install_efi_tables(ram_base: u64, ram_size: usize) -> (u64, u64, u32, u32, u32) {
     const BASE: u64 = 0x6f00_0000;
@@ -1099,11 +1104,16 @@ fn install_efi_tables(ram_base: u64, ram_size: usize) -> (u64, u64, u32, u32, u3
         for (i, c) in vendor.iter().enumerate() {
             core::ptr::write_volatile((VENDOR + i as u64 * 2) as *mut u16, *c);
         }
-        // 44 BootServices SVC thunks; guest slots map into thunks::svc_dispatch.
+        // EFI_BOOT_SERVICES has a 24-byte table header; function slot 1 lives
+        // at offset 24. Placing thunks at offset 0 landed three slots early.
+        core::ptr::write_volatile(THUNKS as *mut u64, crate::thunks::BOOT_SERVICES_SIGNATURE);
+        core::ptr::write_volatile((THUNKS + 8) as *mut u32, 0x0002_0070);
+        core::ptr::write_volatile((THUNKS + 12) as *mut u32, 24 + 44 * 8);
         for slot in 1..=44usize {
             let bytes = crate::thunks::thunk_bytes(slot);
             for (i, b) in bytes.iter().enumerate() {
-                core::ptr::write_volatile((THUNKS + (slot as u64 - 1) * 8 + i as u64) as *mut u8, *b);
+                let off = 24 + (slot as u64 - 1) * 8 + i as u64;
+                core::ptr::write_volatile((THUNKS + off) as *mut u8, *b);
             }
         }
         // ACPI/SMBIOS config tables written into guest RAM.
