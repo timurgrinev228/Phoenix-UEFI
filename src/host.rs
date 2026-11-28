@@ -309,6 +309,60 @@ static PTCACHE_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "linux-boot")]
 static PTCACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// Supply one zeroed page for a guest early page-table allocator call.
+/// Uses the 4096-slot stable cache keyed by shift and caller stack words.
+#[cfg(feature = "linux-boot")]
+pub fn supply_pgtable_page(host: &mut UefiHost, guest: &GuestState) -> Option<u64> {
+    use stela_engine::machine::Host as _;
+    let alias = 0xffff_8000_0000_0000u64
+        .wrapping_add(LINUX_RAM_BASE.load(Ordering::Relaxed) as u64);
+    let mut sw = |off: u64| -> u64 {
+        let mut w = [0u8; 8];
+        let p = guest.sp.wrapping_add(off).wrapping_sub(alias);
+        if host.read_ram(p, &mut w) { u64::from_le_bytes(w) } else { 0 }
+    };
+    let mut key = (guest.x[0] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ sw(24).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ sw(32).wrapping_mul(0x85eb_ca6b)
+        ^ sw(40).wrapping_mul(0xc2b2_ae35)
+        ^ sw(48);
+    if key == 0 { key = 1; }
+    let slot = (key as usize).wrapping_mul(0x9e37_79b9_7f4a_7c15) & (PTCACHE_SLOTS - 1);
+    for probe in 0..PTCACHE_SLOTS {
+        let s = (slot + probe) & (PTCACHE_SLOTS - 1);
+        let k = PTCACHE_KEYS[s].load(Ordering::Relaxed);
+        if k == key {
+            PTCACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return Some(PTCACHE_PHYS[s].load(Ordering::Relaxed));
+        }
+        if k == 0 { break; }
+    }
+    let phys = pool_page()?;
+    let _ = host.write_ram(phys, &[0u8; 4096]);
+    let s = (slot + PTCACHE_MISSES.fetch_add(1, Ordering::Relaxed) as usize)
+        & (PTCACHE_SLOTS - 1);
+    PTCACHE_PHYS[s].store(phys, Ordering::Relaxed);
+    PTCACHE_KEYS[s].store(key, Ordering::Release);
+    Some(phys)
+}
+
+#[cfg(feature = "linux-boot")]
+pub fn pgtable_cache_hits() -> u64 { PTCACHE_HITS.load(Ordering::Relaxed) }
+
+/// Log the current pgtable allocator cache/cursor state.
+#[cfg(feature = "linux-boot")]
+pub fn log_pgtable_alloc(hit: bool, key: u64, phys: u64) {
+    let calls = PTCACHE_HITS.load(Ordering::Relaxed) + PTCACHE_MISSES.load(Ordering::Relaxed);
+    if calls <= 8 || calls % 4096 == 0 {
+        crate::thunks::slog(if hit { b"ALLOC-HOOK hit" } else { b"ALLOC-HOOK miss" });
+        crate::thunks::slog(b" fn=early_pgtable_alloc key=0x"); crate::thunks::slog_u64(key);
+        crate::thunks::slog(b" phys=0x"); crate::thunks::slog_u64(phys);
+        crate::thunks::slog(b" hits=0x"); crate::thunks::slog_u64(PTCACHE_HITS.load(Ordering::Relaxed));
+        crate::thunks::slog(b" cursor=0x"); crate::thunks::slog_u64(PGTABLE_POOL_CURSOR.load(Ordering::Relaxed) as u64);
+        crate::thunks::slog(b"\n");
+    }
+}
+
 /// Hand out the next never-before-used page from the reserved guest-RAM pool.
 #[cfg(feature = "linux-boot")]
 fn pool_page() -> Option<u64> {

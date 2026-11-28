@@ -133,6 +133,9 @@ pub(crate) fn sync_shadow_fixmap(host: &mut crate::host::UefiHost) {
 
 /// Value published in `CNTFRQ_EL0`. The DTB timer node is aligned to it.
 const CNTFRQ_HZ: u64 = 62_500_000;
+/// Original Alpine early_pgtable_alloc; breakpoint here supplies a page
+/// from the monotonic pool so memblock never runs dry.
+const PTALLOC_PC: u64 = 0xffff_8000_8144_2dbc;
 /// Boot arguments the emulated machine cannot boot without.
 const REQUIRED_BOOTARGS: &[&[u8]] = &[
     b"console=ttyAMA0,115200",
@@ -1623,7 +1626,12 @@ pub fn run_linux_image(
     // pgtable walk instead of losing the slice inside one long chain.
     machine.set_max_chain(32);
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
-    machine.set_breakpoints(&[SENTINEL_PC, ALT_RETURN_PC, 0xffff_8000_80bb_721c]);
+    machine.set_breakpoints(&[
+        SENTINEL_PC,
+        ALT_RETURN_PC,
+        0xffff_8000_80bb_721c,
+        PTALLOC_PC,
+    ]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
     machine.set_traces(&[0xffff_8000_813e_a19c]);
@@ -2386,6 +2394,21 @@ pub fn run_linux_image(
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         if let Stop::Breakpoint(pc) = stop {
+            if pc == PTALLOC_PC {
+                let hits = crate::host::pgtable_cache_hits();
+                let phys = match crate::host::supply_pgtable_page(&mut machine.host, &machine.cpu.state) {
+                    Some(p) => p,
+                    None => {
+                        crate::thunks::slog(b"ALLOC-HOOK pool exhausted\n");
+                        machine.cpu.pc = machine.cpu.state.x[30];
+                        continue;
+                    }
+                };
+                machine.cpu.state.x[0] = phys;
+                machine.cpu.pc = machine.cpu.state.x[30];
+                crate::host::log_pgtable_alloc(hits != crate::host::pgtable_cache_hits(), 0, phys);
+                continue;
+            }
             if pc == ALT_RETURN_PC {
                 use stela_engine::machine::Host as _;
                 crate::thunks::slog(b"ALT-DONE pc=");
