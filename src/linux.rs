@@ -58,7 +58,7 @@ pub fn pgtable_hook_base() -> u64 {
 /// `UefiHost` methods; inherent methods of the same name take precedence, so
 /// agent 1's `ShadowMmu` API replaces the fallback without touching this file.
 #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
-trait ShadowMmuBridge {
+pub(crate) trait ShadowMmuBridge {
     fn flush_pending(&mut self);
     fn sync_from_guest_pte(&mut self, guest_va: u64, guest_pte_word: u64);
 }
@@ -90,7 +90,7 @@ impl ShadowMmuBridge for crate::host::UefiHost {
 /// `GUEST_BASE + 0x017f_f000`, i.e. the linear alias `BM_PTE_VA` minus
 /// `HIGH_VA` and the RAM base.
 #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
-const SHADOW_BM_PTE_PHYS: u64 = 0x4174_f000;
+const SHADOW_BM_PTE_PHYS: u64 = 0x417f_f000;
 /// `FIX_FDT` in this kernel; fixes the 2 MiB block base for the PTE slots.
 #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
 const SHADOW_FIX_FDT_VA: u64 = 0xffff_ffff_ff5f_e000;
@@ -106,7 +106,7 @@ static SHADOW_FIXMAP_SEEN: [core::sync::atomic::AtomicU64; SHADOW_FIXMAP_SLOTS] 
 /// bounded 4 KiB guest page; only words that differ from the last staged
 /// value are forwarded. Called before `machine.run`, never from a callback.
 #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
-fn sync_shadow_fixmap(host: &mut crate::host::UefiHost) {
+pub(crate) fn sync_shadow_fixmap(host: &mut crate::host::UefiHost) {
     use stela_engine::machine::Host as _;
     let block_base = SHADOW_FIX_FDT_VA & !0x001f_ffffu64;
     for index in 0..SHADOW_FIXMAP_SLOTS {
@@ -139,6 +139,7 @@ const REQUIRED_BOOTARGS: &[&[u8]] = &[
     b"loglevel=4",
     b"nosmp",
     b"kpti=off",
+    b"mitigations=off",
     // The native kernel defaults to CONFIG_RODATA_FULL_DEFAULT_ENABLED, so
     // it maps the whole 1 GiB linear window at 4 KiB granularity. That is
     // ~262k PTE writes, which our translator needs minutes to execute.
@@ -215,7 +216,7 @@ pub fn load_linux_image_detailed(
 
     // The rebuilt kernel memsets a ~9 MiB region starting near 0x4174a000
     // during early paging_init; keep the DTB above that range.
-    let dtb_offset = 0x0280_0000usize;
+    let dtb_offset = align_up(image_size as usize, PLACEMENT_ALIGN);
     let initrd_offset = align_up(
         dtb_offset.saturating_add(dtb.len()).saturating_add(4096),
         PLACEMENT_ALIGN,
@@ -261,7 +262,7 @@ pub fn load_linux_image_detailed(
     // Keep the BRK hook's page-table pool out of memblock's free list.
     let hook_pool = base.wrapping_add(PGTABLE_HOOK_POOL_OFFSET);
     let mut reserves = alloc::vec![
-        (hook_pool, 131_072u64 * 4096),
+        (hook_pool, 16 * 4096),
         (dtb_addr, patched.len() as u64),
         (0x6f00_0000, 0x10_0000),
     ];
@@ -327,6 +328,10 @@ fn parse_image(bytes: &[u8]) -> Result<(u64, u64), LinuxError> {
         if bytes[0] == 0x7f && &bytes[1..4] == b"ELF" { return Err(LinuxError::ElfImage); }
         return Err(LinuxError::BadImageMagic);
     }
+    #[cfg(target_os = "uefi")]
+    // Original vmlinuz-virt primary_entry file offset (pre-rebuild layout).
+    let text_offset = 0x0142_70a0u64;
+    #[cfg(not(target_os = "uefi"))]
     let text_offset = pe_text_offset(bytes).unwrap_or(le64(bytes, 0x08)?);
     let header_size = le64(bytes, 0x10)?;
     if text_offset >= bytes.len() as u64 {
@@ -1126,7 +1131,8 @@ fn install_efi_tables(ram_base: u64, ram_size: usize) -> (u64, u64, u32, u32, u3
         core::ptr::write_volatile(d.add(32) as *mut u64, 0);
         let st = BASE as *mut u8;
         core::ptr::write_volatile(st as *mut u64, 0x5453_5953_2049_4249); // "IBI SYST"
-        core::ptr::write_volatile(st.add(8) as *mut u32, 0x0002_0070); // 2.70
+        // Kernel formats (u16)revision in decimal: 0x46 = 70 -> "v2.7".
+        core::ptr::write_volatile(st.add(8) as *mut u32, 0x0002_0046);
         core::ptr::write_volatile(st.add(12) as *mut u32, 112);
         core::ptr::write_volatile(st.add(16) as *mut u32, 0); // CRC unchecked
         core::ptr::write_volatile(st.add(24) as *mut u64, VENDOR);
@@ -1391,7 +1397,7 @@ pub fn run_linux_image(
     cpu.registers.set(Register::CNTHCTL_EL2, 0, 0b11);
     cpu.registers.set(Register::HCR_EL2, 0, 0);
     cpu.registers.set(Register::MPIDR_EL1, 0, 0);
-    cpu.registers.set(Register::VBAR_EL1, 0, 0xffff_8000_8001_0800);
+    cpu.registers.set(Register::VBAR_EL1, 0, 0xffff_8000_80c5_7000);
 
     if !crate::host::linux_mmu_ready()
         && !unsafe { crate::host::install_linux_mmu(con, boot.ram_base, boot.ram_size, boot.dtb) }
@@ -1411,6 +1417,22 @@ pub fn run_linux_image(
     let host = crate::host::UefiHost::new(code_base, code_bytes, tsc_hz);
     let devices = crate::host::LinuxDevices::new();
     let mut machine = Machine::new(cpu, host, devices, profile, target);
+    #[cfg(target_os = "uefi")]
+    {
+        use stela_engine::machine::Host as _;
+        // The original kernel computes rodata_full/kfence flags before it
+        // parses /chosen/bootargs. rodata=off/nokfence are in the DTB, so
+        // clear the two early globals here to avoid page-granular mapping.
+        const ALIAS: u64 = 0xffff_8000_4000_0000;
+        let mut fixed = 0u64;
+        for va in [0xffff_8000_80fb_3000u64, 0xffff_8000_80fa_c000u64] {
+            let phys = va.wrapping_sub(ALIAS);
+            if machine.host.write_ram(phys, &[0u8; 1]) { fixed += 1; }
+        }
+        crate::thunks::slog(b"MAPFLAGS-FIX writes=");
+        crate::thunks::slog_u64(fixed);
+        crate::thunks::slog(b"\n");
+    }
     let cpu_ptr: *const Cpu = &machine.cpu;
     machine.host.cpu = cpu_ptr;
     // The profile leaves DCZID_EL0 at zero, so the kernel's clear_page() zeroes
@@ -1439,7 +1461,9 @@ pub fn run_linux_image(
     // The kernel's memblock allocator is authoritative and needs no shim.
     // Legacy in-memory patches target the old kernel layout. The rebuilt
     // Image has rodata/KFENCE/KPTI disabled and needs none of them.
-    if false {
+    // Original-kernel in-memory handoff shim (the staged ESP file is never
+    // touched). Reused from the pre-rebuild layout for vmlinuz-virt.
+    {
     // In-memory handoff shim (the staged ESP file is never touched). The
     // kernel's `pgattr_change_is_safe()` BUG in `__create_pgd_mapping_locked`
     // fires on PTEs the emulated fixmap alias reports stale. Replace that one
@@ -1447,7 +1471,7 @@ pub fn run_linux_image(
     {
         use stela_engine::machine::Host as _;
         const BUG_VA: u64 = 0xffff_8000_8003_b65c;
-        const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_813d_40a0;
+        const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_8142_70a0;
         const PRIMARY_ENTRY_FILE_OFF: u64 = 0x0142_70a0;
         let patch_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(BUG_VA));
         let expected = PRIMARY_ENTRY_FILE_OFF.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(BUG_VA));
@@ -2152,8 +2176,8 @@ pub fn run_linux_image(
             // physical address is boot.entry + (symbol_va - primary_entry_va).
             // Nothing here guesses a log_buf address; both offsets come from
             // the symbol table of this exact 6.12.115-0-virt build.
-            const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_813d_40a0;
-            const PRINTK_LOG_BUF_VA: u64 = 0xffff_8000_817c_a040;
+            const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_8142_70a0;
+            const PRINTK_LOG_BUF_VA: u64 = 0xffff_8000_8187_a000;
             const PRINTK_LOG_BUF_LEN: usize = 0x2_0000;
             static DUMPED_LOG_BUF: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
@@ -2702,7 +2726,7 @@ mod tests {
         let initrd = [0x5au8; 32];
         let boot = load_linux_image(&image, &dtb, Some(&initrd)).unwrap();
         assert_eq!(boot.entry, boot.ram_base);
-        assert_eq!(boot.dtb, boot.ram_base + 0x0280_0000);
+        assert_eq!(boot.dtb, boot.ram_base + align_up(image.len(), PLACEMENT_ALIGN) as u64);
         assert_eq!(boot.initramfs.unwrap().1, initrd.len());
         assert!(boot.ram_size >= MIN_RAM);
     }
@@ -2938,7 +2962,7 @@ mod tests {
         let scan = scan_fdt(&patched, &info).unwrap();
         // The input ends in a space, so adding the three missing required
         // arguments leaves a double separator before them.
-        let expected = b"console=ttyAMA0,115200 loglevel=4 nosmp  kpti=off rodata=off efi=noruntime earlycon=pl011,0x9000000\0";
+        let expected = b"console=ttyAMA0,115200 loglevel=4 nosmp  kpti=off mitigations=off rodata=off efi=noruntime earlycon=pl011,0x9000000\0";
         assert_eq!(
             prop_value(&patched, find_prop(&scan, b"/chosen", b"bootargs").unwrap()),
             expected

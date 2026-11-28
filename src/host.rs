@@ -1336,6 +1336,15 @@ impl Host for UefiHost {
     fn discard_code(&mut self) {}
 
     unsafe fn execute(&mut self, code: NativeCode, guest: &mut GuestState) -> NativeExit {
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        {
+            use crate::linux::ShadowMmuBridge as _;
+            // early_memremap() writes a guest fixmap PTE and reads through it
+            // in the same run slice. Stage and commit guest PTE changes before
+            // each native block so the kernel sees the real backing frame.
+            crate::linux::sync_shadow_fixmap(self);
+            self.flush_pending();
+        }
         #[cfg(feature = "linux-boot")]
         if crate::host::linux_mmu_ready() && !self.cpu.is_null() {
             use stela_compiler::block::ExitKind;
@@ -1447,7 +1456,9 @@ impl Host for UefiHost {
                     kind: ExitKind::Return as u64,
                 };
             }
-            if (0xffff_8000_80bb_721c..0xffff_8000_80bb_7290).contains(&pc) {
+            if (0xffff_8000_80bb_721c..0xffff_8000_80bb_7290).contains(&pc)
+                || (0xffff_8000_80bf_5340..0xffff_8000_80bf_5390).contains(&pc)
+            {
                 let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
                 if let Some(phys) = self.clear_page_phys(guest.x[0])
                     .filter(|&p| p >= base && p.wrapping_sub(base) < 0x3000_0000)
