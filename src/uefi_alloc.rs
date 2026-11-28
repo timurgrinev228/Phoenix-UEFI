@@ -179,6 +179,15 @@ unsafe impl GlobalAlloc for UefiAlloc {
     }
 }
 
+pub fn post_ebs_state() -> (u64, u64, u64, u64) {
+    (
+        POST_EBS_ACTIVE.load(Ordering::Relaxed) as u64,
+        POST_EBS_BASE.load(Ordering::Relaxed) as u64,
+        POST_EBS_CURSOR.load(Ordering::Relaxed) as u64,
+        POST_EBS_END.load(Ordering::Relaxed) as u64,
+    )
+}
+
 #[cfg(target_os = "uefi")]
 #[global_allocator]
 pub static ALLOCATOR: UefiAlloc = UefiAlloc;
