@@ -3,7 +3,7 @@
 
 use crate::clock::rdtsc;
 use crate::efi::Con;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use stela_compiler::x86_64::flag_word;
 use stela_compiler::GuestState;
 use stela_engine::machine::engine::{CodeWindow, Event, HostClock};
@@ -281,6 +281,9 @@ const HIGH_VA: u64 = 0xffff_8000_0000_0000;
 pub fn linux_ram_base() -> u64 {
     LINUX_RAM_BASE.load(Ordering::Relaxed) as u64
 }
+
+#[cfg(feature = "linux-boot")]
+static FIX_DTB_PHYS: AtomicU64 = AtomicU64::new(0);
 
 fn linux_linear_phys(va: u64) -> Option<u64> {
     let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
@@ -752,6 +755,7 @@ pub unsafe fn install_linux_mmu(
 
     let va_offset = HIGH_VA.wrapping_add(ram_base);
     LINUX_RAM_BASE.store(ram_base as usize, Ordering::Relaxed);
+    FIX_DTB_PHYS.store(dtb_phys, Ordering::Relaxed);
     let va_ram = va_offset.wrapping_add(ram_base);
     let va_gic = va_offset.wrapping_add(0x0800_0000);
     let va_uart = va_offset.wrapping_add(0x0900_0000);
@@ -1938,6 +1942,39 @@ impl Host for UefiHost {
                 let clean = self.read_ram(page, &mut check)
                     && check.iter().all(|&byte| byte == 0);
                 cpu.state.x[0] = page;
+                // The rebuilt kernel writes bm_pte[510] and reads through
+                // the FDT fixmap inside one native block. Publish that one
+                // slot now, while the guest is stopped in the exception
+                // handler; no general in-slice invlpg is needed.
+                if matches!(
+                    *return_address,
+                    0xffff_8000_8003_9ba8
+                        | 0xffff_8000_8003_9bb4
+                        | 0xffff_8000_8003_9bb8
+                ) {
+                    let fdt_va = 0xffff_ffff_ff5f_e000u64;
+                    let dt = FIX_DTB_PHYS.load(Ordering::Relaxed);
+                    let slot = ((fdt_va >> 12) & 0x1ff) * 8;
+                    let pte: u64 = (dt & 0x0000_ffff_ffff_f000) | 0x703;
+                    let bm = 0x4174_f000u64.wrapping_add(slot);
+                    let ok = self.write_ram(bm, &pte.to_le_bytes());
+                    if let Some(mmu) = shadow_mmu() {
+                        mmu.sync_from_guest_pte(fdt_va, pte);
+                    }
+                    unsafe {
+                        core::arch::asm!("invlpg [{}]", in(reg) fdt_va, options(nostack));
+                    }
+                    static FDT_SYNC: AtomicUsize = AtomicUsize::new(0);
+                    if FDT_SYNC.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::thunks::slog(b"FDT-SYNC bm=0x");
+                        crate::thunks::slog_u64(bm);
+                        crate::thunks::slog(b" pte=0x");
+                        crate::thunks::slog_u64(pte);
+                        crate::thunks::slog(b" ok=");
+                        crate::thunks::slog_u64(ok as u64);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
                 self.log_pool_stage1(cpu, page);
                 self.discover_fixmap(cpu);
                 self.sync_fixmap();
