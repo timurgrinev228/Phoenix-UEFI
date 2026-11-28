@@ -1806,6 +1806,30 @@ impl Host for UefiHost {
                 crate::thunks::slog(b"\n");
             }
         }
+        #[cfg(feature = "linux-boot")]
+        {
+            let start = code.0 as u64;
+            let end = start.wrapping_add(self.code_bytes as u64);
+            const FAULT_NATIVE: u64 = 0x0000_7000_2ab5;
+            if start <= FAULT_NATIVE && end > FAULT_NATIVE {
+                static BM: AtomicUsize = AtomicUsize::new(0);
+                if false && BM.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::thunks::slog(b"BLKMAP native=0x");
+                    crate::thunks::slog_u64(start);
+                    crate::thunks::slog(b" end=0x");
+                    crate::thunks::slog_u64(end);
+                    crate::thunks::slog(b" guest=0x");
+                    crate::thunks::slog_u64(if self.cpu.is_null() { 0 } else { unsafe { (*self.cpu).pc } });
+                    crate::thunks::slog(b" x0=0x");
+                    crate::thunks::slog_u64(guest.x[0]);
+                    crate::thunks::slog(b" x1=0x");
+                    crate::thunks::slog_u64(guest.x[1]);
+                    crate::thunks::slog(b" x2=0x");
+                    crate::thunks::slog_u64(guest.x[2]);
+                    crate::thunks::slog(b"\n");
+                }
+            }
+        }
         let exit = unsafe { uefi_enter_block(guest, code.0) };
         NativeExit::Exit { next_pc: exit.next_pc, kind: exit.kind }
     }
@@ -1867,6 +1891,11 @@ impl Host for UefiHost {
                         | 0xffff_8000_8003_9ba8
                         | 0xffff_8000_8003_9bb4
                         | 0xffff_8000_8003_9bb8
+                        | 0xffff_8000_8003_9bbc
+                        | 0xffff_8000_8003_9bb0
+                        | 0xffff_8000_8003_9b58
+                        | 0xffff_8000_8003_9b5c
+                        | 0xffff_8000_8003_9b60
                 )
                 && !self.cpu.is_null()
             {
@@ -1949,6 +1978,11 @@ impl Host for UefiHost {
                     0xffff_8000_8003_9ba8 => 0xffff_8000_8003_98e4, // PMD level
                     0xffff_8000_8003_9bb4 => 0xffff_8000_8003_9690, // PUD level
                     0xffff_8000_8003_9bb8 => 0xffff_8000_8003_97d8, // PTE level
+                    0xffff_8000_8003_9bbc => 0xffff_8000_8003_9bc0, // bad table
+                    0xffff_8000_8003_9bb0 => 0xffff_8000_8003_9bc0, // bad table
+                    0xffff_8000_8003_9b58 => 0xffff_8000_8003_965c, // PUD level
+                    0xffff_8000_8003_9b5c => 0xffff_8000_8003_97a4, // PMD level
+                    0xffff_8000_8003_9b60 => 0xffff_8000_8003_9a48, // bad PTE
                     _ => 0xffff_8000_8003_b42c,
                 };
                 let base = crate::linux::pgtable_hook_base();
@@ -1970,6 +2004,8 @@ impl Host for UefiHost {
                         0xffff_8000_8003_9ba8
                             | 0xffff_8000_8003_9bb4
                             | 0xffff_8000_8003_9bb8
+                        | 0xffff_8000_8003_9bbc
+                        | 0xffff_8000_8003_9bb0
                     ) && REG_LOG.fetch_add(1, Ordering::Relaxed) < 4
                     {
                         crate::thunks::slog(b"BRK-REGS pc=0x");
@@ -1999,6 +2035,8 @@ impl Host for UefiHost {
                     0xffff_8000_8003_9ba8
                         | 0xffff_8000_8003_9bb4
                         | 0xffff_8000_8003_9bb8
+                        | 0xffff_8000_8003_9bbc
+                        | 0xffff_8000_8003_9bb0
                 ) {
                     let fdt_va = 0xffff_ffff_ff5f_e000u64;
                     let dt = FIX_DTB_PHYS.load(Ordering::Relaxed);
@@ -2298,10 +2336,14 @@ static mut IDT: [u64; 512] = [0; 512];
 static mut OLD_IDT: Idtr = Idtr { limit: 0, base: 0 };
 
 unsafe fn set_gate(index: usize, handler: u64) {
+    set_gate_cs(index, handler, 0x38);
+}
+
+unsafe fn set_gate_cs(index: usize, handler: u64, cs: u64) {
     let lo = (handler & 0xffff) as u64;
     let mid = ((handler >> 16) & 0xffff) as u64;
     let hi = (handler >> 32) as u64;
-    IDT[index * 2] = lo | (0x38u64 << 16) | (0x8Eu64 << 40) | (mid << 48);
+    IDT[index * 2] = lo | (cs << 16) | (0x8Eu64 << 40) | (mid << 48);
     IDT[index * 2 + 1] = hi;
 }
 
@@ -2424,8 +2466,84 @@ pf_put:
     loop pf_hex
     cli
     hlt
+.global phx_db_handler
+phx_db_handler:
+    push rax
+    push rcx
+    push rdx
+    push r9
+    mov rax, cr0
+    mov r9, rax
+    xor rax, rax
+    mov dr7, rax
+    mov dx, 0x3f8
+    mov al, 0x44
+    out dx, al
+    mov rax, [rsp+32]
+    mov rcx, 16
+db_rip_hex:
+    rol rax, 4
+    mov r9, rax
+    and r9, 0xf
+    add r9b, 0x30
+    cmp r9b, 0x39
+    jbe db_rip_put
+    add r9b, 7
+db_rip_put:
+    mov al, r9b
+    out dx, al
+    loop db_rip_hex
+    mov rax, dr6
+    mov rcx, 8
+db_dr6_hex:
+    rol rax, 4
+    mov r9, rax
+    and r9, 0xf
+    add r9b, 0x30
+    cmp r9b, 0x39
+    jbe db_dr6_put
+    add r9b, 7
+db_dr6_put:
+    mov al, r9b
+    out dx, al
+    loop db_dr6_hex
+    mov rax, 0x41800000
+    mov eax, [rax]
+    mov rcx, 8
+db_mem_hex:
+    rol rax, 4
+    mov r9, rax
+    and r9, 0xf
+    add r9b, 0x30
+    cmp r9b, 0x39
+    jbe db_mem_put
+    add r9b, 7
+db_mem_put:
+    mov al, r9b
+    out dx, al
+    loop db_mem_hex
+    mov al, 10
+    out dx, al
+    pop r9
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
 "#,
 );
+
+/// One-shot write watchpoint on the staged DTB. Leave the firmware IDT
+/// alone: its own #DB handler prints RIP/DR6 to serial for us.
+pub unsafe fn install_dtb_watch(addr: u64) {
+    core::arch::asm!("mov dr0, {}", in(reg) addr, options(nostack));
+    // Local write breakpoint, 4-byte length: L0=1, R/W0=01, LEN0=00.
+    core::arch::asm!("mov dr7, {}", in(reg) 0x10001u64, options(nostack));
+}
+
+pub unsafe fn clear_dtb_watch() {
+    core::arch::asm!("mov rax, 0", out("rax") _, options(nostack));
+    core::arch::asm!("xor rax, rax; mov dr7, rax", options(nostack));
+}
 
 pub unsafe fn install_fault_idt() {
     unsafe {
@@ -2450,6 +2568,7 @@ pub unsafe fn restore_idt() {
 extern "C" {
     fn phx_ud_handler();
     fn phx_pf_handler();
+    fn phx_db_handler();
 }
 
 // ---- diag feature: minimal, self-contained IDT around Machine::run --------
