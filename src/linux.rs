@@ -1445,6 +1445,14 @@ pub fn run_linux_image(
             && u32::from_le_bytes(pw) == 0x5280_0020;
         machine.discard_blocks();
         crate::thunks::slog(b"LOOP2-FIX ");
+        let l3_phys = 0xffff_8000_8003_a014u64.wrapping_sub(0xffff_8000_4000_0000u64);
+        ok &= machine.host.write_ram(l3_phys, &0x5400_0d69u32.to_le_bytes());
+        let mut l3w = [0u8; 4];
+        ok &= machine.host.read_ram(l3_phys, &mut l3w)
+            && u32::from_le_bytes(l3w) == 0x5400_0d69;
+        crate::thunks::slog(b"LOOP3-FIX ");
+        crate::thunks::slog_u64(ok as u64);
+        crate::thunks::slog(b"\n");
         crate::thunks::slog_u64(ok as u64);
         crate::thunks::slog(b"\n");
         crate::thunks::slog(b"NEW-BUG-NOP ");
