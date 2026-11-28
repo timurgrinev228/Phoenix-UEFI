@@ -1349,6 +1349,83 @@ impl Host for UefiHost {
         if crate::host::linux_mmu_ready() && !self.cpu.is_null() {
             use stela_compiler::block::ExitKind;
             let pc = (*self.cpu).pc;
+            // Original Alpine 6.12.115-0-virt early_pgtable_alloc. Supply a
+            // zeroed page directly instead of letting memblock run dry; the
+            // caller's LR is the proven return site (function +0x54 is the
+            // success path after bl memblock_phys_alloc_range).
+            #[cfg(target_os = "uefi")]
+            if (0xffff_8000_8144_2d00..0xffff_8000_8144_2e50).contains(&pc) {
+                static PG: AtomicUsize = AtomicUsize::new(0);
+                if PG.fetch_add(1, Ordering::Relaxed) < 12 {
+                    crate::thunks::slog(b"PT-GUEST pc=0x"); crate::thunks::slog_u64(pc);
+                    crate::thunks::slog(b" nat=0x"); crate::thunks::slog_u64(code.0 as u64);
+                    crate::thunks::slog(b"\n");
+                }
+            }
+            #[cfg(target_os = "uefi")]
+            let at_entry = pc == 0xffff_8000_8144_2dbc;
+            #[cfg(target_os = "uefi")]
+            if at_entry || (0xffff_8000_8144_2dbc..0xffff_8000_8144_2e45).contains(&pc) {
+                let alias = 0xffff_8000_0000_0000u64
+                    .wrapping_add(LINUX_RAM_BASE.load(Ordering::Relaxed) as u64);
+                let mut sw = |off: u64| -> u64 {
+                    let mut w = [0u8; 8];
+                    let p = guest.sp.wrapping_add(off).wrapping_sub(alias);
+                    if self.read_ram(p, &mut w) { u64::from_le_bytes(w) } else { 0 }
+                };
+                let mut key = (guest.x[0] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ sw(24).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ sw(32).wrapping_mul(0x85eb_ca6b)
+                    ^ sw(40).wrapping_mul(0xc2b2_ae35)
+                    ^ sw(48);
+                if key == 0 { key = 1; }
+                let slot = (key as usize).wrapping_mul(0x9e37_79b9_7f4a_7c15) & (PTCACHE_SLOTS - 1);
+                let mut phys = 0u64;
+                let mut hit = false;
+                for probe in 0..PTCACHE_SLOTS {
+                    let s = (slot + probe) & (PTCACHE_SLOTS - 1);
+                    let k = PTCACHE_KEYS[s].load(Ordering::Relaxed);
+                    if k == key {
+                        phys = PTCACHE_PHYS[s].load(Ordering::Relaxed);
+                        hit = true;
+                        break;
+                    }
+                    if k == 0 { break; }
+                }
+                if hit {
+                    PTCACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    phys = match pool_page() {
+                        Some(p) => p,
+                        None => {
+                            PGTABLE_POOL_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
+                            return NativeExit::Exit { next_pc: pc, kind: ExitKind::Return as u64 };
+                        }
+                    };
+                    let _ = self.write_ram(phys, &[0u8; 4096]);
+                    let s = (slot + PTCACHE_MISSES.fetch_add(1, Ordering::Relaxed) as usize)
+                        & (PTCACHE_SLOTS - 1);
+                    PTCACHE_PHYS[s].store(phys, Ordering::Relaxed);
+                    PTCACHE_KEYS[s].store(key, Ordering::Release);
+                }
+                guest.x[0] = phys;
+                let calls = PTCACHE_HITS.load(Ordering::Relaxed) + PTCACHE_MISSES.load(Ordering::Relaxed);
+                if calls % 4096 == 0 || calls < 8 {
+                    crate::thunks::slog(if hit { b"PTALLOC hit" } else { b"PTALLOC miss" });
+                    crate::thunks::slog(b" key=0x"); crate::thunks::slog_u64(key);
+                    crate::thunks::slog(b" phys=0x"); crate::thunks::slog_u64(phys);
+                    crate::thunks::slog(b" hits=0x"); crate::thunks::slog_u64(PTCACHE_HITS.load(Ordering::Relaxed));
+                    crate::thunks::slog(b" cursor=0x"); crate::thunks::slog_u64(PGTABLE_POOL_CURSOR.load(Ordering::Relaxed) as u64);
+                    crate::thunks::slog(b"\n");
+                }
+                return if at_entry {
+                    NativeExit::Exit { next_pc: guest.x[30], kind: ExitKind::Return as u64 }
+                } else {
+                    // Prologue already ran; continue on the success path so
+                    // the function epilogue restores the stack correctly.
+                    NativeExit::Exit { next_pc: 0xffff_8000_8144_2e10, kind: ExitKind::Direct as u64 }
+                };
+            }
             {
                 let start = code.0 as u64;
                 let end = start.wrapping_add(self.code_bytes as u64);
