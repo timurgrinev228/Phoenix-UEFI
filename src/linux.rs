@@ -90,7 +90,7 @@ impl ShadowMmuBridge for crate::host::UefiHost {
 /// `GUEST_BASE + 0x017f_f000`, i.e. the linear alias `BM_PTE_VA` minus
 /// `HIGH_VA` and the RAM base.
 #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
-const SHADOW_BM_PTE_PHYS: u64 = 0x417f_f000;
+const SHADOW_BM_PTE_PHYS: u64 = 0x4174_f000;
 /// `FIX_FDT` in this kernel; fixes the 2 MiB block base for the PTE slots.
 #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
 const SHADOW_FIX_FDT_VA: u64 = 0xffff_ffff_ff5f_e000;
@@ -304,7 +304,7 @@ fn parse_image(bytes: &[u8]) -> Result<(u64, u64), LinuxError> {
         return Err(LinuxError::BadImageMagic);
     }
     #[cfg(target_os = "uefi")]
-    let text_offset = 0x14270a0u64;
+    let text_offset = 0x13d40a0u64;
     #[cfg(not(target_os = "uefi"))]
     let text_offset = pe_text_offset(bytes).unwrap_or(le64(bytes, 0x08)?);
     let header_size = le64(bytes, 0x10)?;
@@ -1082,7 +1082,7 @@ const SENTINEL_PC: u64 = 0x0000_7FFF_FFFF_0000;
 /// rewritten its own text and issued `ic ivau`; every translated block fetched
 /// before the rewrite is stale and must be discarded.
 #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
-const ALT_RETURN_PC: u64 = 0xffff_8000_8143_b904;
+const ALT_RETURN_PC: u64 = 0xffff_8000_813e_54bc;
 #[cfg(target_os = "uefi")]
 const ICH_HCR_EL2: stela_engine::machine::registers::encodings::Encoding =
     stela_engine::machine::registers::encodings::Encoding::new(3, 4, 12, 11, 0);
@@ -1241,7 +1241,7 @@ pub fn run_linux_image(
     cpu.registers.set(Register::CNTHCTL_EL2, 0, 0b11);
     cpu.registers.set(Register::HCR_EL2, 0, 0);
     cpu.registers.set(Register::MPIDR_EL1, 0, 0);
-    cpu.registers.set(Register::VBAR_EL1, 0, 0xffff_8000_80c5_7000);
+    cpu.registers.set(Register::VBAR_EL1, 0, 0xffff_8000_8001_0800);
 
     if !crate::host::linux_mmu_ready()
         && !unsafe { crate::host::install_linux_mmu(con, boot.ram_base, boot.ram_size, boot.dtb) }
@@ -1287,6 +1287,9 @@ pub fn run_linux_image(
     // pool. Linux later handed those pages back to the buddy allocator, so
     // KPTI's temporary hierarchy observed stale PTEs and hit BUG_ON traps.
     // The kernel's memblock allocator is authoritative and needs no shim.
+    // Legacy in-memory patches target the old kernel layout. The rebuilt
+    // Image has rodata/KFENCE/KPTI disabled and needs none of them.
+    if false {
     // In-memory handoff shim (the staged ESP file is never touched). The
     // kernel's `pgattr_change_is_safe()` BUG in `__create_pgd_mapping_locked`
     // fires on PTEs the emulated fixmap alias reports stale. Replace that one
@@ -1294,7 +1297,7 @@ pub fn run_linux_image(
     {
         use stela_engine::machine::Host as _;
         const BUG_VA: u64 = 0xffff_8000_8003_b65c;
-        const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_8142_70a0;
+        const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_813d_40a0;
         const PRIMARY_ENTRY_FILE_OFF: u64 = 0x0142_70a0;
         let patch_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(BUG_VA));
         let expected = PRIMARY_ENTRY_FILE_OFF.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(BUG_VA));
@@ -1370,6 +1373,7 @@ pub fn run_linux_image(
         crate::thunks::slog_u64(f7_verify as u64);
         crate::thunks::slog(b"\n");
     }
+    }
     // Bound native chaining so the host regains control at the early
     // pgtable walk instead of losing the slice inside one long chain.
     machine.set_max_chain(32);
@@ -1377,7 +1381,7 @@ pub fn run_linux_image(
     machine.set_breakpoints(&[SENTINEL_PC, ALT_RETURN_PC]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
-    machine.set_traces(&[0xffff_8000_8144_2dbc, 0xffff_8000_8003_b950, 0xffff_8000_8003_b2a8]);
+    machine.set_traces(&[0xffff_8000_813e_a19c]);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     crate::host::reset_gpc_log();
@@ -1425,7 +1429,7 @@ pub fn run_linux_image(
         {
             use stela_engine::machine::Host as _;
             let pc = machine.cpu.pc;
-            if (0xffff_8000_80bf_5340..0xffff_8000_80bf_5390).contains(&pc) {
+            if (0xffff_8000_80bb_721c..0xffff_8000_80bb_7260).contains(&pc) {
                 if let Some(phys) = machine.host.clear_page_phys(machine.cpu.state.x[0]) {
                     machine.host.write_ram(phys, &[0u8; 4096]);
                     machine.cpu.pc = machine.cpu.state.x[30];
@@ -1885,8 +1889,8 @@ pub fn run_linux_image(
             // physical address is boot.entry + (symbol_va - primary_entry_va).
             // Nothing here guesses a log_buf address; both offsets come from
             // the symbol table of this exact 6.12.115-0-virt build.
-            const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_8142_70a0;
-            const PRINTK_LOG_BUF_VA: u64 = 0xffff_8000_8187_a000;
+            const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_813d_40a0;
+            const PRINTK_LOG_BUF_VA: u64 = 0xffff_8000_817c_a040;
             const PRINTK_LOG_BUF_LEN: usize = 0x2_0000;
             static DUMPED_LOG_BUF: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
