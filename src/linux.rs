@@ -1422,6 +1422,13 @@ pub fn run_linux_image(
         let mut cw = [0u8; 4];
         ok &= machine.host.read_ram(cmp_phys, &mut cw)
             && u32::from_le_bytes(cw) == 0x5400_0b89;
+        // The stale-PUD check at 0x39bac is entered only by `tbz w0,#1,0x39bac`
+        // at 0x395b4. NOP that branch so normal flow falls into 0x395b8.
+        let entry_phys = 0xffff_8000_8003_95b4u64.wrapping_sub(0xffff_8000_4000_0000u64);
+        ok &= machine.host.write_ram(entry_phys, &0xd503_201fu32.to_le_bytes());
+        let mut ew = [0u8; 4];
+        ok &= machine.host.read_ram(entry_phys, &mut ew)
+            && u32::from_le_bytes(ew) == 0xd503_201f;
         // Force pgattr_change_is_safe() to return 1 at the mmu.c:348 call
         // site instead of removing the BUG branch around it.
         let pgattr_phys = 0xffff_8000_8003_98acu64.wrapping_sub(0xffff_8000_4000_0000u64);
