@@ -1397,6 +1397,13 @@ pub fn run_linux_image(
             ok &= machine.host.read_ram(phys, &mut w)
                 && u32::from_le_bytes(w) == 0xd503_201f;
         }
+        // rebuilt paging_init: force flags=4 (NO_EXEC only) instead of the
+        // csel that may select 7 (NO_BLOCK|NO_CONT) at 0x813ea53c.
+        let flags_phys = 0xffff_8000_813e_a53cu64.wrapping_sub(0xffff_8000_4000_0000u64);
+        ok &= machine.host.write_ram(flags_phys, &0x5280_0080u32.to_le_bytes());
+        let mut fw = [0u8; 4];
+        ok &= machine.host.read_ram(flags_phys, &mut fw)
+            && u32::from_le_bytes(fw) == 0x5280_0080;
         machine.discard_blocks();
         crate::thunks::slog(b"NEW-BUG-NOP ");
         crate::thunks::slog_u64(ok as u64);
