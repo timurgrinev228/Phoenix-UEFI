@@ -1942,6 +1942,35 @@ impl Host for UefiHost {
                 let clean = self.read_ram(page, &mut check)
                     && check.iter().all(|&byte| byte == 0);
                 cpu.state.x[0] = page;
+                // Full guest state at the BRK for decoding the FDT fixmap VA
+                // the rebuilt kernel actually uses.
+                {
+                    static REG_LOG: AtomicUsize = AtomicUsize::new(0);
+                    if matches!(
+                        *return_address,
+                        0xffff_8000_8003_9ba8
+                            | 0xffff_8000_8003_9bb4
+                            | 0xffff_8000_8003_9bb8
+                    ) && REG_LOG.fetch_add(1, Ordering::Relaxed) < 4
+                    {
+                        crate::thunks::slog(b"BRK-REGS pc=0x");
+                        crate::thunks::slog_u64(*return_address);
+                        let word_phys = (*return_address).wrapping_sub(0xffff_8000_4000_0000u64);
+                        let mut wb = [0u8; 4];
+                        let w = if self.read_ram(word_phys, &mut wb) {
+                            u32::from_le_bytes(wb)
+                        } else { 0 };
+                        crate::thunks::slog(b" word=0x");
+                        crate::thunks::slog_u64(w as u64);
+                        for i in 0..31u64 {
+                            crate::thunks::slog(b" x");
+                            crate::thunks::slog_u64(i);
+                            crate::thunks::slog(b"=0x");
+                            crate::thunks::slog_u64(cpu.state.x[i as usize]);
+                        }
+                        crate::thunks::slog(b"\n");
+                    }
+                }
                 // The rebuilt kernel writes bm_pte[510] and reads through
                 // the FDT fixmap inside one native block. Publish that one
                 // slot now, while the guest is stopped in the exception
@@ -1961,9 +1990,32 @@ impl Host for UefiHost {
                     if let Some(mmu) = shadow_mmu() {
                         mmu.sync_from_guest_pte(fdt_va, pte);
                     }
+                    // Direct host-leaf fixup: walk our x86 CR3 and point the
+                    // FDT VA at the staged DTB right now, at the breakpoint.
+                    let cr3: u64;
+                    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)) };
+                    let mut table = cr3 & 0x000f_ffff_ffff_f000;
+                    for shift in [39u32, 30, 21, 12] {
+                        let addr = table.wrapping_add(((fdt_va >> shift) & 0x1ff) * 8);
+                        let mut wb = [0u8; 8];
+                        let leaf = if self.read_ram(addr, &mut wb) { u64::from_le_bytes(wb) } else { 0 };
+                        if shift == 12 {
+                            let wanted = host_pte_word(dt, 0);
+                            if leaf != wanted {
+                                self.write_ram(addr, &wanted.to_le_bytes());
+                            }
+                            break;
+                        }
+                        if leaf & 1 == 0 { break; }
+                        table = leaf & 0x000f_ffff_ffff_f000;
+                    }
                     unsafe {
                         core::arch::asm!("invlpg [{}]", in(reg) fdt_va, options(nostack));
                     }
+                    let m = unsafe { core::ptr::read_volatile(fdt_va as *const u32) };
+                    let sz = unsafe { core::ptr::read_volatile(fdt_va.wrapping_add(4) as *const u32) };
+                    let mut bw = [0u8; 8];
+                    let live = if self.read_ram(bm, &mut bw) { u64::from_le_bytes(bw) } else { 0 };
                     static FDT_SYNC: AtomicUsize = AtomicUsize::new(0);
                     if FDT_SYNC.fetch_add(1, Ordering::Relaxed) < 8 {
                         crate::thunks::slog(b"FDT-SYNC bm=0x");
@@ -1972,6 +2024,12 @@ impl Host for UefiHost {
                         crate::thunks::slog_u64(pte);
                         crate::thunks::slog(b" ok=");
                         crate::thunks::slog_u64(ok as u64);
+                        crate::thunks::slog(b" live=0x");
+                        crate::thunks::slog_u64(live);
+                        crate::thunks::slog(b" magic=0x");
+                        crate::thunks::slog_u64(m as u64);
+                        crate::thunks::slog(b" size=0x");
+                        crate::thunks::slog_u64(sz.swap_bytes() as u64);
                         crate::thunks::slog(b"\n");
                     }
                 }
