@@ -136,6 +136,9 @@ const CNTFRQ_HZ: u64 = 62_500_000;
 /// Original Alpine early_pgtable_alloc; breakpoint here supplies a page
 /// from the monotonic pool so memblock never runs dry.
 const PTALLOC_PC: u64 = 0xffff_8000_8144_2dbc;
+/// __pi_map_range: `add x23, x6, x7` — x6 is a raw ARM64 linear VA that the
+/// native block later dereferences as a host address.
+const PT_MAP_ADD_PC: u64 = 0xffff_8000_8143_de30;
 /// Boot arguments the emulated machine cannot boot without.
 const REQUIRED_BOOTARGS: &[&[u8]] = &[
     b"console=ttyAMA0,115200",
@@ -1631,6 +1634,7 @@ pub fn run_linux_image(
         ALT_RETURN_PC,
         0xffff_8000_80bb_721c,
         PTALLOC_PC,
+        PT_MAP_ADD_PC,
     ]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
@@ -2394,6 +2398,23 @@ pub fn run_linux_image(
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         if let Stop::Breakpoint(pc) = stop {
+            if pc == PT_MAP_ADD_PC {
+                let raw = machine.cpu.state.x[6];
+                if raw >= 0xffff_0000_0000_0000 && raw < 0xffff_8000_0000_0000 {
+                    let ram_base = crate::host::linux_ram_base();
+                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
+                    let alias = phys.wrapping_add(0xffff_8000_0000_0000).wrapping_add(ram_base);
+                    machine.cpu.state.x[23] = alias.wrapping_add(machine.cpu.state.x[7]);
+                    static V: AtomicUsize = AtomicUsize::new(0);
+                    if V.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::thunks::slog(b"VA-FIX x6=0x"); crate::thunks::slog_u64(raw);
+                        crate::thunks::slog(b" x23=0x"); crate::thunks::slog_u64(machine.cpu.state.x[23]);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+                machine.cpu.pc = pc + 4;
+                continue;
+            }
             if pc == PTALLOC_PC {
                 let hits = crate::host::pgtable_cache_hits();
                 let phys = match crate::host::supply_pgtable_page(&mut machine.host, &machine.cpu.state) {

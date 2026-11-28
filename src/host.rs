@@ -1390,6 +1390,11 @@ impl Host for UefiHost {
     fn discard_code(&mut self) {}
 
     unsafe fn execute(&mut self, code: NativeCode, guest: &mut GuestState) -> NativeExit {
+        #[cfg(feature = "linux-boot")]
+        if !self.cpu.is_null() {
+            let pc = (*self.cpu).pc;
+            core::ptr::write_volatile(0x6_0000usize as *mut u64, pc);
+        }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         {
             use crate::linux::ShadowMmuBridge as _;
@@ -1419,7 +1424,7 @@ impl Host for UefiHost {
             #[cfg(target_os = "uefi")]
             let at_entry = pc == 0xffff_8000_8144_2dbc;
             #[cfg(target_os = "uefi")]
-            if at_entry || (0xffff_8000_8144_2dbc..0xffff_8000_8144_2e45).contains(&pc) {
+            if at_entry || (0xffff_8000_8144_2dbc..0xffff_8000_8144_2e10).contains(&pc) {
                 let alias = 0xffff_8000_0000_0000u64
                     .wrapping_add(LINUX_RAM_BASE.load(Ordering::Relaxed) as u64);
                 let mut sw = |off: u64| -> u64 {
