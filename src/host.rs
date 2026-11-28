@@ -363,6 +363,43 @@ pub fn log_pgtable_alloc(hit: bool, key: u64, phys: u64) {
     }
 }
 
+/// Allocate zeroed pages from guest RAM that is NOT in the DTB memreserve
+/// list, so the kernel's own linear map covers them.
+#[cfg(feature = "linux-boot")]
+pub fn alloc_unreserved_pages(count: u64) -> Option<u64> {
+    static CUR: AtomicU64 = core::sync::atomic::AtomicU64::new(0x4310_0000);
+    const END: u64 = 0x4370_0000;
+    let base = CUR.fetch_add(count.wrapping_mul(4096), Ordering::Relaxed);
+    if base.wrapping_add(count.wrapping_mul(4096)) > END {
+        return None;
+    }
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, (count.wrapping_mul(4096)) as usize) };
+    Some(base)
+}
+
+/// Allocate `count` contiguous zeroed pages from the monotonic pool.
+#[cfg(feature = "linux-boot")]
+pub fn alloc_pool_pages(count: u64) -> Option<u64> {
+    use stela_engine::machine::Host as _;
+    let first = loop {
+        let n = PGTABLE_POOL_CURSOR.load(Ordering::Relaxed);
+        if n as u64 + count > PGTABLE_POOL_PAGES {
+            PGTABLE_POOL_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if PGTABLE_POOL_CURSOR
+            .compare_exchange_weak(n, n + count as usize, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            break n as u64;
+        }
+    };
+    let base = PGTABLE_POOL_BASE.wrapping_add(first.wrapping_mul(4096));
+    let bytes = (count.wrapping_mul(4096)) as usize;
+    unsafe { core::ptr::write_bytes(base as *mut u8, 0, bytes) };
+    Some(base)
+}
+
 /// Hand out the next never-before-used page from the reserved guest-RAM pool.
 #[cfg(feature = "linux-boot")]
 fn pool_page() -> Option<u64> {
@@ -1394,6 +1431,8 @@ impl Host for UefiHost {
         if !self.cpu.is_null() {
             let pc = (*self.cpu).pc;
             core::ptr::write_volatile(0x6_0000usize as *mut u64, pc);
+            core::ptr::write_volatile(0x6_0008usize as *mut u64, guest.x.as_ptr() as u64);
+            core::ptr::write_volatile(0x6_0010usize as *mut u64, core::ptr::addr_of!(guest.x[30]) as u64);
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         {

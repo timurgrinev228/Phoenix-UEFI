@@ -139,6 +139,15 @@ const PTALLOC_PC: u64 = 0xffff_8000_8144_2dbc;
 /// __pi_map_range: `add x23, x6, x7` — x6 is a raw ARM64 linear VA that the
 /// native block later dereferences as a host address.
 const PT_MAP_ADD_PC: u64 = 0xffff_8000_8143_de30;
+/// find_cpio_data: `mov x19, x21` — x21 holds the raw initrd linear VA that
+/// the native block dereferences via the host R14 slot.
+const FIND_CPIO_MOV_PC: u64 = 0xffff_8000_80bf_b0b8;
+/// early_init_dt_alloc_memory_arch: memblock_alloc for unflattening the DTB.
+const DTB_ALLOC_PC: u64 = 0xffff_8000_814d_2660;
+/// die_kernel_fault: `orr x22,x22,#0xffff000000000000` builds a raw linear VA
+/// that the following `ldr x22,[x22,...]` dereferences.
+const DIE_FAULT_ORR_PC: u64 = 0xffff_8000_80c2_d4a0;
+const DIE_FAULT_ORR2_PC: u64 = 0xffff_8000_80c2_d4d8;
 /// Boot arguments the emulated machine cannot boot without.
 const REQUIRED_BOOTARGS: &[&[u8]] = &[
     b"console=ttyAMA0,115200",
@@ -1635,6 +1644,10 @@ pub fn run_linux_image(
         0xffff_8000_80bb_721c,
         PTALLOC_PC,
         PT_MAP_ADD_PC,
+        FIND_CPIO_MOV_PC,
+        DTB_ALLOC_PC,
+        DIE_FAULT_ORR_PC,
+        DIE_FAULT_ORR2_PC,
     ]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
@@ -2398,6 +2411,64 @@ pub fn run_linux_image(
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         if let Stop::Breakpoint(pc) = stop {
+            if pc == DIE_FAULT_ORR_PC || pc == DIE_FAULT_ORR2_PC {
+                let raw = machine.cpu.state.x[22];
+                if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
+                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
+                    let alias = phys.wrapping_add(0xffff_8000_0000_0000)
+                        .wrapping_add(crate::host::linux_ram_base());
+                    machine.cpu.state.x[22] = alias;
+                    static V3: AtomicUsize = AtomicUsize::new(0);
+                    if V3.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::thunks::slog(b"VA-FIX3 die_fault pc=0x"); crate::thunks::slog_u64(pc);
+                        crate::thunks::slog(b" x22=0x"); crate::thunks::slog_u64(raw);
+                        crate::thunks::slog(b"->0x"); crate::thunks::slog_u64(alias);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+                machine.cpu.pc = pc + 4;
+                continue;
+            }
+            if pc == DTB_ALLOC_PC {
+                let size = machine.cpu.state.x[0];
+                let pages = size.div_ceil(4096);
+                let phys = match crate::host::alloc_unreserved_pages(pages) {
+                    Some(p) => p,
+                    None => {
+                        crate::thunks::slog(b"DTALLOC pool exhausted\n");
+                        machine.cpu.pc = machine.cpu.state.x[30];
+                        continue;
+                    }
+                };
+                let va = phys.wrapping_add(0xffff_8000_0000_0000)
+                    .wrapping_add(crate::host::linux_ram_base());
+                machine.cpu.state.x[0] = va;
+                machine.cpu.pc = machine.cpu.state.x[30];
+                crate::thunks::slog(b"DTALLOC pages=0x"); crate::thunks::slog_u64(pages);
+                crate::thunks::slog(b" phys=0x"); crate::thunks::slog_u64(phys);
+                crate::thunks::slog(b" va=0x"); crate::thunks::slog_u64(va);
+                crate::thunks::slog(b"\n");
+                continue;
+            }
+            if pc == FIND_CPIO_MOV_PC {
+                let raw = machine.cpu.state.x[21];
+                if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
+                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
+                    let alias = phys.wrapping_add(0xffff_8000_0000_0000)
+                        .wrapping_add(crate::host::linux_ram_base());
+                    machine.cpu.state.x[21] = alias;
+                    machine.cpu.state.x[19] = alias;
+                    static V2: AtomicUsize = AtomicUsize::new(0);
+                    if V2.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::thunks::slog(b"VA-FIX2 find_cpio x21=0x");
+                        crate::thunks::slog_u64(raw);
+                        crate::thunks::slog(b"->0x"); crate::thunks::slog_u64(alias);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+                machine.cpu.pc = pc + 4;
+                continue;
+            }
             if pc == PT_MAP_ADD_PC {
                 let raw = machine.cpu.state.x[6];
                 if raw >= 0xffff_0000_0000_0000 && raw < 0xffff_8000_0000_0000 {
