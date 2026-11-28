@@ -285,6 +285,12 @@ pub fn linux_ram_base() -> u64 {
 #[cfg(feature = "linux-boot")]
 static FIX_DTB_PHYS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "linux-boot")]
+static LINUX_PML4: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "linux-boot")]
+pub fn linux_pml4() -> u64 { LINUX_PML4.load(Ordering::Relaxed) }
+
 fn linux_linear_phys(va: u64) -> Option<u64> {
     let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
     let offset = HIGH_VA.wrapping_add(base);
@@ -866,6 +872,7 @@ pub unsafe fn install_linux_mmu(
     // CR3 is installed once here. Every later relocation change is mirrored
     // into the shadow tables and made visible by `flush_pending()` at a
     // run-loop boundary.
+    LINUX_PML4.store(pml4 as u64, Ordering::Relaxed);
     core::arch::asm!("mov cr3, {}", in(reg) pml4, options(nostack));
     // Verify the staged DTB is visible through the pre-seeded fixmap slot
     // before the guest scans it.

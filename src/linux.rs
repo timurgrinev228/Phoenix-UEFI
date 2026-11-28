@@ -1578,6 +1578,31 @@ pub fn run_linux_image(
                 core::sync::atomic::AtomicUsize::new(0);
             if ARENA_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 1024 == 0 {
                 use stela_engine::machine::Host as _;
+                static WALKDIAG: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if WALKDIAG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
+                    let va = 0xffff_ffff_ff42_fc78u64;
+                    let cr3: u64;
+                    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)) };
+                    let mut table = cr3 & 0x000f_ffff_ffff_f000;
+                    crate::thunks::slog(b"PFWALK cr3=0x");
+                    crate::thunks::slog_u64(cr3);
+                    crate::thunks::slog(b" linux=0x");
+                    crate::thunks::slog_u64(crate::host::linux_pml4());
+                    for shift in [39u32, 30, 21, 12] {
+                        let addr = table.wrapping_add(((va >> shift) & 0x1ff) * 8);
+                        let mut w = [0u8; 8];
+                        let q = if machine.host.read_ram(addr, &mut w) {
+                            u64::from_le_bytes(w)
+                        } else { 0 };
+                        crate::thunks::slog(b" q=0x");
+                        crate::thunks::slog_u64(q);
+                        if shift == 12 { break; }
+                        if q & 1 == 0 || q & 0x80 != 0 { break; }
+                        table = q & 0x000f_ffff_ffff_f000;
+                    }
+                    crate::thunks::slog(b"\n");
+                }
                 static FLAG_LOG: core::sync::atomic::AtomicUsize =
                     core::sync::atomic::AtomicUsize::new(0);
                 if FLAG_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
