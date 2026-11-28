@@ -1326,6 +1326,15 @@ pub fn run_linux_image(
         let mm_verify = mm_ok
             && machine.host.read_ram(mm_phys, &mut mm_word)
             && u32::from_le_bytes(mm_word) == 0xd503_201f;
+        // Also overwrite the branch's target immediate: even if some other
+        // path reaches 0x814435f8, flags must be 4 (NO_EXEC only).
+        const FLAGS7_VA: u64 = 0xffff_8000_8144_35f8;
+        let f7_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(FLAGS7_VA));
+        let f7_ok = machine.host.write_ram(f7_phys, &0x5280_009cu32.to_le_bytes());
+        let mut f7_word = [0u8; 4];
+        let f7_verify = f7_ok
+            && machine.host.read_ram(f7_phys, &mut f7_word)
+            && u32::from_le_bytes(f7_word) == 0x5280_009c;
         const CBZ_VA: u64 = 0xffff_8000_8003_b350;
         const TBZ: u32 = 0x3600_1880;
         let cbz_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(CBZ_VA));
@@ -1357,6 +1366,8 @@ pub fn run_linux_image(
         crate::thunks::slog_u64(pmd_ok as u64);
         crate::thunks::slog(b" mapmem=");
         crate::thunks::slog_u64(mm_verify as u64);
+        crate::thunks::slog(b" flags7=");
+        crate::thunks::slog_u64(f7_verify as u64);
         crate::thunks::slog(b"\n");
     }
     // Bound native chaining so the host regains control at the early

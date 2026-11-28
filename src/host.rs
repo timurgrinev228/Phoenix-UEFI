@@ -1480,6 +1480,21 @@ impl Host for UefiHost {
                 crate::thunks::slog_u64(guest.x[21]);
                 crate::thunks::slog(b"\n");
             }
+            static CPG_LOG: AtomicUsize = AtomicUsize::new(0);
+            if pc == 0xffff_8000_8003_b9f0 {
+                let n = CPG_LOG.fetch_add(1, Ordering::Relaxed);
+                if n % 64 == 0 && n < 64 * 40 {
+                    crate::thunks::slog(b"CPG #");
+                    crate::thunks::slog_u64(n as u64);
+                    for i in 0..7u64 {
+                        crate::thunks::slog(b" x");
+                        crate::thunks::slog_u64(i);
+                        crate::thunks::slog(b"=0x");
+                        crate::thunks::slog_u64(guest.x[i as usize]);
+                    }
+                    crate::thunks::slog(b"\n");
+                }
+            }
             static MAP2_LOG: AtomicUsize = AtomicUsize::new(0);
             if pc == 0xffff_8000_8003_b2e0
                 && MAP2_LOG.fetch_add(1, Ordering::Relaxed) < 48
