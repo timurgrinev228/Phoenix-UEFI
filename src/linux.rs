@@ -1429,7 +1429,7 @@ pub fn run_linux_image(
         {
             use stela_engine::machine::Host as _;
             let pc = machine.cpu.pc;
-            if (0xffff_8000_80bb_721c..0xffff_8000_80bb_7260).contains(&pc) {
+            if false && (0xffff_8000_80bb_721c..0xffff_8000_80bb_7260).contains(&pc) {
                 if let Some(phys) = machine.host.clear_page_phys(machine.cpu.state.x[0]) {
                     machine.host.write_ram(phys, &[0u8; 4096]);
                     machine.cpu.pc = machine.cpu.state.x[30];

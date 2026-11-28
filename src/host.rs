@@ -1159,6 +1159,22 @@ impl Host for UefiHost {
             }
         }
         if data.is_empty() { return true; }
+        #[cfg(feature = "linux-boot")]
+        {
+            let dt = FIX_DTB_PHYS.load(Ordering::Relaxed);
+            if dt != 0 && physical >= dt && physical < dt.wrapping_add(0x800) {
+                static DTBW: AtomicUsize = AtomicUsize::new(0);
+                if DTBW.fetch_add(1, Ordering::Relaxed) < 12 {
+                    crate::thunks::slog(b"DTB-WRITE phys=0x");
+                    crate::thunks::slog_u64(physical);
+                    crate::thunks::slog(b" len=");
+                    crate::thunks::slog_u64(data.len() as u64);
+                    crate::thunks::slog(b" first=");
+                    crate::thunks::slog_u64(data.get(..8).and_then(|s| s.try_into().ok()).map_or(0, u64::from_le_bytes));
+                    crate::thunks::slog(b"\n");
+                }
+            }
+        }
         unsafe {
             core::ptr::copy_nonoverlapping(data.as_ptr(), physical as *mut u8, data.len());
         }
@@ -1224,7 +1240,7 @@ impl Host for UefiHost {
         if crate::host::linux_mmu_ready() && !self.cpu.is_null() {
             use stela_compiler::block::ExitKind;
             let pc = (*self.cpu).pc;
-            if (0xffff_8000_80bf_5340..0xffff_8000_80bf_5390).contains(&pc) {
+            if false && (0xffff_8000_80bf_5340..0xffff_8000_80bf_5390).contains(&pc) {
                 if let Some(phys) = self.clear_page_phys(guest.x[0]) {
                     self.write_ram(phys, &[0u8; 4096]);
                     static FAST: AtomicUsize = AtomicUsize::new(0);
@@ -1990,25 +2006,78 @@ impl Host for UefiHost {
                     if let Some(mmu) = shadow_mmu() {
                         mmu.sync_from_guest_pte(fdt_va, pte);
                     }
-                    // Direct host-leaf fixup: walk our x86 CR3 and point the
-                    // FDT VA at the staged DTB right now, at the breakpoint.
+                    // Full x86 walk for the FDT VA, before and after the
+                    // direct leaf write, plus the staged DTB bytes.
                     let cr3: u64;
                     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)) };
+                    static WALK_LOG: AtomicUsize = AtomicUsize::new(0);
+                    let trace = WALK_LOG.fetch_add(1, Ordering::Relaxed) < 2;
+                    let leaf_phys = |host: &mut Self, va: u64, dump: bool, tag: &[u8]| {
+                        let mut table = cr3 & 0x000f_ffff_ffff_f000;
+                        let mut leaf_addr = 0u64;
+                        for (level, shift) in [39u32, 30, 21, 12].into_iter().enumerate() {
+                            let addr = table.wrapping_add(((va >> shift) & 0x1ff) * 8);
+                            let mut wb = [0u8; 8];
+                            let entry = if host.read_ram(addr, &mut wb) {
+                                u64::from_le_bytes(wb)
+                            } else { 0 };
+                            if dump {
+                                crate::thunks::slog(tag);
+                                crate::thunks::slog(b" L");
+                                crate::thunks::slog_u64(level as u64);
+                                crate::thunks::slog(b" idx=0x");
+                                crate::thunks::slog_u64((va >> shift) & 0x1ff);
+                                crate::thunks::slog(b" addr=0x");
+                                crate::thunks::slog_u64(addr);
+                                crate::thunks::slog(b" val=0x");
+                                crate::thunks::slog_u64(entry);
+                                crate::thunks::slog(b"\n");
+                            }
+                            if shift == 12 { leaf_addr = addr; break; }
+                            if entry & 1 == 0 || entry & 0x80 != 0 { break; }
+                            table = entry & 0x000f_ffff_ffff_f000;
+                        }
+                        leaf_addr
+                    };
+                    let before = self.read_ram(cr3, &mut [0u8; 8]);
+                    if trace {
+                        crate::thunks::slog(b"XWALK cr3=0x");
+                        crate::thunks::slog_u64(cr3);
+                        crate::thunks::slog(b" ok=");
+                        crate::thunks::slog_u64(before as u64);
+                        crate::thunks::slog(b"\n");
+                    }
+                    let _ = leaf_phys(self, fdt_va, trace, b"XWALK-BEFORE");
+                    let mut dtb_bytes = [0u8; 16];
+                    let dtb_ok = self.read_ram(dt, &mut dtb_bytes);
+                    if trace {
+                        crate::thunks::slog(b"DTB-BYTES ok=");
+                        crate::thunks::slog_u64(dtb_ok as u64);
+                        for byte in dtb_bytes {
+                            crate::thunks::slog_u64(byte as u64);
+                            crate::thunks::slog(b",");
+                        }
+                        crate::thunks::slog(b"\n");
+                    }
+                    let wanted = host_pte_word(dt, 0);
                     let mut table = cr3 & 0x000f_ffff_ffff_f000;
-                    for shift in [39u32, 30, 21, 12] {
+                    for shift in [39u32, 30, 21] {
                         let addr = table.wrapping_add(((fdt_va >> shift) & 0x1ff) * 8);
                         let mut wb = [0u8; 8];
-                        let leaf = if self.read_ram(addr, &mut wb) { u64::from_le_bytes(wb) } else { 0 };
-                        if shift == 12 {
-                            let wanted = host_pte_word(dt, 0);
-                            if leaf != wanted {
-                                self.write_ram(addr, &wanted.to_le_bytes());
-                            }
-                            break;
-                        }
-                        if leaf & 1 == 0 { break; }
-                        table = leaf & 0x000f_ffff_ffff_f000;
+                        let entry = if self.read_ram(addr, &mut wb) { u64::from_le_bytes(wb) } else { 0 };
+                        if entry & 1 == 0 || entry & 0x80 != 0 { break; }
+                        table = entry & 0x000f_ffff_ffff_f000;
                     }
+                    let leaf_addr = table.wrapping_add(((fdt_va >> 12) & 0x1ff) * 8);
+                    self.write_ram(leaf_addr, &wanted.to_le_bytes());
+                    if trace {
+                        crate::thunks::slog(b"XWALK-WRITE leaf=0x");
+                        crate::thunks::slog_u64(leaf_addr);
+                        crate::thunks::slog(b" val=0x");
+                        crate::thunks::slog_u64(wanted);
+                        crate::thunks::slog(b"\n");
+                    }
+                    let _ = leaf_phys(self, fdt_va, trace, b"XWALK-AFTER");
                     unsafe {
                         core::arch::asm!("invlpg [{}]", in(reg) fdt_va, options(nostack));
                     }
