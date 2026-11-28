@@ -1316,6 +1316,16 @@ pub fn run_linux_image(
             pmd_ok &= machine.host.read_ram(phys, &mut word)
                 && u32::from_le_bytes(word) == 0xd503_201f;
         }
+        // map_mem() calls can_set_direct_map() at 0x814435d4 and branches at
+        // 0x814435d8: tbnz w0,#0 -> flags 7 (NO_BLOCK|NO_CONT), else flags 4.
+        // NOP the branch so the linear RAM map always uses 2 MiB blocks.
+        const MAPMEM_BRANCH_VA: u64 = 0xffff_8000_8144_35d8;
+        let mm_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(MAPMEM_BRANCH_VA));
+        let mm_ok = machine.host.write_ram(mm_phys, &0xd503_201fu32.to_le_bytes());
+        let mut mm_word = [0u8; 4];
+        let mm_verify = mm_ok
+            && machine.host.read_ram(mm_phys, &mut mm_word)
+            && u32::from_le_bytes(mm_word) == 0xd503_201f;
         const CBZ_VA: u64 = 0xffff_8000_8003_b350;
         const TBZ: u32 = 0x3600_1880;
         let cbz_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(CBZ_VA));
@@ -1345,6 +1355,8 @@ pub fn run_linux_image(
         crate::thunks::slog_u64(written as u64);
         crate::thunks::slog(b" pmd-write=");
         crate::thunks::slog_u64(pmd_ok as u64);
+        crate::thunks::slog(b" mapmem=");
+        crate::thunks::slog_u64(mm_verify as u64);
         crate::thunks::slog(b"\n");
     }
     // Bound native chaining so the host regains control at the early
