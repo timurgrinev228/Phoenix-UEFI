@@ -1378,7 +1378,7 @@ pub fn run_linux_image(
     // pgtable walk instead of losing the slice inside one long chain.
     machine.set_max_chain(32);
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
-    machine.set_breakpoints(&[SENTINEL_PC, ALT_RETURN_PC]);
+    machine.set_breakpoints(&[SENTINEL_PC, ALT_RETURN_PC, 0xffff_8000_80bb_721c]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
     machine.set_traces(&[0xffff_8000_813e_a19c]);
@@ -2111,6 +2111,17 @@ pub fn run_linux_image(
                 // block compiled from the old bytes before executing more.
                 machine.discard_blocks();
                 machine.host.invalidate_translations();
+                machine.set_breakpoints(&[SENTINEL_PC]);
+                continue;
+            }
+        }
+        if let Stop::Breakpoint(pc) = stop {
+            if pc == 0xffff_8000_80bb_721c {
+                crate::thunks::slog(b"CLEAR-HIT x0=0x");
+                crate::thunks::slog_u64(machine.cpu.state.x[0]);
+                crate::thunks::slog(b" lr=0x");
+                crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                crate::thunks::slog(b"\n");
                 machine.set_breakpoints(&[SENTINEL_PC]);
                 continue;
             }

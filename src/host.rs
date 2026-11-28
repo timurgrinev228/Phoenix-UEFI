@@ -1171,6 +1171,9 @@ impl Host for UefiHost {
                     crate::thunks::slog_u64(data.len() as u64);
                     crate::thunks::slog(b" first=");
                     crate::thunks::slog_u64(data.get(..8).and_then(|s| s.try_into().ok()).map_or(0, u64::from_le_bytes));
+                    crate::thunks::slog(b" pc=0x");
+                    let pc = if self.cpu.is_null() { 0 } else { unsafe { (*self.cpu).pc } };
+                    crate::thunks::slog_u64(pc);
                     crate::thunks::slog(b"\n");
                 }
             }
