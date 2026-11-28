@@ -1422,6 +1422,13 @@ pub fn run_linux_image(
         let mut cw = [0u8; 4];
         ok &= machine.host.read_ram(cmp_phys, &mut cw)
             && u32::from_le_bytes(cw) == 0x5400_0b89;
+        // Second overshoot loop: `cmp x27,x19; b.eq exit` at 0x39a58.
+        // b.eq never fires when current x19 skips past end x27; use b.ls.
+        let l2_phys = 0xffff_8000_8003_a058u64.wrapping_sub(0xffff_8000_4000_0000u64);
+        ok &= machine.host.write_ram(l2_phys, &0x5400_0869u32.to_le_bytes());
+        let mut l2w = [0u8; 4];
+        ok &= machine.host.read_ram(l2_phys, &mut l2w)
+            && u32::from_le_bytes(l2w) == 0x5400_0869;
         // The stale-PUD check at 0x39bac is entered only by `tbz w0,#1,0x39bac`
         // at 0x395b4. NOP that branch so normal flow falls into 0x395b8.
         let entry_phys = 0xffff_8000_8003_95b4u64.wrapping_sub(0xffff_8000_4000_0000u64);
@@ -1437,6 +1444,9 @@ pub fn run_linux_image(
         ok &= machine.host.read_ram(pgattr_phys, &mut pw)
             && u32::from_le_bytes(pw) == 0x5280_0020;
         machine.discard_blocks();
+        crate::thunks::slog(b"LOOP2-FIX ");
+        crate::thunks::slog_u64(ok as u64);
+        crate::thunks::slog(b"\n");
         crate::thunks::slog(b"NEW-BUG-NOP ");
         crate::thunks::slog_u64(ok as u64);
         crate::thunks::slog(b"\n");
