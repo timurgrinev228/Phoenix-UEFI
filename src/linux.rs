@@ -118,6 +118,15 @@ fn sync_shadow_fixmap(host: &mut crate::host::UefiHost) {
         if SHADOW_FIXMAP_SEEN[index].swap(word, core::sync::atomic::Ordering::Relaxed) == word {
             continue;
         }
+        // Never publish a guest PTE whose frame is outside guest RAM: it
+        // would point a host leaf at firmware memory and fault native reads.
+        if word & 1 != 0 {
+            let pfn = word & 0x0000_ffff_ffff_f000;
+            let base = crate::host::linux_ram_base();
+            if pfn < base || pfn.wrapping_sub(base) >= 0x3000_0000 {
+                continue;
+            }
+        }
         host.sync_from_guest_pte(block_base | ((index as u64) << 12), word);
     }
 }
