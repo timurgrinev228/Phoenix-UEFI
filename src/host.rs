@@ -863,6 +863,14 @@ pub unsafe fn install_linux_mmu(
     // into the shadow tables and made visible by `flush_pending()` at a
     // run-loop boundary.
     core::arch::asm!("mov cr3, {}", in(reg) pml4, options(nostack));
+    // Verify the staged DTB is visible through the pre-seeded fixmap slot
+    // before the guest scans it.
+    let fixed_magic = unsafe { core::ptr::read_volatile(FIX_FDT_VA as *const u32) };
+    crate::thunks::slog(b"FIXDTB va=0x");
+    crate::thunks::slog_u64(FIX_FDT_VA);
+    crate::thunks::slog(b" magic=0x");
+    crate::thunks::slog_u64(fixed_magic as u64);
+    crate::thunks::slog(b"\n");
     con.puts(b"LINUX MMU alias=");
     con.hex(va_offset, 16);
     con.puts(b" pml4=");
@@ -1869,7 +1877,20 @@ impl Host for UefiHost {
                         u64::from_le_bytes(dbuf)
                     } else { 0 };
                     static BRK_ARGS: AtomicUsize = AtomicUsize::new(0);
-                    if BRK_ARGS.fetch_add(1, Ordering::Relaxed) < 40 {
+                    let seq = BRK_ARGS.fetch_add(1, Ordering::Relaxed);
+                    if seq < 4 {
+                        crate::thunks::slog(b"BRK-STACK sp=0x");
+                        crate::thunks::slog_u64(cpu.state.sp);
+                        for off in 0u64..16 {
+                            let byte = off * 8;
+                            crate::thunks::slog(b" s");
+                            crate::thunks::slog_u64(byte);
+                            crate::thunks::slog(b"=0x");
+                            crate::thunks::slog_u64(sp_word!(byte));
+                        }
+                        crate::thunks::slog(b"\n");
+                    }
+                    if seq < 40 {
                         crate::thunks::slog(b"BRK-ARG #");
                         crate::thunks::slog_u64(count as u64);
                         crate::thunks::slog(b" pc=0x");
