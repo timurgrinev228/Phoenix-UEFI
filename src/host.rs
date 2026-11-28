@@ -289,6 +289,33 @@ static FIX_DTB_PHYS: AtomicU64 = AtomicU64::new(0);
 static LINUX_PML4: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "linux-boot")]
+const PGTABLE_POOL_BASE: u64 = 0x4380_0000;
+#[cfg(feature = "linux-boot")]
+const PGTABLE_POOL_PAGES: u64 = 131_072; // 512 MiB
+#[cfg(feature = "linux-boot")]
+static PGTABLE_POOL_CURSOR: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "linux-boot")]
+static PGTABLE_POOL_EXHAUSTED: AtomicU64 = AtomicU64::new(0);
+
+/// Hand out the next never-before-used page from the reserved guest-RAM pool.
+#[cfg(feature = "linux-boot")]
+fn pool_page() -> Option<u64> {
+    loop {
+        let n = PGTABLE_POOL_CURSOR.load(Ordering::Relaxed);
+        if n as u64 >= PGTABLE_POOL_PAGES {
+            PGTABLE_POOL_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if PGTABLE_POOL_CURSOR
+            .compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Some(PGTABLE_POOL_BASE.wrapping_add(n as u64 * 4096));
+        }
+    }
+}
+
+#[cfg(feature = "linux-boot")]
 pub fn linux_pml4() -> u64 { LINUX_PML4.load(Ordering::Relaxed) }
 
 fn linux_linear_phys(va: u64) -> Option<u64> {
@@ -1324,14 +1351,19 @@ impl Host for UefiHost {
             // Rebuilt early_pgtable_alloc: return a pre-zeroed ring page
             // instead of consuming a fresh memblock page for every level.
             if pc == 0xffff_8000_813e_a19c {
-                static RING: AtomicUsize = AtomicUsize::new(0);
-                let n = RING.fetch_add(1, Ordering::Relaxed);
-                let page = 0x4380_0000u64.wrapping_add(((n % 131072) as u64) * 4096);
+                let page = match pool_page() {
+                    Some(p) => p,
+                    None => return NativeExit::Exit {
+                        next_pc: 0xffff_8000_813e_a19cu64,
+                        kind: ExitKind::Return as u64,
+                    },
+                };
                 self.write_ram(page, &[0u8; 4096]);
                 guest.x[0] = page;
+                let n = PGTABLE_POOL_CURSOR.load(Ordering::Relaxed) as u64;
                 if n % 4096 == 0 {
-                    crate::thunks::slog(b"ALLOC-RING #");
-                    crate::thunks::slog_u64(n as u64);
+                    crate::thunks::slog(b"POOL-ALLOC #");
+                    crate::thunks::slog_u64(n);
                     crate::thunks::slog(b" phys=0x");
                     crate::thunks::slog_u64(page);
                     crate::thunks::slog(b"\n");
@@ -2096,11 +2128,19 @@ impl Host for UefiHost {
                     0xffff_8000_8003_9c80 => 0xffff_8000_8003_9b84, // stale PMD
                     _ => 0xffff_8000_8003_b42c,
                 };
-                let base = crate::linux::pgtable_hook_base();
-                let page = base.wrapping_add((count as u64 % 131072) * 4096);
+                let page = match pool_page() {
+                    Some(p) => p,
+                    None => {
+                        static EX: AtomicUsize = AtomicUsize::new(0);
+                        if EX.fetch_add(1, Ordering::Relaxed) == 0 {
+                            crate::thunks::slog(b"POOL-EXHAUSTED\n");
+                        }
+                        return;
+                    }
+                };
                 let _ = self.write_ram(page, &[0u8; 4096]);
                 if count % 4096 == 0 {
-                    crate::thunks::slog(b"BRK-RING #");
+                    crate::thunks::slog(b"POOL-BRK #");
                     crate::thunks::slog_u64(count as u64);
                     crate::thunks::slog(b" phys=0x");
                     crate::thunks::slog_u64(page);

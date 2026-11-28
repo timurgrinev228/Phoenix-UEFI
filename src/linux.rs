@@ -255,7 +255,7 @@ pub fn load_linux_image_detailed(
     )?;
     // Keep the BRK hook's page-table pool out of memblock's free list.
     let hook_pool = base.wrapping_add(PGTABLE_HOOK_POOL_OFFSET);
-    let mut reserves = alloc::vec![(hook_pool, 16 * 4096u64), (dtb_addr, patched.len() as u64)];
+    let mut reserves = alloc::vec![(hook_pool, 131_072u64 * 4096), (dtb_addr, patched.len() as u64)];
     if let (Some(address), Some(len)) = (initrd_addr, if initramfs.is_some() { Some(initrd_len as u64) } else { None }) {
         reserves.push((address, len));
     }
