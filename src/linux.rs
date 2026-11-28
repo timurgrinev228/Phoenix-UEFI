@@ -148,6 +148,11 @@ const DTB_ALLOC_PC: u64 = 0xffff_8000_814d_2660;
 /// that the following `ldr x22,[x22,...]` dereferences.
 const DIE_FAULT_ORR_PC: u64 = 0xffff_8000_80c2_d4a0;
 const DIE_FAULT_ORR2_PC: u64 = 0xffff_8000_80c2_d4d8;
+/// alloc_node_data: memblock_alloc for NUMA node data, reached after the
+/// DTB unflatten succeeds.
+const NODE_ALLOC_PC: u64 = 0xffff_8000_8148_15ec;
+/// alloc_bootmem_cpumask_var: memblock_alloc for NUMA cpumasks.
+const CPU_ALLOC_PC: u64 = 0xffff_8000_814e_54e0;
 /// Boot arguments the emulated machine cannot boot without.
 const REQUIRED_BOOTARGS: &[&[u8]] = &[
     b"console=ttyAMA0,115200",
@@ -1648,6 +1653,8 @@ pub fn run_linux_image(
         DTB_ALLOC_PC,
         DIE_FAULT_ORR_PC,
         DIE_FAULT_ORR2_PC,
+        NODE_ALLOC_PC,
+        CPU_ALLOC_PC,
     ]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
@@ -2429,7 +2436,47 @@ pub fn run_linux_image(
                 machine.cpu.pc = pc + 4;
                 continue;
             }
+            if pc == CPU_ALLOC_PC {
+                let phys = match crate::host::alloc_unreserved_pages(1) {
+                    Some(p) => p,
+                    None => {
+                        crate::thunks::slog(b"CPUMASK-ALLOC exhausted\n");
+                        machine.cpu.pc = machine.cpu.state.x[30];
+                        continue;
+                    }
+                };
+                let va = phys.wrapping_add(0xffff_8000_0000_0000)
+                    .wrapping_add(crate::host::linux_ram_base());
+                machine.cpu.state.x[0] = va;
+                machine.cpu.pc = machine.cpu.state.x[30];
+                crate::thunks::slog(b"CPUMASK-ALLOC phys=0x"); crate::thunks::slog_u64(phys);
+                crate::thunks::slog(b" va=0x"); crate::thunks::slog_u64(va);
+                crate::thunks::slog(b"\n");
+                continue;
+            }
+            if pc == NODE_ALLOC_PC {
+                let size = 9344u64;
+                let pages = size.div_ceil(4096);
+                let phys = match crate::host::alloc_unreserved_pages(pages) {
+                    Some(p) => p,
+                    None => {
+                        crate::thunks::slog(b"NODEALLOC pool exhausted\n");
+                        machine.cpu.pc = machine.cpu.state.x[30];
+                        continue;
+                    }
+                };
+                let va = phys.wrapping_add(0xffff_8000_0000_0000)
+                    .wrapping_add(crate::host::linux_ram_base());
+                machine.cpu.state.x[0] = va;
+                machine.cpu.pc = machine.cpu.state.x[30];
+                crate::thunks::slog(b"NODEALLOC pages=0x"); crate::thunks::slog_u64(pages);
+                crate::thunks::slog(b" phys=0x"); crate::thunks::slog_u64(phys);
+                crate::thunks::slog(b" va=0x"); crate::thunks::slog_u64(va);
+                crate::thunks::slog(b"\n");
+                continue;
+            }
             if pc == DTB_ALLOC_PC {
+                use stela_engine::machine::Host as _;
                 let size = machine.cpu.state.x[0];
                 let pages = size.div_ceil(4096);
                 let phys = match crate::host::alloc_unreserved_pages(pages) {
@@ -2448,6 +2495,55 @@ pub fn run_linux_image(
                 crate::thunks::slog(b" phys=0x"); crate::thunks::slog_u64(phys);
                 crate::thunks::slog(b" va=0x"); crate::thunks::slog_u64(va);
                 crate::thunks::slog(b"\n");
+                // One-shot guest page-table walk for the returned VA.
+                static WALK: AtomicUsize = AtomicUsize::new(0);
+                if WALK.fetch_add(1, Ordering::Relaxed) == 0 {
+                    let mut read = |p: u64| -> u64 {
+                        let mut b = [0u8; 8];
+                        if machine.host.read_ram(p, &mut b) { u64::from_le_bytes(b) } else { 0 }
+                    };
+                    let swapper: u64 = 0xffff_8000_8142_b000u64
+                        .wrapping_sub(0xffff_8000_0000_0000)
+                        .wrapping_sub(crate::host::linux_ram_base());
+                    let pgd = read(swapper.wrapping_add(0x100 * 8));
+                    let pud_base = pgd & 0x0000_ffff_ffff_f000;
+                    let pud = read(pud_base.wrapping_add(0x2 * 8));
+                    let pmd_base = pud & 0x0000_ffff_ffff_f000;
+                    let pmd = read(pmd_base.wrapping_add(0x18 * 8));
+                    let pmd_mapped = read(pmd_base.wrapping_add(0x12 * 8));
+                    static PL: AtomicUsize = AtomicUsize::new(0);
+                    for idx in 0..0x40usize {
+                        let w = read(pmd_base.wrapping_add(idx as u64 * 8));
+                        if w != 0 && PL.fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::thunks::slog(b"PMD-SAMPLE idx=0x"); crate::thunks::slog_u64(idx as u64);
+                            crate::thunks::slog(b" w=0x"); crate::thunks::slog_u64(w);
+                            crate::thunks::slog(b"\n");
+                        }
+                    }
+                    crate::thunks::slog(b"DTWALK pgd=0x"); crate::thunks::slog_u64(pgd);
+                    crate::thunks::slog(b" pud=0x"); crate::thunks::slog_u64(pud);
+                    crate::thunks::slog(b" pmd=0x"); crate::thunks::slog_u64(pmd);
+                    crate::thunks::slog(b" pmd_mapped=0x"); crate::thunks::slog_u64(pmd_mapped);
+                    crate::thunks::slog(b"\n");
+                    // Fix A: install the missing 2 MiB block PMD using the
+                    // attribute bits of an existing linear-map block, then
+                    // mirror it into the host shadow page table.
+                    let template = read(pmd_base.wrapping_add(8));
+                    let desc = (template & 0xffff_0000_0000_0fff)
+                        | (phys & 0x0000_ffff_ffe0_0000);
+                    let pmd_addr = pmd_base.wrapping_add(0x18 * 8);
+                    let wrote = machine.host.write_ram(pmd_addr, &desc.to_le_bytes());
+                    {
+                        use crate::linux::ShadowMmuBridge as _;
+                        machine.host.sync_from_guest_pte(va, desc);
+                        machine.host.flush_pending();
+                    }
+                    crate::thunks::slog(b"DTMAP va=0x"); crate::thunks::slog_u64(va);
+                    crate::thunks::slog(b" phys=0x"); crate::thunks::slog_u64(phys);
+                    crate::thunks::slog(b" pmd=0x"); crate::thunks::slog_u64(desc);
+                    crate::thunks::slog(b" write="); crate::thunks::slog_u64(wrote as u64);
+                    crate::thunks::slog(b"\n");
+                }
                 continue;
             }
             if pc == FIND_CPIO_MOV_PC {
