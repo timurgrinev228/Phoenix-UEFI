@@ -210,11 +210,15 @@ const LDAR_FIX_PC: u64 = 0xffff_8000_803b_f250;
 /// The raw ARM linear alias then feeds `adds x5, x0, w25, uxtw #3` and
 /// `ldr x0, [x4]`. It is not in LINVA_SITES (no lsl #12 producer), so the
 /// untranslated 0xffff0000_... VA reaches native code and raises #GP.
-/// `get_page_from_freelist`: `cbz x25, ...` immediately after a struct-page
-/// pointer is reloaded from a per-CPU array. The pointer can still be a raw
-/// ARM linear VA; translate it before native code dereferences it.
-const PG_RELOAD_PC: u64 = 0xffff_8000_803b_d11c;
-const PG_RELOAD_TARGET_PC: u64 = 0xffff_8000_803b_e7d8;
+/// `pud_clear_huge` / `pmd_clear_huge` / `pmd_free_pte_page`: the PTE pointer
+/// arrives in x0 as a raw ARM linear VA and is dereferenced through x19.
+/// GDB at host #GP 0x700f7a56 showed PC 0xffff80008003bd40 with
+/// x19 = 0xffff000002112010.
+const PTE_CLEAR_MOV_PCS: &[u64] = &[
+    0xffff_8000_8003_bd50,
+    0xffff_8000_8003_bd9c,
+    0xffff_8000_8003_bdf0,
+];
 const VMAP_RAW_ORR_PCS: &[u64] = &[
     0xffff_8000_803a_8474,
     0xffff_8000_803a_84dc,
@@ -2014,9 +2018,9 @@ pub fn run_linux_image(
         RUNTIME_FIXUP_PTR_ORR_PC,
         NODEDATA_FIX_PC,
         LDAR_FIX_PC,
-        PG_RELOAD_PC,
     ];
     linux_breakpoints.extend_from_slice(VMAP_RAW_ORR_PCS);
+    linux_breakpoints.extend_from_slice(PTE_CLEAR_MOV_PCS);
     for &(pc, _, _, _) in LINVA_SITES {
         linux_breakpoints.push(pc);
     }
@@ -3135,29 +3139,26 @@ pub fn run_linux_image(
                 machine.cpu.pc = pc + 4; // `paciasp` is a no-op
                 continue;
             }
-            if pc == PG_RELOAD_PC {
-                let raw = machine.cpu.state.x[25];
+            if PTE_CLEAR_MOV_PCS.contains(&pc) {
+                let raw = machine.cpu.state.x[0];
                 if (raw >> 32) == 0xffff_0000
                     && (raw as u32) >= 0x1000
                     && (raw as u32) < 0x1000_0000
                 {
                     let alias = 0xffff_8000_8000_0000u64
                         .wrapping_add(raw & 0x0000_ffff_ffff_ffff);
-                    machine.cpu.state.x[25] = alias;
-                    static PGR: AtomicUsize = AtomicUsize::new(0);
-                    if PGR.fetch_add(1, Ordering::Relaxed) < 20 {
-                        crate::thunks::slog(b"PG-RELOAD raw=0x");
+                    machine.cpu.state.x[0] = alias;
+                    static PTC: AtomicUsize = AtomicUsize::new(0);
+                    if PTC.fetch_add(1, Ordering::Relaxed) < 20 {
+                        crate::thunks::slog(b"PTE-CLEAR raw=0x");
                         crate::thunks::slog_u64(raw);
                         crate::thunks::slog(b" ->0x");
                         crate::thunks::slog_u64(alias);
                         crate::thunks::slog(b"\n");
                     }
                 }
-                machine.cpu.pc = if raw == 0 {
-                    PG_RELOAD_TARGET_PC
-                } else {
-                    pc + 4
-                };
+                machine.cpu.state.x[19] = machine.cpu.state.x[0];
+                machine.cpu.pc = pc + 4; // `mov x19, x0`
                 continue;
             }
             if VMAP_RAW_ORR_PCS.contains(&pc) {
