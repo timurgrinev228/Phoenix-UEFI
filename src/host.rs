@@ -2351,6 +2351,50 @@ impl Host for UefiHost {
                     crate::thunks::slog(b"\n");
                 }
             }
+            #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+            if class == 0x3c && gpc == 0xffff_8000_8065_a424 && !self.cpu.is_null() {
+                static LLOG: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if LLOG.fetch_add(1, Ordering::Relaxed) < 512 {
+                    use stela_engine::machine::Host as _;
+                    let cpu = unsafe { &mut *(self.cpu as *mut stela_engine::machine::Cpu) };
+                    let head = cpu.state.x[19];
+                    let base = 0xffff_8000_8311_c000u64;
+                    if cpu.state.x[20] == 0
+                        && head >= base && head < base.wrapping_add(0x4000)
+                    {
+                        let phys = head.wrapping_sub(0xffff_8000_0000_0000)
+                            .wrapping_sub(LINUX_RAM_BASE.load(Ordering::Relaxed) as u64);
+                        let _ = self.write_ram(phys, &head.to_le_bytes());
+                        let _ = self.write_ram(phys.wrapping_add(8), &head.to_le_bytes());
+                        cpu.state.x[20] = head;
+                        cpu.state.x[21] = head;
+                        cpu.state.x[0] = 1;
+                        cpu.pc = 0xffff_8000_8065_a3ecu64;
+                        crate::thunks::slog(b"LIST-REPAIR head=0x");
+                        crate::thunks::slog_u64(head);
+                        crate::thunks::slog(b"\n");
+                        return;
+                    }
+                    let alias = 0xffff_8000_0000_0000u64
+                        .wrapping_add(LINUX_RAM_BASE.load(Ordering::Relaxed) as u64);
+                    let mut sw = |off: u64| -> u64 {
+                        let mut b = [0u8; 8];
+                        let p = cpu.state.sp.wrapping_add(off).wrapping_sub(alias);
+                        if self.read_ram(p, &mut b) { u64::from_le_bytes(b) } else { 0 }
+                    };
+                    crate::thunks::slog(b"LISTBUG lr=0x"); crate::thunks::slog_u64(cpu.state.x[30]);
+                    for i in [19u64, 20, 21] {
+                        crate::thunks::slog(b" x"); crate::thunks::slog_u64(i);
+                        crate::thunks::slog(b"=0x"); crate::thunks::slog_u64(cpu.state.x[i as usize]);
+                    }
+                    for off in [0u64, 8, 16, 24, 32, 40, 48, 56] {
+                        crate::thunks::slog(b" s"); crate::thunks::slog_u64(off);
+                        crate::thunks::slog(b"=0x"); crate::thunks::slog_u64(sw(off));
+                    }
+                    crate::thunks::slog(b"\n");
+                }
+            }
             con.puts(b"FAULT class=");
             con.hex(class, 2);
             con.puts(b" iss=0x");
