@@ -1771,6 +1771,14 @@ pub fn run_linux_image(
     cpu.registers.set(Register::CNTFRQ_EL0, 0, CNTFRQ_HZ);
     cpu.registers.set(Register::CNTHCTL_EL2, 0, 0b11);
     cpu.registers.set(Register::HCR_EL2, 0, 0);
+    // GICv3 CPU interface: let EL1 read ICC_SRE_EL1 (SRE|DFB|DIC) and use
+    // group 1 with an unmasked priority. Without SRE the kernel's
+    // gic_has_group0() MRS traps with an undefined-instruction Oops.
+    cpu.registers.set(Register::ICC_SRE_EL1, 0, 0x7);
+    cpu.registers.set(Register::ICC_SRE_EL2, 0, 0x7);
+    cpu.registers.set(Register::ICC_CTLR_EL1, 0, 0);
+    cpu.registers.set(Register::ICC_PMR_EL1, 0, 0xff);
+    cpu.registers.set(Register::ICC_IGRPEN1_EL1, 0, 1);
     cpu.registers.set(Register::MPIDR_EL1, 0, 0);
     cpu.registers.set(Register::VBAR_EL1, 0, 0xffff_8000_80c5_7000);
 
