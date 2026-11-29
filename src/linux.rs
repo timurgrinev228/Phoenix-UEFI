@@ -214,11 +214,39 @@ const LDAR_FIX_PC: u64 = 0xffff_8000_803b_f250;
 /// arrives in x0 as a raw ARM linear VA and is dereferenced through x19.
 /// GDB at host #GP 0x700f7a56 showed PC 0xffff80008003bd40 with
 /// x19 = 0xffff000002112010.
+/// The engine exposes only the virtual GICv3 CPU interface: with HCR_EL2
+/// unchanged, EL1 MRS/MSR of the physical ICC_* registers is UNDEFINED.
+/// Complete the accesses the boot path actually makes from our own
+/// register state instead of changing HCR_EL2 (which breaks JIT chains).
+#[cfg(target_os = "uefi")]
+const ICC_READS: &[(u64, usize, stela_engine::machine::system::Register)] = &[
+    (0xffff_8000_806e_f34c, 0, stela_engine::machine::system::Register::ICC_SRE_EL1),
+    (0xffff_8000_806e_f378, 0, stela_engine::machine::system::Register::ICC_SRE_EL1),
+    (0xffff_8000_806e_f39c, 1, stela_engine::machine::system::Register::ICC_PMR_EL1),
+    (0xffff_8000_806e_f3a0, 0, stela_engine::machine::system::Register::ICC_CTLR_EL1),
+    (0xffff_8000_806e_f3b8, 2, stela_engine::machine::system::Register::ICC_PMR_EL1),
+    (0xffff_8000_806f_0e80, 3, stela_engine::machine::system::Register::ICC_CTLR_EL1),
+    (0xffff_8000_806f_0f14, 0, stela_engine::machine::system::Register::ICC_CTLR_EL1),
+    (0xffff_8000_806f_11c0, 0, stela_engine::machine::system::Register::ICC_CTLR_EL1),
+];
+#[cfg(target_os = "uefi")]
+const ICC_WRITES: &[(u64, stela_engine::machine::system::Register, usize)] = &[
+    (0xffff_8000_806e_f370, stela_engine::machine::system::Register::ICC_SRE_EL1, 0),
+    (0xffff_8000_806e_f3b4, stela_engine::machine::system::Register::ICC_PMR_EL1, 0),
+    (0xffff_8000_806e_f3c0, stela_engine::machine::system::Register::ICC_PMR_EL1, 0),
+    (0xffff_8000_806f_0e98, stela_engine::machine::system::Register::ICC_PMR_EL1, 1),
+    (0xffff_8000_806f_0e9c, stela_engine::machine::system::Register::ICC_BPR1_EL1, 31),
+    (0xffff_8000_806f_0ea8, stela_engine::machine::system::Register::ICC_CTLR_EL1, 1),
+    (0xffff_8000_806f_0f0c, stela_engine::machine::system::Register::ICC_IGRPEN1_EL1, 0),
+];
 /// `gic_validate_dist_version`: `and w0, w0, #0xf0` after reading
 /// GICD_PIDR2 at 0xffe8. The emulated MMIO read can return 0 here, which
 /// makes the kernel reject the distributor. Force a GICv3 PIDR2 result
 /// only at this one validation read.
-const GIC_VALIDATE_PC: u64 = 0xffff_8000_8149_8584;
+const GIC_VALIDATE_PCS: &[u64] = &[
+    0xffff_8000_8149_8584, // distributor PIDR2
+    0xffff_8000_8149_ba58, // redistributor PIDR2 (gic_iterate_rdists)
+];
 const PTE_CLEAR_MOV_PCS: &[u64] = &[
     0xffff_8000_8003_bd50,
     0xffff_8000_8003_bd9c,
@@ -2036,10 +2064,16 @@ pub fn run_linux_image(
         RUNTIME_FIXUP_PTR_ORR_PC,
         NODEDATA_FIX_PC,
         LDAR_FIX_PC,
-        GIC_VALIDATE_PC,
     ];
     linux_breakpoints.extend_from_slice(VMAP_RAW_ORR_PCS);
     linux_breakpoints.extend_from_slice(PTE_CLEAR_MOV_PCS);
+    linux_breakpoints.extend_from_slice(GIC_VALIDATE_PCS);
+    for &(pc, _, _) in ICC_READS {
+        linux_breakpoints.push(pc);
+    }
+    for &(pc, _, _) in ICC_WRITES {
+        linux_breakpoints.push(pc);
+    }
     for &(pc, _, _, _) in LINVA_SITES {
         linux_breakpoints.push(pc);
     }
@@ -3158,7 +3192,40 @@ pub fn run_linux_image(
                 machine.cpu.pc = pc + 4; // `paciasp` is a no-op
                 continue;
             }
-            if pc == GIC_VALIDATE_PC {
+            if let Some(&(_, dst, reg)) = ICC_READS.iter().find(|&&(at, _, _)| at == pc) {
+                let mut value = machine.cpu.registers.get(reg, 0);
+                if reg == Register::ICC_PMR_EL1 {
+                    value &= 0xf8; // five implemented priority bits
+                }
+                machine.cpu.state.x[dst] = value;
+                machine.cpu.pc = pc + 4; // `mrs xD, ICC_*_EL1`
+                static ICCR: AtomicUsize = AtomicUsize::new(0);
+                if ICCR.fetch_add(1, Ordering::Relaxed) < 24 {
+                    crate::thunks::slog(b"ICC-MRS pc=0x");
+                    crate::thunks::slog_u64(pc);
+                    crate::thunks::slog(b" val=0x");
+                    crate::thunks::slog_u64(value);
+                    crate::thunks::slog(b"\n");
+                }
+                continue;
+            }
+            if let Some(&(_, reg, src)) = ICC_WRITES.iter().find(|&&(at, _, _)| at == pc) {
+                // ICC_SRE_EL1 is RAO/WI in the engine's GIC model.
+                if reg != Register::ICC_SRE_EL1 {
+                    machine.cpu.registers.set(reg, 0, machine.cpu.state.x[src]);
+                }
+                machine.cpu.pc = pc + 4; // `msr ICC_*_EL1, xN`
+                static ICCW: AtomicUsize = AtomicUsize::new(0);
+                if ICCW.fetch_add(1, Ordering::Relaxed) < 24 {
+                    crate::thunks::slog(b"ICC-MSR pc=0x");
+                    crate::thunks::slog_u64(pc);
+                    crate::thunks::slog(b" val=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[src]);
+                    crate::thunks::slog(b"\n");
+                }
+                continue;
+            }
+            if GIC_VALIDATE_PCS.contains(&pc) {
                 let read = machine.cpu.state.x[0] as u32;
                 let patched = if read & 0xf0 == 0x30 || read & 0xf0 == 0x40 {
                     read

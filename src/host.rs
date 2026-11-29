@@ -178,8 +178,10 @@ const GICR_SIZE: u64 = 0x2_0000;
 #[cfg(feature = "linux-boot")]
 fn gicd_read(offset: u64) -> u64 {
     match offset {
-        // ITLinesNumber 7: SPIs 32..255.
-        0x0004 => 0x07,
+        // Native QEMU virt GICv3 reports ITLinesNumber 8 (288 SPIs).
+        0x0004 => 0x08,
+        // GICD_IIDR, matching the native reference.
+        0x0008 => 0x043b,
         // GICD_PIDR2 reports a GICv3 implementation.
         0x0fe8 | 0xffe8 => 0x3b,
         _ => 0,
@@ -823,7 +825,8 @@ unsafe fn poke_u32(base: *mut u8, offset: usize, value: u32) {
 #[cfg(feature = "linux-boot")]
 unsafe fn init_device_bounce(base: *mut u8) {
     // GICD_TYPER, GICD_PIDR2 at both v2 and v3 offsets.
-    poke_u32(base, 0x0004, 0x07);
+    poke_u32(base, 0x0004, 0x08);
+    poke_u32(base, 0x0008, 0x043b);
     poke_u32(base, 0x0fe8, 0x3b);
     poke_u32(base, 0xffe8, 0x3b);
     // One GICR: TYPER LAST and PIDR2.
