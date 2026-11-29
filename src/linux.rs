@@ -1910,6 +1910,17 @@ pub fn run_linux_image(
         let stop = machine.run(next_limit);
         #[cfg(not(feature = "diag"))]
         let stop = machine.run(block_limit);
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        {
+            static OL: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            let old = machine.debug_offset_fix();
+            if old != 0 && !OL.swap(true, Ordering::Relaxed) {
+                crate::thunks::slog(b"OFFSET-FIX field=+0x28 old=0x");
+                crate::thunks::slog_u64(old);
+                crate::thunks::slog(b" new=0x0\n");
+            }
+        }
         #[cfg(target_os = "uefi")]
         {
             ALLOC_TOTAL.fetch_add(

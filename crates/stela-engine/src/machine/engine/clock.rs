@@ -914,6 +914,10 @@ pub(super) static LAST_WRITE_BASE: core::sync::atomic::AtomicU64 = core::sync::a
 pub(super) static LAST_WRITE_VALUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub(super) static LAST_WRITER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// Last wrapped CountState offset replaced by a saturating one, for boot diag.
+pub(super) static OFFSET_FIX: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 #[derive(Debug)]
 pub(super) struct Clock {
     /// Host counts the guest is behind.
@@ -1556,9 +1560,12 @@ impl Clock {
     }
 
     fn sync(&mut self) {
-        self.own
-            .offset
-            .store(self.lead.wrapping_sub(self.lag), Ordering::Relaxed);
+        let old = self.own.offset.load(Ordering::Relaxed);
+        let value = self.lead.saturating_sub(self.lag);
+        if old != value {
+            OFFSET_FIX.store(old, Ordering::Relaxed);
+        }
+        self.own.offset.store(value, Ordering::Relaxed);
     }
 }
 

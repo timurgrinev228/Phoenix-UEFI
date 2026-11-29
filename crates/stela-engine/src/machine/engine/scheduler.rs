@@ -80,6 +80,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.mirrors.refresh_count(offset);
     }
 
+    /// The last wrapped CountState offset that `sync` clamped, or 0.
+    pub fn debug_offset_fix(&self) -> u64 {
+        super::clock::OFFSET_FIX.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Run until a stop. `budget` limits executed blocks (0 = unlimited).
     pub fn run(&mut self, budget: u64) -> Stop {
         self.run_with_budget(RunBudget {
