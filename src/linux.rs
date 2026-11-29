@@ -206,12 +206,263 @@ const RUNTIME_FIXUP_ORR_PC: u64 = 0xffff_8000_80c3_401c;
 const RUNTIME_FIXUP_PTR_ORR_PC: u64 = 0xffff_8000_80c3_3f74;
 const NODEDATA_FIX_PC: u64 = 0xffff_8000_803b_9fa4;
 const LDAR_FIX_PC: u64 = 0xffff_8000_803b_f250;
-// new_slab(): `add x22, x0, x22, lsl #12` builds the raw ARM64 linear-map
-// address (0xffff0000_...) from the page-to-virt arithmetic. Native code
-// stores freepointers through it; our host only maps the 0xffff8000_ alias.
-const SLAB_VA_FIX_PC: u64 = 0xffff_8000_803d_1c20;
-// rb_allocate_cpu_buffer(): the same raw page-to-virt producer as new_slab.
-const RB_VA_FIX_PC: u64 = 0xffff_8000_8021_aa34;
+// Every `mov/orr xN,#0xffff000000000000` followed within 8 instructions by
+// `add xD,xC,xN,lsl #12` produces a raw ARM64 linear-map address. The host
+// only maps the 0xffff8000_ alias, so translate each producer exactly.
+// Tuple: (producer PC, destination register, constant register, shifted register).
+const LINVA_SITES: &[(u64, usize, usize, usize)] = &[
+    (0xffff800080035990, 3, 0, 3),
+    (0xffff8000800371fc, 20, 0, 20),
+    (0xffff800080037200, 19, 0, 19),
+    (0xffff800080037848, 0, 4, 0),
+    (0xffff800080037d24, 19, 0, 19),
+    (0xffff8000800383ac, 0, 1, 0),
+    (0xffff800080039020, 0, 1, 0),
+    (0xffff800080039578, 21, 0, 21),
+    (0xffff80008003957c, 20, 0, 20),
+    (0xffff800080039864, 0, 3, 0),
+    (0xffff80008003a140, 0, 0, 19),
+    (0xffff80008003dbf0, 1, 0, 1),
+    (0xffff8000800420d4, 0, 2, 0),
+    (0xffff800080042244, 0, 0, 2),
+    (0xffff800080056520, 3, 4, 3),
+    (0xffff80008005bc74, 1, 3, 1),
+    (0xffff800080066420, 1, 1, 3),
+    (0xffff800080071e3c, 4, 1, 0),
+    (0xffff80008007bbf4, 1, 3, 1),
+    (0xffff80008014c7a4, 0, 1, 0),
+    (0xffff80008014cf40, 1, 2, 1),
+    (0xffff80008018b32c, 25, 0, 25),
+    (0xffff80008018df38, 25, 0, 25),
+    (0xffff80008018f354, 0, 0, 1),
+    (0xffff80008018f658, 0, 3, 0),
+    (0xffff80008018f72c, 1, 1, 3),
+    (0xffff800080190ab8, 0, 3, 0),
+    (0xffff8000801931d0, 22, 2, 0),
+    (0xffff8000801c5b50, 0, 1, 0),
+    (0xffff8000801d3860, 25, 1, 0),
+    (0xffff800080219b5c, 0, 1, 0),
+    (0xffff80008021a64c, 0, 1, 0),
+    (0xffff80008021aa34, 1, 0, 1),
+    (0xffff800080220560, 0, 1, 0),
+    (0xffff800080236aa8, 19, 0, 19),
+    (0xffff800080262f58, 3, 2, 3),
+    (0xffff800080310740, 0, 1, 0),
+    (0xffff800080311a18, 2, 4, 2),
+    (0xffff800080315a4c, 19, 3, 19),
+    (0xffff800080315bfc, 0, 2, 0),
+    (0xffff800080316830, 5, 3, 5),
+    (0xffff800080317ee8, 0, 0, 4),
+    (0xffff80008033a9b0, 0, 3, 0),
+    (0xffff800080353184, 4, 4, 0),
+    (0xffff800080357688, 0, 26, 0),
+    (0xffff80008035885c, 0, 2, 1),
+    (0xffff800080359f04, 0, 3, 0),
+    (0xffff80008035c5f8, 1, 0, 1),
+    (0xffff80008035c5fc, 0, 0, 19),
+    (0xffff80008038da78, 0, 23, 0),
+    (0xffff80008038dad0, 0, 24, 0),
+    (0xffff80008038db20, 0, 20, 0),
+    (0xffff80008038dbc4, 0, 22, 0),
+    (0xffff80008038f990, 19, 24, 19),
+    (0xffff8000803b6290, 0, 1, 0),
+    (0xffff8000803b6ec0, 0, 1, 0),
+    (0xffff8000803b7ea8, 0, 26, 0),
+    (0xffff8000803b805c, 0, 0, 3),
+    (0xffff8000803ba2e8, 0, 20, 0),
+    (0xffff8000803bbca8, 0, 24, 0),
+    (0xffff8000803bcb0c, 0, 1, 0),
+    (0xffff8000803bd450, 0, 21, 0),
+    (0xffff8000803be970, 0, 26, 0),
+    (0xffff8000803c00f0, 0, 1, 0),
+    (0xffff8000803c0668, 1, 2, 1),
+    (0xffff8000803c09dc, 0, 3, 0),
+    (0xffff8000803c1ec4, 0, 24, 0),
+    (0xffff8000803ca894, 20, 2, 20),
+    (0xffff8000803cbc44, 24, 0, 24),
+    (0xffff8000803cbec8, 3, 1, 3),
+    (0xffff8000803cc3c0, 19, 1, 19),
+    (0xffff8000803cc894, 24, 3, 4),
+    (0xffff8000803cdd98, 4, 1, 4),
+    (0xffff8000803cde78, 2, 3, 2),
+    (0xffff8000803ce21c, 0, 3, 0),
+    (0xffff8000803ce3e8, 7, 0, 7),
+    (0xffff8000803ce6cc, 25, 3, 25),
+    (0xffff8000803cfab8, 22, 0, 22),
+    (0xffff8000803cfd14, 4, 0, 4),
+    (0xffff8000803d1c20, 22, 0, 22),
+    (0xffff8000803d575c, 28, 2, 28),
+    (0xffff8000803d58bc, 3, 1, 3),
+    (0xffff8000803d5b0c, 20, 0, 20),
+    (0xffff8000803d5bd0, 0, 1, 0),
+    (0xffff8000803daf40, 3, 0, 3),
+    (0xffff8000803db860, 0, 3, 0),
+    (0xffff8000803de3a8, 0, 5, 0),
+    (0xffff8000803de470, 6, 0, 6),
+    (0xffff8000803fd068, 19, 0, 19),
+    (0xffff800080405990, 0, 3, 0),
+    (0xffff800080408ebc, 4, 20, 4),
+    (0xffff800080420670, 0, 21, 0),
+    (0xffff800080422150, 0, 1, 0),
+    (0xffff80008042d240, 5, 0, 5),
+    (0xffff80008043432c, 0, 2, 0),
+    (0xffff800080435164, 2, 1, 2),
+    (0xffff8000804353d8, 19, 0, 19),
+    (0xffff8000804354bc, 20, 0, 20),
+    (0xffff800080435514, 19, 0, 19),
+    (0xffff800080435920, 0, 0, 24),
+    (0xffff800080435b60, 22, 4, 3),
+    (0xffff800080436618, 1, 1, 25),
+    (0xffff800080437504, 0, 3, 0),
+    (0xffff800080437534, 0, 3, 0),
+    (0xffff80008044dbe8, 22, 0, 22),
+    (0xffff800080453738, 0, 1, 0),
+    (0xffff8000804882fc, 20, 3, 5),
+    (0xffff8000804a4d98, 0, 2, 0),
+    (0xffff8000804a4de4, 1, 2, 1),
+    (0xffff8000804a63b4, 19, 0, 19),
+    (0xffff8000804a6fec, 20, 3, 5),
+    (0xffff8000804acb4c, 0, 3, 0),
+    (0xffff8000804afe3c, 0, 3, 0),
+    (0xffff8000804c30b0, 0, 1, 0),
+    (0xffff8000804c3148, 6, 0, 6),
+    (0xffff8000804c31ec, 0, 1, 0),
+    (0xffff8000804c3700, 0, 1, 0),
+    (0xffff8000804c5ac8, 0, 5, 0),
+    (0xffff8000804d123c, 4, 0, 4),
+    (0xffff8000804d16b8, 1, 0, 1),
+    (0xffff8000804e96ac, 20, 3, 5),
+    (0xffff8000804ea298, 3, 0, 3),
+    (0xffff8000804ea86c, 1, 2, 1),
+    (0xffff8000805242f0, 0, 3, 0),
+    (0xffff80008059da28, 0, 8, 0),
+    (0xffff80008059dbfc, 1, 6, 1),
+    (0xffff80008059e01c, 0, 5, 0),
+    (0xffff80008059fcd0, 1, 3, 1),
+    (0xffff8000805a0160, 27, 0, 1),
+    (0xffff8000805a03cc, 27, 0, 1),
+    (0xffff8000805a04e0, 4, 5, 4),
+    (0xffff8000805a57a0, 21, 2, 21),
+    (0xffff8000805a58e4, 25, 1, 25),
+    (0xffff8000805c2088, 0, 4, 0),
+    (0xffff8000805cf774, 0, 3, 0),
+    (0xffff8000805de25c, 5, 10, 5),
+    (0xffff8000805de830, 26, 2, 4),
+    (0xffff8000805ec5f8, 1, 4, 1),
+    (0xffff800080609f24, 0, 2, 0),
+    (0xffff800080609fd0, 0, 2, 0),
+    (0xffff80008060a0b4, 23, 2, 23),
+    (0xffff80008060a7b0, 1, 2, 1),
+    (0xffff80008060b7f4, 5, 4, 5),
+    (0xffff80008060b86c, 3, 0, 3),
+    (0xffff80008060bb94, 5, 3, 5),
+    (0xffff800080630610, 20, 0, 20),
+    (0xffff80008063eff4, 0, 2, 0),
+    (0xffff80008063f120, 22, 0, 22),
+    (0xffff80008063f62c, 0, 2, 0),
+    (0xffff80008063f758, 23, 0, 23),
+    (0xffff80008063f918, 0, 20, 0),
+    (0xffff80008063fdbc, 1, 2, 1),
+    (0xffff80008063fee8, 23, 0, 23),
+    (0xffff8000806400a0, 0, 20, 0),
+    (0xffff80008064055c, 1, 2, 1),
+    (0xffff800080640688, 21, 0, 21),
+    (0xffff80008064087c, 19, 26, 19),
+    (0xffff800080640c30, 1, 2, 1),
+    (0xffff800080640f00, 5, 2, 5),
+    (0xffff800080640fcc, 5, 2, 5),
+    (0xffff8000806411fc, 0, 2, 0),
+    (0xffff800080641378, 0, 2, 0),
+    (0xffff8000806414c4, 0, 0, 24),
+    (0xffff8000806e73b0, 24, 24, 0),
+    (0xffff8000806f1fc8, 0, 0, 19),
+    (0xffff8000806f21e8, 0, 0, 2),
+    (0xffff8000806f3648, 3, 0, 3),
+    (0xffff8000806f66ac, 0, 2, 0),
+    (0xffff8000806f84e0, 0, 2, 0),
+    (0xffff8000806f8a70, 0, 1, 0),
+    (0xffff8000806f97c0, 0, 0, 1),
+    (0xffff800080855210, 3, 2, 3),
+    (0xffff800080855214, 1, 2, 1),
+    (0xffff800080870f30, 3, 0, 3),
+    (0xffff8000808729f0, 19, 0, 19),
+    (0xffff8000808d2b74, 0, 3, 0),
+    (0xffff8000808d3900, 25, 0, 25),
+    (0xffff8000808d4458, 0, 5, 0),
+    (0xffff8000808d4634, 2, 12, 2),
+    (0xffff80008090aab4, 21, 1, 21),
+    (0xffff80008090afe4, 0, 1, 0),
+    (0xffff80008090b8f0, 21, 1, 21),
+    (0xffff80008090c778, 22, 1, 22),
+    (0xffff80008090cce0, 26, 3, 0),
+    (0xffff80008090cda4, 0, 2, 0),
+    (0xffff80008090d064, 1, 0, 1),
+    (0xffff80008090f778, 4, 0, 4),
+    (0xffff80008091000c, 24, 1, 24),
+    (0xffff8000809114ac, 3, 2, 3),
+    (0xffff80008091b998, 0, 1, 0),
+    (0xffff80008091e6d0, 0, 2, 0),
+    (0xffff80008091f404, 0, 3, 0),
+    (0xffff80008091fc58, 0, 3, 0),
+    (0xffff80008091fc5c, 1, 3, 1),
+    (0xffff800080920b00, 19, 20, 19),
+    (0xffff800080921470, 0, 4, 0),
+    (0xffff800080921954, 1, 3, 1),
+    (0xffff80008095e4a8, 2, 0, 2),
+    (0xffff80008097e018, 2, 5, 2),
+    (0xffff80008097ea34, 1, 3, 1),
+    (0xffff80008097ebf0, 1, 2, 1),
+    (0xffff80008097ed50, 0, 0, 23),
+    (0xffff80008097fdd8, 0, 4, 0),
+    (0xffff800080980674, 1, 3, 1),
+    (0xffff800080981174, 8, 1, 8),
+    (0xffff800080981d18, 1, 0, 1),
+    (0xffff80008098228c, 1, 2, 1),
+    (0xffff800080982ea0, 0, 10, 0),
+    (0xffff800080984078, 20, 22, 20),
+    (0xffff800080984bf0, 0, 4, 0),
+    (0xffff800080986f18, 0, 2, 0),
+    (0xffff80008098705c, 2, 8, 2),
+    (0xffff80008098b1f0, 0, 3, 0),
+    (0xffff80008098d6ac, 5, 0, 5),
+    (0xffff80008098d850, 5, 0, 5),
+    (0xffff80008098d9c0, 0, 0, 20),
+    (0xffff8000809dc44c, 1, 3, 1),
+    (0xffff8000809de398, 0, 0, 21),
+    (0xffff8000809df6a4, 0, 3, 0),
+    (0xffff8000809df6d8, 3, 1, 0),
+    (0xffff8000809e12fc, 0, 3, 0),
+    (0xffff8000809e1418, 5, 7, 5),
+    (0xffff8000809e1424, 1, 7, 1),
+    (0xffff8000809e677c, 1, 3, 1),
+    (0xffff8000809ea4cc, 0, 4, 0),
+    (0xffff8000809ea5c8, 0, 4, 0),
+    (0xffff8000809ed7ec, 0, 24, 0),
+    (0xffff8000809edc24, 0, 24, 0),
+    (0xffff8000809edd04, 0, 23, 0),
+    (0xffff8000809f0b94, 0, 7, 0),
+    (0xffff8000809f10d4, 2, 5, 2),
+    (0xffff800080a18a74, 2, 4, 2),
+    (0xffff800080a4a990, 19, 1, 19),
+    (0xffff800080a4cb1c, 4, 4, 25),
+    (0xffff800080a7ca54, 0, 10, 0),
+    (0xffff800080a90b20, 0, 8, 0),
+    (0xffff800080b3ebbc, 0, 12, 0),
+    (0xffff800080bc9420, 0, 4, 0),
+    (0xffff800080bcabb8, 19, 1, 19),
+    (0xffff800080bf97dc, 0, 2, 0),
+    (0xffff800080c2fa7c, 27, 28, 1),
+    (0xffff800080c3382c, 21, 1, 21),
+    (0xffff800080c3df54, 2, 0, 2),
+    (0xffff800081432b28, 25, 0, 25),
+    (0xffff800081433020, 20, 1, 20),
+    (0xffff800081444fa8, 3, 0, 3),
+    (0xffff800081446b28, 0, 2, 0),
+    (0xffff800081473cfc, 0, 2, 0),
+    (0xffff80008149c348, 0, 3, 0),
+    (0xffff80008149ca44, 11, 0, 11),
+    (0xffff80008149e058, 2, 7, 2),
+];
 const HVC_EXTRA_PCS: [u64; 5] = [
     0xffff_8000_814c_dca8, 0xffff_8000_814c_dd84, 0xffff_8000_814c_de54,
     0xffff_8000_814c_dfc0, 0xffff_8000_814c_e114,
@@ -1709,7 +1960,7 @@ pub fn run_linux_image(
     // pgtable walk instead of losing the slice inside one long chain.
     machine.set_max_chain(32);
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
-    machine.set_breakpoints(&[
+    let mut linux_breakpoints: alloc::vec::Vec<u64> = alloc::vec![
         SENTINEL_PC,
         ALT_RETURN_PC,
         0xffff_8000_80bb_721c,
@@ -1739,9 +1990,11 @@ pub fn run_linux_image(
         RUNTIME_FIXUP_PTR_ORR_PC,
         NODEDATA_FIX_PC,
         LDAR_FIX_PC,
-        SLAB_VA_FIX_PC,
-        RB_VA_FIX_PC,
-    ]);
+    ];
+    for &(pc, _, _, _) in LINVA_SITES {
+        linux_breakpoints.push(pc);
+    }
+    machine.set_breakpoints(&linux_breakpoints);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
     machine.set_traces(&[0xffff_8000_813e_a19c]);
@@ -2531,60 +2784,29 @@ pub fn run_linux_image(
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         if let Stop::Breakpoint(pc) = stop {
-            if pc == RB_VA_FIX_PC {
-                let raw = 0xffff_0000_0000_0000u64
-                    .wrapping_add(machine.cpu.state.x[1].wrapping_shl(12));
-                let off = raw.wrapping_sub(0xffff_0000_0000_0000);
-                let alias = 0xffff_8000_8000_0000u64.wrapping_add(off);
-                machine.cpu.state.x[1] = alias;
-                machine.cpu.pc = pc + 4; // emulate `add x1, x0, x1, lsl #12`
-                static RBF: AtomicUsize = AtomicUsize::new(0);
-                if RBF.fetch_add(1, Ordering::Relaxed) < 8 {
-                    crate::thunks::slog(b"RB-VA-FIX old=0x");
-                    crate::thunks::slog_u64(raw);
-                    crate::thunks::slog(b" new=0x");
-                    crate::thunks::slog_u64(alias);
-                    crate::thunks::slog(b"\n");
+            if crate::host::linux_mmu_ready() {
+                if let Some(&(_, dst, constant, shifted)) =
+                    LINVA_SITES.iter().find(|site| site.0 == pc)
+                {
+                    let raw = 0xffff_0000_0000_0000u64
+                        .wrapping_add(machine.cpu.state.x[shifted].wrapping_shl(12));
+                    let off = raw.wrapping_sub(0xffff_0000_0000_0000);
+                    let alias = 0xffff_8000_8000_0000u64.wrapping_add(off);
+                    let _ = constant;
+                    machine.cpu.state.x[dst] = alias;
+                    machine.cpu.pc = pc + 4; // emulate `add xD, xC, xN, lsl #12`
+                    static LINF: AtomicUsize = AtomicUsize::new(0);
+                    if LINF.fetch_add(1, Ordering::Relaxed) < 80 {
+                        crate::thunks::slog(b"LINVA-FIX pc=0x");
+                        crate::thunks::slog_u64(pc);
+                        crate::thunks::slog(b" old=0x");
+                        crate::thunks::slog_u64(raw);
+                        crate::thunks::slog(b" new=0x");
+                        crate::thunks::slog_u64(alias);
+                        crate::thunks::slog(b"\n");
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if pc == SLAB_VA_FIX_PC {
-                let raw = 0xffff_0000_0000_0000u64
-                    .wrapping_add(machine.cpu.state.x[22].wrapping_shl(12));
-                let off = raw.wrapping_sub(0xffff_0000_0000_0000);
-                // va_ram (0xffff8000_8000_0000) maps guest phys ram_base;
-                // the raw ARM64 linear offset is phys - ram_base, so adding
-                // it to va_ram yields the live host alias for the same page.
-                let alias = 0xffff_8000_8000_0000u64.wrapping_add(off);
-                machine.cpu.state.x[22] = alias;
-                machine.cpu.pc = pc + 4; // emulate `add x22, x0, x22, lsl #12`
-                let pml4 = crate::host::linux_pml4();
-                let pdpt = unsafe {
-                    core::ptr::read_volatile((pml4.wrapping_add(((alias >> 39) & 0x1ff) * 8)) as *const u64)
-                } & !0xfffu64;
-                let pd = unsafe {
-                    core::ptr::read_volatile((pdpt.wrapping_add(((alias >> 30) & 0x1ff) * 8)) as *const u64)
-                } & !0xfffu64;
-                let pte = unsafe {
-                    core::ptr::read_volatile((pd.wrapping_add(((alias >> 21) & 0x1ff) * 8)) as *const u64)
-                };
-                static VAF: AtomicUsize = AtomicUsize::new(0);
-                if VAF.fetch_add(1, Ordering::Relaxed) < 8 {
-                    crate::thunks::slog(b"SLAB-VA-FIX old=0x");
-                    crate::thunks::slog_u64(raw);
-                    crate::thunks::slog(b" new=0x");
-                    crate::thunks::slog_u64(alias);
-                    crate::thunks::slog(b" pte=0x");
-                    crate::thunks::slog_u64(pte);
-                    crate::thunks::slog(b" pml4=0x");
-                    crate::thunks::slog_u64(pml4);
-                    let cr3: u64;
-                    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)) };
-                    crate::thunks::slog(b" cr3=0x");
-                    crate::thunks::slog_u64(cr3 & !0xfffu64);
-                    crate::thunks::slog(b"\n");
-                }
-                continue;
             }
             if pc == LDAR_FIX_PC {
                 use stela_engine::machine::Host as _;
