@@ -214,6 +214,11 @@ const LDAR_FIX_PC: u64 = 0xffff_8000_803b_f250;
 /// arrives in x0 as a raw ARM linear VA and is dereferenced through x19.
 /// GDB at host #GP 0x700f7a56 showed PC 0xffff80008003bd40 with
 /// x19 = 0xffff000002112010.
+/// `gic_validate_dist_version`: `and w0, w0, #0xf0` after reading
+/// GICD_PIDR2 at 0xffe8. The emulated MMIO read can return 0 here, which
+/// makes the kernel reject the distributor. Force a GICv3 PIDR2 result
+/// only at this one validation read.
+const GIC_VALIDATE_PC: u64 = 0xffff_8000_8149_8584;
 const PTE_CLEAR_MOV_PCS: &[u64] = &[
     0xffff_8000_8003_bd50,
     0xffff_8000_8003_bd9c,
@@ -2023,6 +2028,7 @@ pub fn run_linux_image(
         RUNTIME_FIXUP_PTR_ORR_PC,
         NODEDATA_FIX_PC,
         LDAR_FIX_PC,
+        GIC_VALIDATE_PC,
     ];
     linux_breakpoints.extend_from_slice(VMAP_RAW_ORR_PCS);
     linux_breakpoints.extend_from_slice(PTE_CLEAR_MOV_PCS);
@@ -3142,6 +3148,25 @@ pub fn run_linux_image(
                     crate::thunks::slog(b"\n");
                 }
                 machine.cpu.pc = pc + 4; // `paciasp` is a no-op
+                continue;
+            }
+            if pc == GIC_VALIDATE_PC {
+                let read = machine.cpu.state.x[0] as u32;
+                let patched = if read & 0xf0 == 0x30 || read & 0xf0 == 0x40 {
+                    read
+                } else {
+                    (read & !0xff) | 0x3b
+                };
+                static GICV: AtomicUsize = AtomicUsize::new(0);
+                if GICV.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::thunks::slog(b"GIC-PIDR2 read=0x");
+                    crate::thunks::slog_u64(read as u64);
+                    crate::thunks::slog(b" used=0x");
+                    crate::thunks::slog_u64(patched as u64);
+                    crate::thunks::slog(b"\n");
+                }
+                machine.cpu.state.x[0] = (patched & 0xf0) as u64;
+                machine.cpu.pc = pc + 4; // `and w0, w0, #0xf0`
                 continue;
             }
             if PTE_CLEAR_MOV_PCS.contains(&pc) {
