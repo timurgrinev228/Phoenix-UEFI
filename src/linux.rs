@@ -168,7 +168,10 @@ const MEMMAP_ALLOC_RET_PC: u64 = 0xffff_8000_8146_d288;
 /// exception, so guest EL/PSTATE is never disturbed.
 const HVC_PC: u64 = 0xffff_8000_8002_ab18;
 const HVC_SMCCC_VERSION_PC: u64 = 0xffff_8000_814c_db90;
+const HVC_SPECTRE_PC: u64 = 0xffff_8000_8002_afb4;
 const MEMCMP_FIX_PC: u64 = 0xffff_8000_80bf_83a0;
+const PCPU_ALLOC_FIRST_PC: u64 = 0xffff_8000_8147_184c;
+const ALT_PATCH_PC: u64 = 0xffff_8000_80c4_26b0;
 const HVC_EXTRA_PCS: [u64; 5] = [
     0xffff_8000_814c_dca8, 0xffff_8000_814c_dd84, 0xffff_8000_814c_de54,
     0xffff_8000_814c_dfc0, 0xffff_8000_814c_e114,
@@ -1686,9 +1689,12 @@ pub fn run_linux_image(
         MEMMAP_ALLOC_RET_PC,
         HVC_PC,
         HVC_SMCCC_VERSION_PC,
+        HVC_SPECTRE_PC,
         HVC_EXTRA_PCS[0], HVC_EXTRA_PCS[1], HVC_EXTRA_PCS[2],
         HVC_EXTRA_PCS[3], HVC_EXTRA_PCS[4],
         MEMCMP_FIX_PC,
+        PCPU_ALLOC_FIRST_PC,
+        ALT_PATCH_PC,
     ]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
@@ -2452,6 +2458,56 @@ pub fn run_linux_image(
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         if let Stop::Breakpoint(pc) = stop {
+            if pc == ALT_PATCH_PC {
+                let raw = machine.cpu.state.x[2];
+                if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
+                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
+                    let alias = phys.wrapping_add(0xffff_8000_0000_0000)
+                        .wrapping_add(crate::host::linux_ram_base());
+                    machine.cpu.state.x[2] = alias;
+                    machine.cpu.state.x[0] = alias
+                        .wrapping_add((machine.cpu.state.x[3] as u32 as u64).wrapping_mul(4));
+                    static AF: AtomicUsize = AtomicUsize::new(0);
+                    if AF.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::thunks::slog(b"ALT-FIX raw=0x"); crate::thunks::slog_u64(raw);
+                        crate::thunks::slog(b" ->0x"); crate::thunks::slog_u64(alias);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+                machine.cpu.pc = pc + 4; // emulate `add x0, x2, w3, uxtw #2`
+                continue;
+            }
+            if pc == PCPU_ALLOC_FIRST_PC {
+                use stela_engine::machine::Host as _;
+                let far = 0xffff_8000_6f3f_d840u64;
+                let pgd = 0x4142_b000u64;
+                let i0 = ((far >> 39) & 0x1ff) as u64;
+                let i1 = ((far >> 30) & 0x1ff) as u64;
+                let i2 = ((far >> 21) & 0x1ff) as u64;
+                let mut pw = [0u8; 8];
+                let pgd_desc = if machine.host.read_ram(pgd.wrapping_add(i0 * 8), &mut pw) {
+                    u64::from_le_bytes(pw)
+                } else { 0 };
+                let pud_table = pgd_desc & 0x000f_ffff_ffff_f000;
+                if let Some(pmd_table) = crate::host::alloc_unreserved_pages(1) {
+                    let pud_desc = pmd_table | 0x3;
+                    let pmd_desc = 0x2f20_0000u64 | 0x701;
+                    let _ = machine.host.write_ram(
+                        pud_table.wrapping_add(i1 * 8), &pud_desc.to_le_bytes());
+                    let _ = machine.host.write_ram(
+                        pmd_table.wrapping_add(i2 * 8), &pmd_desc.to_le_bytes());
+                    if let Some(mmu) = crate::host::shadow_mmu() {
+                        mmu.sync_from_guest_pte(far, pmd_desc);
+                    }
+                    let _ = crate::host::flush_pending();
+                    crate::thunks::slog(b"LOWPTE va=0x"); crate::thunks::slog_u64(far);
+                    crate::thunks::slog(b" pud=0x"); crate::thunks::slog_u64(pud_desc);
+                    crate::thunks::slog(b" desc=0x"); crate::thunks::slog_u64(pmd_desc);
+                    crate::thunks::slog(b"\n");
+                }
+                machine.cpu.pc = pc + 4; // `paciasp` is a no-op
+                continue;
+            }
             if pc == MEMCMP_FIX_PC {
                 let ram_base = crate::host::linux_ram_base() as u64;
                 for reg in [0usize, 1] {
@@ -2475,6 +2531,7 @@ pub fn run_linux_image(
             }
             if pc == HVC_PC
                 || pc == HVC_SMCCC_VERSION_PC
+                || pc == HVC_SPECTRE_PC
                 || HVC_EXTRA_PCS.contains(&pc)
             {
                 let fid = machine.cpu.state.x[0];
@@ -2482,6 +2539,7 @@ pub fn run_linux_image(
                     0x8400_0000 | 0xc400_0000 => 0x0001_0001,
                     0x8400_0001..=0x8400_0012 => 0,
                     0xc400_0001..=0xc400_0012 => 0,
+                    0x8000_0000..=0x8000_0003 => 0,
                     _ => u64::MAX,
                 };
                 machine.cpu.state.x[0] = ret;

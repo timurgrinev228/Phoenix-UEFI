@@ -2316,6 +2316,41 @@ impl Host for UefiHost {
             // The event's return_address is the faulting guest PC; cpu.pc has
             // already advanced to the VBAR vector by the time report runs.
             let gpc = *return_address;
+            #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+            if class == 0x25
+                && *fault_address == Some(0xffff_8000_6f3f_d840)
+            {
+                use stela_engine::machine::Host as _;
+                static WLK: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if WLK.fetch_add(1, Ordering::Relaxed) < 3 {
+                    let far = 0xffff_8000_6f3f_d840u64;
+                    let mut q = |p: u64| -> u64 {
+                        let mut b = [0u8; 8];
+                        if self.read_ram(p, &mut b) { u64::from_le_bytes(b) } else { 0 }
+                    };
+                    let i0 = ((far >> 39) & 0x1ff) as u64;
+                    let i1 = ((far >> 30) & 0x1ff) as u64;
+                    let i2 = ((far >> 21) & 0x1ff) as u64;
+                    let i3 = ((far >> 12) & 0x1ff) as u64;
+                    let d0 = q(0x4142_b000u64.wrapping_add(i0 * 8));
+                    let pud = d0 & 0x000f_ffff_ffff_f000;
+                    let d1 = q(pud.wrapping_add(i1 * 8));
+                    let pmd = d1 & 0x000f_ffff_ffff_f000;
+                    let d2 = q(pmd.wrapping_add(i2 * 8));
+                    let pt = d2 & 0x000f_ffff_ffff_f000;
+                    let d3 = q(pt.wrapping_add(i3 * 8));
+                    crate::thunks::slog(b"LOWWALK idx=0x"); crate::thunks::slog_u64(i0);
+                    crate::thunks::slog(b","); crate::thunks::slog_u64(i1);
+                    crate::thunks::slog(b","); crate::thunks::slog_u64(i2);
+                    crate::thunks::slog(b","); crate::thunks::slog_u64(i3);
+                    crate::thunks::slog(b" pgd=0x"); crate::thunks::slog_u64(d0);
+                    crate::thunks::slog(b" pud=0x"); crate::thunks::slog_u64(d1);
+                    crate::thunks::slog(b" pmd=0x"); crate::thunks::slog_u64(d2);
+                    crate::thunks::slog(b" pte=0x"); crate::thunks::slog_u64(d3);
+                    crate::thunks::slog(b"\n");
+                }
+            }
             con.puts(b"FAULT class=");
             con.hex(class, 2);
             con.puts(b" iss=0x");
