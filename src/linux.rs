@@ -102,6 +102,36 @@ const SHADOW_FIXMAP_SLOTS: usize = 512;
 static SHADOW_FIXMAP_SEEN: [core::sync::atomic::AtomicU64; SHADOW_FIXMAP_SLOTS] =
     [const { core::sync::atomic::AtomicU64::new(u64::MAX) }; SHADOW_FIXMAP_SLOTS];
 
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+fn rewrite_slab_pmd(host: &mut crate::host::UefiHost) -> bool {
+    use stela_engine::machine::Host as _;
+    const PMD_ADDR: u64 = 0x0000_0000_2f3f_e000;
+    const PFN_MASK: u64 = 0x000f_ffff_e0_0000;
+    const OLD_PHYS: u64 = 0x0000_0000_2f40_0000;
+    const NEW_PHYS: u64 = 0x0000_0000_3e00_0000;
+    let mut bytes = [0u8; 8];
+    if !host.read_ram(PMD_ADDR, &mut bytes) {
+        return false;
+    }
+    let old = u64::from_le_bytes(bytes);
+    if old & PFN_MASK != OLD_PHYS {
+        return false;
+    }
+    let new = (old & !PFN_MASK) | NEW_PHYS;
+    if !host.write_ram(PMD_ADDR, &new.to_le_bytes()) {
+        return false;
+    }
+    static REWRITES: AtomicUsize = AtomicUsize::new(0);
+    if REWRITES.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::thunks::slog(b"PMD-REWRITE old=0x");
+        crate::thunks::slog_u64(old);
+        crate::thunks::slog(b" new=0x");
+        crate::thunks::slog_u64(new);
+        crate::thunks::slog(b"\n");
+    }
+    true
+}
+
 /// Stage changed guest fixmap PTEs into the shadow MMU. The table is one
 /// bounded 4 KiB guest page; only words that differ from the last staged
 /// value are forwarded. Called before `machine.run`, never from a callback.
@@ -180,6 +210,8 @@ const LDAR_FIX_PC: u64 = 0xffff_8000_803b_f250;
 // address (0xffff0000_...) from the page-to-virt arithmetic. Native code
 // stores freepointers through it; our host only maps the 0xffff8000_ alias.
 const SLAB_VA_FIX_PC: u64 = 0xffff_8000_803d_1c20;
+// rb_allocate_cpu_buffer(): the same raw page-to-virt producer as new_slab.
+const RB_VA_FIX_PC: u64 = 0xffff_8000_8021_aa34;
 const HVC_EXTRA_PCS: [u64; 5] = [
     0xffff_8000_814c_dca8, 0xffff_8000_814c_dd84, 0xffff_8000_814c_de54,
     0xffff_8000_814c_dfc0, 0xffff_8000_814c_e114,
@@ -1708,6 +1740,7 @@ pub fn run_linux_image(
         NODEDATA_FIX_PC,
         LDAR_FIX_PC,
         SLAB_VA_FIX_PC,
+        RB_VA_FIX_PC,
     ]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
@@ -1905,6 +1938,9 @@ pub fn run_linux_image(
         // the pending host PTE changes before any native code can run. No
         // flush is performed inside a run slice or from a host callback.
         sync_shadow_fixmap(&mut machine.host);
+        if rewrite_slab_pmd(&mut machine.host) {
+            machine.discard_blocks();
+        }
         machine.host.flush_pending();
         machine.refresh_mirrors();
         if now >= next_tick {
@@ -2495,6 +2531,23 @@ pub fn run_linux_image(
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         if let Stop::Breakpoint(pc) = stop {
+            if pc == RB_VA_FIX_PC {
+                let raw = 0xffff_0000_0000_0000u64
+                    .wrapping_add(machine.cpu.state.x[1].wrapping_shl(12));
+                let off = raw.wrapping_sub(0xffff_0000_0000_0000);
+                let alias = 0xffff_8000_8000_0000u64.wrapping_add(off);
+                machine.cpu.state.x[1] = alias;
+                machine.cpu.pc = pc + 4; // emulate `add x1, x0, x1, lsl #12`
+                static RBF: AtomicUsize = AtomicUsize::new(0);
+                if RBF.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::thunks::slog(b"RB-VA-FIX old=0x");
+                    crate::thunks::slog_u64(raw);
+                    crate::thunks::slog(b" new=0x");
+                    crate::thunks::slog_u64(alias);
+                    crate::thunks::slog(b"\n");
+                }
+                continue;
+            }
             if pc == SLAB_VA_FIX_PC {
                 let raw = 0xffff_0000_0000_0000u64
                     .wrapping_add(machine.cpu.state.x[22].wrapping_shl(12));
