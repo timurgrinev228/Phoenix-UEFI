@@ -2483,6 +2483,63 @@ pub fn run_linux_image(
                         crate::thunks::slog(b"\n");
                     }
                 }
+                static VM_DONE: AtomicBool = AtomicBool::new(false);
+                if VM_DONE.swap(true, Ordering::Relaxed) {
+                    machine.cpu.pc = pc + 4; // `paciasp`
+                    continue;
+                }
+                // Guest walk for the vmemmap VA shows PGD->PUD present but
+                // PMD missing. Install a contiguous set of 2 MiB PMD blocks
+                // backed by zeroed arena memory, and mirror them in the host
+                // x86 fixmap PDPT so native accesses reach the same frames.
+                let v = 0xffff_ffff_ede6_0000u64;
+                let i0 = ((v >> 39) & 0x1ff) * 8;
+                let i1 = ((v >> 30) & 0x1ff) * 8;
+                let first = 0x16au64;
+                let last = 0x170u64;
+                let back = 0x3f00_0000u64;
+                let mut rd = |off: u64| -> u64 {
+                    let mut b = [0u8; 8];
+                    if machine.host.read_ram(off, &mut b) { u64::from_le_bytes(b) } else { 0 }
+                };
+                let pgd_desc = rd(0x4142_b000u64.wrapping_add(i0));
+                let pud_table = pgd_desc & 0x000f_ffff_ffff_f000;
+                let pud_desc = rd(pud_table.wrapping_add(i1));
+                let pmd_table = pud_desc & 0x000f_ffff_ffff_f000;
+                let pml4 = crate::host::linux_pml4();
+                let pdpt = rd(pml4.wrapping_add(511 * 8)) & 0x000f_ffff_ffff_f000;
+                let pdfix = rd(pdpt.wrapping_add(511 * 8)) & 0x000f_ffff_ffff_f000;
+                let zero = [0u8; 4096];
+                for k in 0..(7 * 512) {
+                    let _ = machine.host.write_ram(
+                        back.wrapping_add(k as u64 * 4096), &zero);
+                }
+                let pts = crate::host::alloc_unreserved_pages(7);
+                if let Some(pt_base) = pts {
+                    for (n, idx) in (first..=last).enumerate() {
+                        let phys = back.wrapping_add(n as u64 * 0x20_0000);
+                        let pmd = phys | 0x701;
+                        let _ = machine.host.write_ram(
+                            pmd_table.wrapping_add(idx * 8), &pmd.to_le_bytes());
+                        let pt = pt_base.wrapping_add(n as u64 * 4096);
+                        for j in 0..512usize {
+                            let pte = phys.wrapping_add(j as u64 * 4096) | 0x7;
+                            let _ = machine.host.write_ram(
+                                pt.wrapping_add(j as u64 * 8), &pte.to_le_bytes());
+                        }
+                        let _ = machine.host.write_ram(
+                            pdfix.wrapping_add(idx * 8), &(pt | 0x7).to_le_bytes());
+                        if let Some(mmu) = crate::host::shadow_mmu() {
+                            mmu.sync_from_guest_pte(
+                                v & !0x1f_ffff | (idx << 21), pmd);
+                        }
+                    }
+                    let _ = crate::host::flush_pending();
+                    crate::thunks::slog(b"VMEMMAP-MAP va=0x"); crate::thunks::slog_u64(v);
+                    crate::thunks::slog(b" phys=0x"); crate::thunks::slog_u64(back);
+                    crate::thunks::slog(b" pmd=0x"); crate::thunks::slog_u64(pmd_table);
+                    crate::thunks::slog(b" count=7\n");
+                }
                 machine.cpu.pc = pc + 4; // `paciasp`
                 continue;
             }
