@@ -176,6 +176,10 @@ const RUNTIME_FIXUP_ORR_PC: u64 = 0xffff_8000_80c3_401c;
 const RUNTIME_FIXUP_PTR_ORR_PC: u64 = 0xffff_8000_80c3_3f74;
 const NODEDATA_FIX_PC: u64 = 0xffff_8000_803b_9fa4;
 const LDAR_FIX_PC: u64 = 0xffff_8000_803b_f250;
+// new_slab(): `add x22, x0, x22, lsl #12` builds the raw ARM64 linear-map
+// address (0xffff0000_...) from the page-to-virt arithmetic. Native code
+// stores freepointers through it; our host only maps the 0xffff8000_ alias.
+const SLAB_VA_FIX_PC: u64 = 0xffff_8000_803d_1c20;
 const HVC_EXTRA_PCS: [u64; 5] = [
     0xffff_8000_814c_dca8, 0xffff_8000_814c_dd84, 0xffff_8000_814c_de54,
     0xffff_8000_814c_dfc0, 0xffff_8000_814c_e114,
@@ -1703,6 +1707,7 @@ pub fn run_linux_image(
         RUNTIME_FIXUP_PTR_ORR_PC,
         NODEDATA_FIX_PC,
         LDAR_FIX_PC,
+        SLAB_VA_FIX_PC,
     ]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
@@ -2490,6 +2495,44 @@ pub fn run_linux_image(
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         if let Stop::Breakpoint(pc) = stop {
+            if pc == SLAB_VA_FIX_PC {
+                let raw = 0xffff_0000_0000_0000u64
+                    .wrapping_add(machine.cpu.state.x[22].wrapping_shl(12));
+                let off = raw.wrapping_sub(0xffff_0000_0000_0000);
+                // va_ram (0xffff8000_8000_0000) maps guest phys ram_base;
+                // the raw ARM64 linear offset is phys - ram_base, so adding
+                // it to va_ram yields the live host alias for the same page.
+                let alias = 0xffff_8000_8000_0000u64.wrapping_add(off);
+                machine.cpu.state.x[22] = alias;
+                machine.cpu.pc = pc + 4; // emulate `add x22, x0, x22, lsl #12`
+                let pml4 = crate::host::linux_pml4();
+                let pdpt = unsafe {
+                    core::ptr::read_volatile((pml4.wrapping_add(((alias >> 39) & 0x1ff) * 8)) as *const u64)
+                } & !0xfffu64;
+                let pd = unsafe {
+                    core::ptr::read_volatile((pdpt.wrapping_add(((alias >> 30) & 0x1ff) * 8)) as *const u64)
+                } & !0xfffu64;
+                let pte = unsafe {
+                    core::ptr::read_volatile((pd.wrapping_add(((alias >> 21) & 0x1ff) * 8)) as *const u64)
+                };
+                static VAF: AtomicUsize = AtomicUsize::new(0);
+                if VAF.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::thunks::slog(b"SLAB-VA-FIX old=0x");
+                    crate::thunks::slog_u64(raw);
+                    crate::thunks::slog(b" new=0x");
+                    crate::thunks::slog_u64(alias);
+                    crate::thunks::slog(b" pte=0x");
+                    crate::thunks::slog_u64(pte);
+                    crate::thunks::slog(b" pml4=0x");
+                    crate::thunks::slog_u64(pml4);
+                    let cr3: u64;
+                    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)) };
+                    crate::thunks::slog(b" cr3=0x");
+                    crate::thunks::slog_u64(cr3 & !0xfffu64);
+                    crate::thunks::slog(b"\n");
+                }
+                continue;
+            }
             if pc == LDAR_FIX_PC {
                 use stela_engine::machine::Host as _;
                 let va = machine.cpu.state.x[0];
