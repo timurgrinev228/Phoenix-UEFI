@@ -214,6 +214,13 @@ const VMAP_RAW_ORR_PCS: &[u64] = &[
     0xffff_8000_803a_8474,
     0xffff_8000_803a_84dc,
     0xffff_8000_803a_8534,
+    // vmap_range_noflush / free_vmap_area paths carry the same raw VA from
+    // x21/x24/x5 into a later `ldr`. Native code #GPs on every one of them.
+    0xffff_8000_803a_8ed4,
+    0xffff_8000_803a_8fe8,
+    0xffff_8000_803a_90c4,
+    0xffff_8000_803a_94ec,
+    0xffff_8000_803a_97ac,
 ];
 // Every `mov/orr xN,#0xffff000000000000` followed within 8 instructions by
 // `add xD,xC,xN,lsl #12` produces a raw ARM64 linear-map address. The host
