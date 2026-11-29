@@ -230,6 +230,11 @@ const VMAP_RAW_ORR_PCS: &[u64] = &[
     0xffff_8000_803a_90c4,
     0xffff_8000_803a_94ec,
     0xffff_8000_803a_97ac,
+    // __vunmap_range_noflush keeps the raw VA in x21 across the
+    // pud_clear_huge() call and loads through it at 0x803ad6e4.
+    0xffff_8000_803a_d68c,
+    0xffff_8000_803a_d714,
+    0xffff_8000_803a_d7a0,
 ];
 // Every `mov/orr xN,#0xffff000000000000` followed within 8 instructions by
 // `add xD,xC,xN,lsl #12` produces a raw ARM64 linear-map address. The host
