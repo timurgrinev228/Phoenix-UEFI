@@ -3,7 +3,7 @@
 
 use crate::clock::rdtsc;
 use crate::efi::Con;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use stela_compiler::x86_64::flag_word;
 use stela_compiler::GuestState;
 use stela_engine::machine::engine::{CodeWindow, Event, HostClock};
@@ -953,6 +953,28 @@ pub unsafe fn install_linux_mmu(
         crate::thunks::slog(b" host_pte=0x");
         crate::thunks::slog_u64(vm2_pte);
         crate::thunks::slog(b"\n");
+
+        // Build the matching guest hierarchy for that one 2 MiB block so
+        // interpreted accesses translate to the same scratch backing.
+        const GP0: u64 = 0x4142_a000; // swapper_pg_dir guest physical (TTBR1)
+        let pgd_entry = GP0 + 511 * 8;
+        let old_pgd = unsafe { core::ptr::read_volatile(pgd_entry as *const u64) };
+        if old_pgd & 1 == 0 {
+            if let Some(pdpt) = alloc_unreserved_pages(1) {
+                unsafe { core::ptr::write_bytes(pdpt as *mut u8, 0, 4096) };
+                let pgd_desc = pdpt | 0x3;
+                let pud_desc = 0x0068_0000_0000_0000u64 | vm2_backing | 0x701;
+                unsafe { core::ptr::write_volatile(pgd_entry as *mut u64, pgd_desc) };
+                unsafe { core::ptr::write_volatile((pdpt + 511 * 8) as *mut u64, pud_desc) };
+                crate::thunks::slog(b"GUEST-PT vmalloc va=0x");
+                crate::thunks::slog_u64(VM2_VA);
+                crate::thunks::slog(b" pgd=0x");
+                crate::thunks::slog_u64(pgd_desc);
+                crate::thunks::slog(b" pud=0x");
+                crate::thunks::slog_u64(pud_desc);
+                crate::thunks::slog(b"\n");
+            }
+        }
     }
     // Pre-seed host mappings for the ARM64 vmalloc window the kernel uses
     // while unflattening/sparsely populating memory. Backing pages come from
@@ -1119,6 +1141,51 @@ pub struct UefiHost {
 }
 
 impl UefiHost {
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+    fn install_vm2_guest_pmd(&mut self) {
+        use stela_engine::machine::system::Register as SysReg;
+        const VA: u64 = 0xffff_ffff_c20d_0500;
+        const BACK: u64 = 0x3f20_0000;
+        static DONE: AtomicBool = AtomicBool::new(false);
+        if DONE.load(Ordering::Relaxed) || self.cpu.is_null() || !linux_mmu_ready() {
+            return;
+        }
+        let mut table = unsafe { (*self.cpu).registers.get(SysReg::TTBR1_EL1, 0) }
+            & 0x0000_ffff_ffff_f000;
+        let mut bytes = [0u8; 8];
+        for (index, shift) in [39u32, 30].iter().enumerate() {
+            if !self.read_ram(table.wrapping_add(((VA >> shift) & 0x1ff) * 8), &mut bytes) {
+                return;
+            }
+            let word = u64::from_le_bytes(bytes);
+            if word & 3 != 3 {
+                return;
+            }
+            table = word & 0x0000_ffff_ffff_f000;
+            let _ = index;
+        }
+        let slot = table.wrapping_add(((VA >> 21) & 0x1ff) * 8);
+        if !self.read_ram(slot, &mut bytes) {
+            return;
+        }
+        let old = u64::from_le_bytes(bytes);
+        if old & 1 != 0 {
+            DONE.store(true, Ordering::Release);
+            return;
+        }
+        let desc = 0x0068_0000_0000_0000u64 | BACK | 0x701;
+        if self.write_ram(slot, &desc.to_le_bytes()) {
+            DONE.store(true, Ordering::Release);
+            crate::thunks::slog(b"GUEST-PMD-FIX va=0x");
+            crate::thunks::slog_u64(VA);
+            crate::thunks::slog(b" slot=0x");
+            crate::thunks::slog_u64(slot);
+            crate::thunks::slog(b" desc=0x");
+            crate::thunks::slog_u64(desc);
+            crate::thunks::slog(b"\n");
+        }
+    }
+
     /// Physical page of a guest `clear_page()` destination. Linear aliases
     /// are a direct subtraction; the fixmap window is walked through TTBR1.
     #[cfg(feature = "linux-boot")]
@@ -1521,6 +1588,8 @@ impl Host for UefiHost {
     fn discard_code(&mut self) {}
 
     unsafe fn execute(&mut self, code: NativeCode, guest: &mut GuestState) -> NativeExit {
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        self.install_vm2_guest_pmd();
         #[cfg(feature = "linux-boot")]
         if !self.cpu.is_null() {
             let pc = (*self.cpu).pc;
