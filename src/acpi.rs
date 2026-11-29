@@ -10,11 +10,12 @@
 use crate::efi::Guid;
 
 /// EFI ACPI 2.0 RSDP configuration-table GUID.
+/// Standard ACPI 2.0 RSDP GUID (linux/include/linux/efi.h:364).
 pub const ACPI_2_0_RSDP: Guid = Guid {
-    data1: 0x5e8a_361b,
-    data2: 0x2e31,
-    data3: 0x4f0f,
-    data4: [0xbf, 0x33, 0xcc, 0xb5, 0x60, 0x48, 0x8a, 0x87],
+    data1: 0x8868_e871,
+    data2: 0xe4f1,
+    data3: 0x11d3,
+    data4: [0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81],
 };
 
 /// Legacy ACPI 1.0 configuration-table GUID (points at the same RSDP).
@@ -265,6 +266,14 @@ pub unsafe fn install(arena: *mut u8, alloc_off: &mut usize) -> (u64, usize) {
     for i in 0..g.len() {
         let e = entries.add(i);
         e.write(ConfigEntry { guid: g[i], table: tables[i] });
+        #[cfg(target_os = "uefi")]
+        {
+            crate::thunks::slog(b"CFG-GUID-FIX idx=");
+            crate::thunks::slog_u64(i as u64);
+            crate::thunks::slog(b" guid=0x");
+            crate::thunks::slog_u64(g[i].data1 as u64);
+            crate::thunks::slog(b"\n");
+        }
     }
     (config as u64, g.len())
 }
