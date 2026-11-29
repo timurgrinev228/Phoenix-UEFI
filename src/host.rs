@@ -1596,6 +1596,29 @@ impl Host for UefiHost {
             core::ptr::write_volatile(0x6_0000usize as *mut u64, pc);
             core::ptr::write_volatile(0x6_0008usize as *mut u64, guest.x.as_ptr() as u64);
             core::ptr::write_volatile(0x6_0010usize as *mut u64, core::ptr::addr_of!(guest.x[30]) as u64);
+            // struct-page pointers are produced as raw ARM linear VAs
+            // (0xffff0000_0000_0000 + off) and can be reloaded from per-CPU
+            // arrays after the producing instruction's hook ran. The x86
+            // range check rejects that form with #GP when native code next
+            // dereferences it. Only the low struct-page window is rewritten;
+            // per-CPU VAs (0xffff0000_7fa0_...) and every other value stay
+            // exactly as the guest left them.
+            static RAWPG: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            for (index, value) in guest.x.iter_mut().enumerate() {
+                if (*value >> 32) == 0xffff_0000 && (*value as u32) < 0x1000_0000 {
+                    let alias = 0xffff_8000_8000_0000u64
+                        .wrapping_add(*value & 0x0000_ffff_ffff_ffff);
+                    *value = alias;
+                    if RAWPG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 20 {
+                        crate::thunks::slog(b"RAWPG x");
+                        crate::thunks::slog_u64(index as u64);
+                        crate::thunks::slog(b" 0x");
+                        crate::thunks::slog_u64(alias);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+            }
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         {
