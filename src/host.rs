@@ -934,6 +934,26 @@ pub unsafe fn install_linux_mmu(
     // reachable until the console is switched off.
     set(pml4, 511, pdpt | 0x7);
     set(pdpt, 511, pd_fix | 0x7);
+    // Pre-seed the one vmalloc 2 MiB leaf the kernel touches early. The
+    // guest installs its own PTE later; a private zeroed host page keeps the
+    // first native access from faulting while staying off guest RAM.
+    const VM2_VA: u64 = 0xffff_ffff_c20d_0500;
+    let mut vm2_backing = 0u64;
+    // Fixed 2 MiB-aligned frame outside guest RAM and outside the windows
+    // already used by the loader (firmware AllocatePages refused alignment 9).
+    vm2_backing = 0x3f20_0000;
+    {
+        core::ptr::write_bytes(vm2_backing as *mut u8, 0, 0x20_0000);
+        let vm2_pte = vm2_backing | 0x8f;
+        set(pd_fix, ((VM2_VA >> 21) & 0x1ff) as usize, vm2_pte);
+        crate::thunks::slog(b"VM2-PRESEED va=0x");
+        crate::thunks::slog_u64(VM2_VA);
+        crate::thunks::slog(b" phys=0x");
+        crate::thunks::slog_u64(vm2_backing);
+        crate::thunks::slog(b" host_pte=0x");
+        crate::thunks::slog_u64(vm2_pte);
+        crate::thunks::slog(b"\n");
+    }
     // Pre-seed host mappings for the ARM64 vmalloc window the kernel uses
     // while unflattening/sparsely populating memory. Backing pages come from
     // the TOP of the post-EBS arena, never guest RAM. 16 x 2 MiB huge PTEs.
