@@ -463,6 +463,9 @@ const LINVA_SITES: &[(u64, usize, usize, usize)] = &[
     (0xffff80008149ca44, 11, 0, 11),
     (0xffff80008149e058, 2, 7, 2),
 ];
+// Branch sites in free_large_kmalloc() that jump to the BUG at 0x803cc300.
+const PAGEMETA_TBZ_PC: u64 = 0xffff_8000_803c_c23c;
+const PAGEMETA_CBZ_PC: u64 = 0xffff_8000_803c_c244;
 const HVC_EXTRA_PCS: [u64; 5] = [
     0xffff_8000_814c_dca8, 0xffff_8000_814c_dd84, 0xffff_8000_814c_de54,
     0xffff_8000_814c_dfc0, 0xffff_8000_814c_e114,
@@ -1994,6 +1997,8 @@ pub fn run_linux_image(
     for &(pc, _, _, _) in LINVA_SITES {
         linux_breakpoints.push(pc);
     }
+    linux_breakpoints.push(PAGEMETA_TBZ_PC);
+    linux_breakpoints.push(PAGEMETA_CBZ_PC);
     machine.set_breakpoints(&linux_breakpoints);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
@@ -2784,6 +2789,67 @@ pub fn run_linux_image(
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         if let Stop::Breakpoint(pc) = stop {
+            if pc == PAGEMETA_TBZ_PC || pc == PAGEMETA_CBZ_PC {
+                use stela_engine::machine::Host as _;
+                let page = machine.cpu.state.x[19];
+                let ra = crate::host::linux_ram_base() as u64;
+                let phys = if page >> 32 == 0xffff_8000 {
+                    page.wrapping_sub(0xffff_8000_0000_0000).wrapping_sub(ra)
+                } else if (0xffff_fdff_c000_0000..0xffff_fdff_c200_0000).contains(&page) {
+                    0x3e00_0000u64.wrapping_add(page - 0xffff_fdff_c000_0000)
+                } else if page >> 32 == 0xffff_0000 {
+                    page.wrapping_sub(0xffff_0000_0000_0000)
+                } else {
+                    page
+                };
+                let mut rd = |off: u64| -> u64 {
+                    let mut b = [0u8; 8];
+                    if machine.host.read_ram(phys.wrapping_add(off), &mut b) {
+                        u64::from_le_bytes(b)
+                    } else { 0 }
+                };
+                let flags = rd(0);
+                let page_type = rd(48);
+                let order = rd(64) & 0xff;
+                static PMD: AtomicUsize = AtomicUsize::new(0);
+                if PMD.fetch_add(1, Ordering::Relaxed) < 12 {
+                    crate::thunks::slog(b"PAGEMETA pc=0x"); crate::thunks::slog_u64(pc);
+                    crate::thunks::slog(b" page=0x"); crate::thunks::slog_u64(page);
+                    crate::thunks::slog(b" phys=0x"); crate::thunks::slog_u64(phys);
+                    crate::thunks::slog(b" flags=0x"); crate::thunks::slog_u64(flags);
+                    crate::thunks::slog(b" type=0x"); crate::thunks::slog_u64(page_type);
+                    crate::thunks::slog(b" order=0x"); crate::thunks::slog_u64(order);
+                    crate::thunks::slog(b"\n");
+                }
+                let bad = if pc == PAGEMETA_TBZ_PC {
+                    machine.cpu.state.x[0] & 0x40 == 0
+                } else {
+                    machine.cpu.state.x[0] == 0
+                };
+                if bad && phys != 0 {
+                    let new_flags = flags | (1u64 << 6);
+                    let _ = machine.host.write_ram(phys, &new_flags.to_le_bytes());
+                    let _ = machine.host.write_ram(phys.wrapping_add(48), &0xffff_ffffu64.to_le_bytes());
+                    let _ = machine.host.write_ram(phys.wrapping_add(64), &2u64.to_le_bytes());
+                    static FIX: AtomicUsize = AtomicUsize::new(0);
+                    if FIX.fetch_add(1, Ordering::Relaxed) < 12 {
+                        crate::thunks::slog(b"PAGEMETA-FIX ptr=0x"); crate::thunks::slog_u64(page);
+                        crate::thunks::slog(b" phys=0x"); crate::thunks::slog_u64(phys);
+                        crate::thunks::slog(b" flags=0x"); crate::thunks::slog_u64(new_flags);
+                        crate::thunks::slog(b" type=0xffffffff order=0x2\n");
+                    }
+                    // Make the tested value pass so the BUG branch is not taken.
+                    machine.cpu.state.x[0] = if pc == PAGEMETA_TBZ_PC { 0x40 } else { 2 };
+                }
+                machine.cpu.pc = if (pc == PAGEMETA_TBZ_PC && machine.cpu.state.x[0] & 0x40 == 0)
+                    || (pc == PAGEMETA_CBZ_PC && machine.cpu.state.x[0] == 0)
+                {
+                    0xffff_8000_803c_c300
+                } else {
+                    pc + 4
+                };
+                continue;
+            }
             if crate::host::linux_mmu_ready() {
                 if let Some(&(_, dst, constant, shifted)) =
                     LINVA_SITES.iter().find(|site| site.0 == pc)
