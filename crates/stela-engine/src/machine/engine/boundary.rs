@@ -197,6 +197,17 @@ pub trait Host {
         None
     }
 
+    /// Physical address of a host alias of guest RAM, for hosts that map a
+    /// guest linear window into their own address space. Exclusive accesses
+    /// through such an alias bypass the guest MMU and use guest RAM directly,
+    /// just as ordinary native loads and stores already do.
+    fn guest_alias_phys(&self, _va: u64) -> Option<u64> {
+        None
+    }
+
+    /// Optional bounded diagnostic for accepted alias exclusives.
+    fn log_exclusive_alias(&mut self, _va: u64, _phys: u64) {}
+
     /// Read guest RAM. False when any byte is not RAM.
     fn read_ram(&mut self, physical: u64, buffer: &mut [u8]) -> bool;
 

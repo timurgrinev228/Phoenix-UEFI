@@ -453,6 +453,7 @@ static BOUNCE_PTR: AtomicUsize = AtomicUsize::new(0);
 static LINUX_MMU_READY: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "linux-boot")]
 static LINUX_RAM_BASE: AtomicUsize = AtomicUsize::new(0);
+static LINUX_RAM_SIZE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "linux-boot")]
 /// Host 4 KiB tables and guest `bm_pte` tables for the three 2 MiB blocks
 /// that hold the arm64 fixmap (`pd_fix` indices 506..508).
@@ -891,6 +892,7 @@ pub unsafe fn install_linux_mmu(
 
     let va_offset = HIGH_VA.wrapping_add(ram_base);
     LINUX_RAM_BASE.store(ram_base as usize, Ordering::Relaxed);
+    LINUX_RAM_SIZE.store(ram_size, Ordering::Relaxed);
     FIX_DTB_PHYS.store(dtb_phys, Ordering::Relaxed);
     let va_ram = va_offset.wrapping_add(ram_base);
     let va_gic = va_offset.wrapping_add(0x0800_0000);
@@ -1446,6 +1448,27 @@ impl Host for UefiHost {
     fn invalidate_translations(&mut self) {}
 
     fn placement(&self) -> Placement { Placement::FiveLevel }
+
+    fn guest_alias_phys(&self, va: u64) -> Option<u64> {
+        let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
+        let size = LINUX_RAM_SIZE.load(Ordering::Relaxed) as u64;
+        if base == 0 || size == 0 || va >> 32 != 0xffff_8000 {
+            return None;
+        }
+        let phys = va.wrapping_sub(0xffff_8000_0000_0000).wrapping_sub(base);
+        (phys >= base && phys - base < size).then_some(phys)
+    }
+
+    fn log_exclusive_alias(&mut self, va: u64, phys: u64) {
+        static LOG: AtomicUsize = AtomicUsize::new(0);
+        if LOG.fetch_add(1, Ordering::Relaxed) < 40 {
+            crate::thunks::slog(b"EXCL-ACCEPT va=0x");
+            crate::thunks::slog_u64(va);
+            crate::thunks::slog(b" phys=0x");
+            crate::thunks::slog_u64(phys);
+            crate::thunks::slog(b"\n");
+        }
+    }
 
     fn code_window(&self) -> Option<CodeWindow> {
         Some(CodeWindow {

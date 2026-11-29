@@ -52,7 +52,93 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
     }
 
+    /// Exclusive through a host alias of guest RAM. Ordinary native loads and
+    /// stores already bypass the guest MMU for these addresses; exclusives
+    /// must do the same, using the host's physical mapping directly.
+    fn alias_exclusive(&mut self, operand: Operand, physical: u64, address: u64) -> Step {
+        self.host.log_exclusive_alias(address, physical);
+        let Operand::Transfer {
+            element_bytes,
+            data,
+            kind,
+            ..
+        } = operand
+        else {
+            self.cpu.monitor = None;
+            return self.next();
+        };
+        let registers = match data {
+            Data::Scalar(register) => [Some(register), None],
+            Data::Pair(pair) => pair.map(Some),
+        };
+        let count = registers.iter().flatten().count() as u64;
+        let size = u64::from(element_bytes) * count;
+        let granule = physical & !(RESERVATION_GRANULE - 1);
+        let mut words = [0u8; 16];
+        let bytes = &mut words[..size as usize];
+        match kind {
+            Kind::Load { .. } => {
+                if !self.host.read_ram(physical, bytes) {
+                    return Err(self.unsupported(RequirementKind::Native(
+                        "an alias exclusive load outside guest RAM",
+                    )));
+                }
+                let mut reservation = Reservation {
+                    granule,
+                    bytes: [0; RESERVATION_GRANULE as usize],
+                };
+                if !self.host.read_ram(granule, &mut reservation.bytes) {
+                    return Err(self.unsupported(RequirementKind::Native(
+                        "an alias exclusive granule outside guest RAM",
+                    )));
+                }
+                let offset = (physical - granule) as usize;
+                reservation.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+                self.cpu.monitor = Some(reservation);
+                for (index, register) in registers.iter().enumerate() {
+                    if let Some(register) = register {
+                        let start = index * usize::from(element_bytes);
+                        let mut value = [0u8; 8];
+                        value[..usize::from(element_bytes)]
+                            .copy_from_slice(&bytes[start..start + usize::from(element_bytes)]);
+                        self.write_register(*register, u64::from_le_bytes(value));
+                    }
+                }
+            }
+            Kind::Store { status, .. } => {
+                let last = (physical + size - 1) & !(RESERVATION_GRANULE - 1);
+                let passed = self
+                    .cpu
+                    .monitor
+                    .is_some_and(|reservation| reservation.granule == granule)
+                    && last == granule;
+                self.cpu.monitor = None;
+                let mut stored = false;
+                if passed {
+                    for (index, register) in registers.iter().enumerate() {
+                        if let Some(register) = register {
+                            let start = index * usize::from(element_bytes);
+                            let value = self.read_register(*register).to_le_bytes();
+                            bytes[start..start + usize::from(element_bytes)]
+                                .copy_from_slice(&value[..usize::from(element_bytes)]);
+                        }
+                    }
+                    stored = self.host.write_ram(physical, bytes);
+                }
+                self.write_register(status, u64::from(!stored));
+            }
+        }
+        self.next()
+    }
+
     pub(super) fn exclusive(&mut self, operand: Operand) -> Step {
+        let address = match operand {
+            Operand::Transfer { base, .. } => self.read_register(base),
+            _ => 0,
+        };
+        if let Some(physical) = self.host.guest_alias_phys(address) {
+            return self.alias_exclusive(operand, physical, address);
+        }
         self.adopt_native_monitor();
         // Serialized PEs share one host core: the snapshot monitor below
         // observes every other PE's write between slices (`observe_writes`).
