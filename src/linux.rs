@@ -2591,8 +2591,12 @@ pub fn run_linux_image(
                     let slab = 0xffff_8000_818a_6ed4u64
                         .wrapping_sub(0xffff_8000_0000_0000)
                         .wrapping_sub(ram_base);
-                    let _ = machine.host.write_ram(slab, &2u32.to_le_bytes());
-                    crate::thunks::slog(b"SLAB-FIX field=slab_state val=2\n");
+                    // Native kernel is DOWN here and sets PARTIAL itself after
+                    // create_boot_cache(kmem_cache_node). Keeping DOWN makes
+                    // init_kmem_cache_nodes() use early_kmem_cache_node_alloc()
+                    // instead of allocating from the not-yet-usable cache.
+                    let _ = machine.host.write_ram(slab, &0u32.to_le_bytes());
+                    crate::thunks::slog(b"SLAB-FIX field=slab_state val=0\n");
                 }
                 machine.cpu.pc = pc + 4; // `paciasp`
                 continue;
@@ -2823,6 +2827,8 @@ pub fn run_linux_image(
                 continue;
             }
             if pc == NODE_ALLOC_PC {
+                use stela_engine::machine::Host as _;
+                let node = machine.cpu.state.x[0] & 0xffff_ffff;
                 let size = 9344u64;
                 let pages = size.div_ceil(4096);
                 let phys = match crate::host::alloc_unreserved_pages(pages) {
@@ -2835,11 +2841,24 @@ pub fn run_linux_image(
                 };
                 let va = phys.wrapping_add(0xffff_8000_0000_0000)
                     .wrapping_add(crate::host::linux_ram_base());
+                // alloc_node_data() normally stores the new pgdat in
+                // node_data[nid] before returning. This shim replaces the
+                // whole function, so publish the pointer here; otherwise
+                // free_area_init() builds zones for a NULL pgdat and the
+                // zonelist zone pointers stay zero, making every later
+                // alloc_pages() fail with -ENOMEM.
+                let slot = 0xffff_8000_818c_d1e0u64.wrapping_add(node * 8);
+                let slot_phys = slot
+                    .wrapping_sub(0xffff_8000_0000_0000)
+                    .wrapping_sub(crate::host::linux_ram_base() as u64);
+                let _ = machine.host.write_ram(slot_phys, &va.to_le_bytes());
                 machine.cpu.state.x[0] = va;
                 machine.cpu.pc = machine.cpu.state.x[30];
                 crate::thunks::slog(b"NODEALLOC pages=0x"); crate::thunks::slog_u64(pages);
                 crate::thunks::slog(b" phys=0x"); crate::thunks::slog_u64(phys);
                 crate::thunks::slog(b" va=0x"); crate::thunks::slog_u64(va);
+                crate::thunks::slog(b" node="); crate::thunks::slog_u64(node);
+                crate::thunks::slog(b" slot=0x"); crate::thunks::slog_u64(slot);
                 crate::thunks::slog(b"\n");
                 continue;
             }
