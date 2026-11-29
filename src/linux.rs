@@ -1770,10 +1770,7 @@ pub fn run_linux_image(
     cpu.pstate.daif = 0; // unmask D/A/I/F from the first instruction
     cpu.registers.set(Register::CNTFRQ_EL0, 0, CNTFRQ_HZ);
     cpu.registers.set(Register::CNTHCTL_EL2, 0, 0b11);
-    // The engine exposes the virtual GICv3 CPU interface: route EL1 ICC_*
-    // accesses through FMO/IMO, otherwise reads such as ICC_PMR_EL1 are
-    // UNDEFINED and the kernel takes an Oops in gic_has_group0().
-    cpu.registers.set(Register::HCR_EL2, 0, (1 << 3) | (1 << 4));
+    cpu.registers.set(Register::HCR_EL2, 0, 0);
     // GICv3 CPU interface: let EL1 read ICC_SRE_EL1 (SRE|DFB|DIC) and use
     // group 1 with an unmasked priority. Without SRE the kernel's
     // gic_has_group0() MRS traps with an undefined-instruction Oops.
