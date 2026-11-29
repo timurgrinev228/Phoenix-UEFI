@@ -175,6 +175,7 @@ const ALT_PATCH_PC: u64 = 0xffff_8000_80c4_26b0;
 const RUNTIME_FIXUP_ORR_PC: u64 = 0xffff_8000_80c3_401c;
 const RUNTIME_FIXUP_PTR_ORR_PC: u64 = 0xffff_8000_80c3_3f74;
 const NODEDATA_FIX_PC: u64 = 0xffff_8000_803b_9fa4;
+const LDAR_FIX_PC: u64 = 0xffff_8000_803b_f250;
 const HVC_EXTRA_PCS: [u64; 5] = [
     0xffff_8000_814c_dca8, 0xffff_8000_814c_dd84, 0xffff_8000_814c_de54,
     0xffff_8000_814c_dfc0, 0xffff_8000_814c_e114,
@@ -1701,6 +1702,7 @@ pub fn run_linux_image(
         RUNTIME_FIXUP_ORR_PC,
         RUNTIME_FIXUP_PTR_ORR_PC,
         NODEDATA_FIX_PC,
+        LDAR_FIX_PC,
     ]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
@@ -2464,6 +2466,25 @@ pub fn run_linux_image(
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         if let Stop::Breakpoint(pc) = stop {
+            if pc == LDAR_FIX_PC {
+                use stela_engine::machine::Host as _;
+                let va = machine.cpu.state.x[0];
+                let phys = va.wrapping_sub(0xffff_8000_0000_0000)
+                    .wrapping_sub(crate::host::linux_ram_base());
+                let mut b = [0u8; 4];
+                let val = if machine.host.read_ram(phys, &mut b) {
+                    u32::from_le_bytes(b)
+                } else { 0 };
+                machine.cpu.state.x[8] = val as u64;
+                machine.cpu.pc = pc + 4;
+                static LF: AtomicUsize = AtomicUsize::new(0);
+                if LF.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::thunks::slog(b"LDAR-EMUL va=0x"); crate::thunks::slog_u64(va);
+                    crate::thunks::slog(b" val=0x"); crate::thunks::slog_u64(val as u64);
+                    crate::thunks::slog(b"\n");
+                }
+                continue;
+            }
             if pc == NODEDATA_FIX_PC {
                 use stela_engine::machine::Host as _;
                 let ram_base = crate::host::linux_ram_base() as u64;

@@ -2395,6 +2395,32 @@ impl Host for UefiHost {
                     crate::thunks::slog(b"\n");
                 }
             }
+            #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+            if class == 0 && gpc == 0xffff_8000_803b_f250 && !self.cpu.is_null() {
+                static ALOG: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if ALOG.fetch_add(1, Ordering::Relaxed) < 2 {
+                    use stela_engine::machine::Host as _;
+                    let cpu = unsafe { &*(self.cpu as *const stela_engine::machine::Cpu) };
+                    let alias = 0xffff_8000_0000_0000u64
+                        .wrapping_add(LINUX_RAM_BASE.load(Ordering::Relaxed) as u64);
+                    let mut sw = |off: u64| -> u64 {
+                        let mut b = [0u8; 8];
+                        let p = cpu.state.sp.wrapping_add(off).wrapping_sub(alias);
+                        if self.read_ram(p, &mut b) { u64::from_le_bytes(b) } else { 0 }
+                    };
+                    crate::thunks::slog(b"ALLOCF pc=0x"); crate::thunks::slog_u64(gpc);
+                    for i in 0..8u64 {
+                        crate::thunks::slog(b" x"); crate::thunks::slog_u64(i);
+                        crate::thunks::slog(b"=0x"); crate::thunks::slog_u64(cpu.state.x[i as usize]);
+                    }
+                    for off in [0u64, 8, 16, 24] {
+                        crate::thunks::slog(b" s"); crate::thunks::slog_u64(off);
+                        crate::thunks::slog(b"=0x"); crate::thunks::slog_u64(sw(off));
+                    }
+                    crate::thunks::slog(b"\n");
+                }
+            }
             con.puts(b"FAULT class=");
             con.hex(class, 2);
             con.puts(b" iss=0x");
