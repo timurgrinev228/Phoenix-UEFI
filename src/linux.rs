@@ -2562,6 +2562,14 @@ pub fn run_linux_image(
                     crate::thunks::slog(b" pmd=0x"); crate::thunks::slog_u64(pmd_table);
                     crate::thunks::slog(b" count=7\n");
                 }
+                {
+                    use stela_engine::machine::Host as _;
+                    let slab = 0xffff_8000_818a_6ed4u64
+                        .wrapping_sub(0xffff_8000_0000_0000)
+                        .wrapping_sub(ram_base);
+                    let _ = machine.host.write_ram(slab, &2u32.to_le_bytes());
+                    crate::thunks::slog(b"SLAB-FIX field=slab_state val=2\n");
+                }
                 machine.cpu.pc = pc + 4; // `paciasp`
                 continue;
             }
