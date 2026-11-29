@@ -246,9 +246,13 @@ const ICC_WRITES: &[(u64, stela_engine::machine::system::Register, usize)] = &[
 /// `gic_dist_init`: `and w3, w0, #0x1f` after reading GICD_TYPER. The
 /// emulated MMIO read returns 0 here, so the kernel reports 0 SPIs.
 const GIC_TYPER_PC: u64 = 0xffff_8000_8149_df64;
-/// `arch_timer_starting_cpu`: `ldar w19, [x20]` on the counter access
-/// sequence. This site is not covered by the existing LDAR_FIX_PC.
-const TIMER_LDAR_PC: u64 = 0xffff_8000_801a_ba70;
+/// LDAR sites in the timer/clocksource path that the JIT leaves as UDF.
+/// Tuple: (PC, destination register, base register).
+#[cfg(target_os = "uefi")]
+const TIMER_LDARS: &[(u64, usize, usize)] = &[
+    (0xffff_8000_801a_ba70, 19, 20),
+    (0xffff_8000_801a_bd34, 1, 0),
+];
 const GIC_VALIDATE_PCS: &[u64] = &[
     0xffff_8000_8149_8584, // distributor PIDR2
     0xffff_8000_8149_ba58, // redistributor PIDR2 (gic_iterate_rdists)
@@ -2075,7 +2079,9 @@ pub fn run_linux_image(
     linux_breakpoints.extend_from_slice(PTE_CLEAR_MOV_PCS);
     linux_breakpoints.extend_from_slice(GIC_VALIDATE_PCS);
     linux_breakpoints.push(GIC_TYPER_PC);
-    linux_breakpoints.push(TIMER_LDAR_PC);
+    for &(pc, _, _) in TIMER_LDARS {
+        linux_breakpoints.push(pc);
+    }
     for &(pc, _, _) in ICC_READS {
         linux_breakpoints.push(pc);
     }
@@ -3200,9 +3206,9 @@ pub fn run_linux_image(
                 machine.cpu.pc = pc + 4; // `paciasp` is a no-op
                 continue;
             }
-            if pc == TIMER_LDAR_PC {
+            if let Some(&(_, dst, base)) = TIMER_LDARS.iter().find(|&&(at, _, _)| at == pc) {
                 use stela_engine::machine::Host as _;
-                let va = machine.cpu.state.x[20];
+                let va = machine.cpu.state.x[base];
                 let phys = va.wrapping_sub(0xffff_8000_0000_0000)
                     .wrapping_sub(crate::host::linux_ram_base());
                 let mut b = [0u8; 4];
@@ -3211,8 +3217,8 @@ pub fn run_linux_image(
                 } else {
                     0
                 };
-                machine.cpu.state.x[19] = val as u64;
-                machine.cpu.pc = pc + 4; // `ldar w19, [x20]`
+                machine.cpu.state.x[dst] = val as u64;
+                machine.cpu.pc = pc + 4; // `ldar wD, [xB]`
                 static TLD: AtomicUsize = AtomicUsize::new(0);
                 if TLD.fetch_add(1, Ordering::Relaxed) < 4 {
                     crate::thunks::slog(b"TIMER-LDAR va=0x");
@@ -3280,7 +3286,9 @@ pub fn run_linux_image(
                 };
                 static GICV: AtomicUsize = AtomicUsize::new(0);
                 if GICV.fetch_add(1, Ordering::Relaxed) < 8 {
-                    crate::thunks::slog(b"GIC-PIDR2 read=0x");
+                    crate::thunks::slog(b"GIC-PIDR2 pc=0x");
+                    crate::thunks::slog_u64(pc);
+                    crate::thunks::slog(b" read=0x");
                     crate::thunks::slog_u64(read as u64);
                     crate::thunks::slog(b" used=0x");
                     crate::thunks::slog_u64(patched as u64);
