@@ -174,6 +174,7 @@ const PCPU_ALLOC_FIRST_PC: u64 = 0xffff_8000_8147_184c;
 const ALT_PATCH_PC: u64 = 0xffff_8000_80c4_26b0;
 const RUNTIME_FIXUP_ORR_PC: u64 = 0xffff_8000_80c3_401c;
 const RUNTIME_FIXUP_PTR_ORR_PC: u64 = 0xffff_8000_80c3_3f74;
+const NODEDATA_FIX_PC: u64 = 0xffff_8000_803b_9fa4;
 const HVC_EXTRA_PCS: [u64; 5] = [
     0xffff_8000_814c_dca8, 0xffff_8000_814c_dd84, 0xffff_8000_814c_de54,
     0xffff_8000_814c_dfc0, 0xffff_8000_814c_e114,
@@ -1699,6 +1700,7 @@ pub fn run_linux_image(
         ALT_PATCH_PC,
         RUNTIME_FIXUP_ORR_PC,
         RUNTIME_FIXUP_PTR_ORR_PC,
+        NODEDATA_FIX_PC,
     ]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
@@ -2462,6 +2464,28 @@ pub fn run_linux_image(
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         if let Stop::Breakpoint(pc) = stop {
+            if pc == NODEDATA_FIX_PC {
+                use stela_engine::machine::Host as _;
+                let ram_base = crate::host::linux_ram_base() as u64;
+                let slot = 0xffff_8000_818c_d1e0u64
+                    .wrapping_sub(0xffff_8000_0000_0000).wrapping_sub(ram_base);
+                let mut b = [0u8; 8];
+                let cur = if machine.host.read_ram(slot, &mut b) {
+                    u64::from_le_bytes(b)
+                } else { 0 };
+                if cur == 0 {
+                    if let Some(phys) = crate::host::alloc_unreserved_pages(16) {
+                        let va = phys.wrapping_add(0xffff_8000_0000_0000)
+                            .wrapping_add(ram_base);
+                        let _ = machine.host.write_ram(slot, &va.to_le_bytes());
+                        crate::thunks::slog(b"NODEDATA-FIX phys=0x"); crate::thunks::slog_u64(phys);
+                        crate::thunks::slog(b" va=0x"); crate::thunks::slog_u64(va);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+                machine.cpu.pc = pc + 4; // `paciasp`
+                continue;
+            }
             if pc == RUNTIME_FIXUP_ORR_PC || pc == RUNTIME_FIXUP_PTR_ORR_PC {
                 let raw = machine.cpu.state.x[2] | 0xffff_0000_0000_0000;
                 let alias = if raw >> 32 == 0xffff_0000
