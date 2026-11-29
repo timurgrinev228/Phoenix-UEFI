@@ -255,7 +255,8 @@ const TIMER_LDARS: &[(u64, usize, usize)] = &[
 ];
 const GIC_VALIDATE_PCS: &[u64] = &[
     0xffff_8000_8149_8584, // distributor PIDR2
-    0xffff_8000_8149_ba58, // redistributor PIDR2 (gic_iterate_rdists)
+    0xffff_8000_8149_ba58, // redistributor PIDR2 (alternate path)
+    0xffff_8000_806e_f7d0, // gic_iterate_rdists: GICR_PIDR2 check
 ];
 const PTE_CLEAR_MOV_PCS: &[u64] = &[
     0xffff_8000_8003_bd50,
