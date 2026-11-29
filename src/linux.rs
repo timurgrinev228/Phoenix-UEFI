@@ -206,6 +206,11 @@ const RUNTIME_FIXUP_ORR_PC: u64 = 0xffff_8000_80c3_401c;
 const RUNTIME_FIXUP_PTR_ORR_PC: u64 = 0xffff_8000_80c3_3f74;
 const NODEDATA_FIX_PC: u64 = 0xffff_8000_803b_9fa4;
 const LDAR_FIX_PC: u64 = 0xffff_8000_803b_f250;
+/// `vmap_small_pages_range_noflush`: `orr x0, x0, #0xffff000000000000`.
+/// The raw ARM linear alias then feeds `adds x5, x0, w25, uxtw #3` and
+/// `ldr x0, [x4]`. It is not in LINVA_SITES (no lsl #12 producer), so the
+/// untranslated 0xffff0000_... VA reaches native code and raises #GP.
+const VMAP_RAW_ORR_PC: u64 = 0xffff_8000_803a_8474;
 // Every `mov/orr xN,#0xffff000000000000` followed within 8 instructions by
 // `add xD,xC,xN,lsl #12` produces a raw ARM64 linear-map address. The host
 // only maps the 0xffff8000_ alias, so translate each producer exactly.
@@ -1993,6 +1998,7 @@ pub fn run_linux_image(
         RUNTIME_FIXUP_PTR_ORR_PC,
         NODEDATA_FIX_PC,
         LDAR_FIX_PC,
+        VMAP_RAW_ORR_PC,
     ];
     for &(pc, _, _, _) in LINVA_SITES {
         linux_breakpoints.push(pc);
@@ -2890,6 +2896,21 @@ pub fn run_linux_image(
                     let _ = constant;
                     machine.cpu.state.x[dst] = alias;
                     machine.cpu.pc = pc + 4; // emulate `add xD, xC, xN, lsl #12`
+                    if pc == 0xffff_8000_803c_00f0 {
+                        static BULK: AtomicUsize = AtomicUsize::new(0);
+                        let n = BULK.fetch_add(1, Ordering::Relaxed);
+                        if n < 20 {
+                            crate::thunks::slog(b"BULK-PROBE pc=0x");
+                            crate::thunks::slog_u64(pc);
+                            crate::thunks::slog(b" raw=0x");
+                            crate::thunks::slog_u64(raw);
+                            crate::thunks::slog(b" fixed=0x");
+                            crate::thunks::slog_u64(alias);
+                            crate::thunks::slog(b" count=");
+                            crate::thunks::slog_u64(n as u64);
+                            crate::thunks::slog(b"\n");
+                        }
+                    }
                     static LINF: AtomicUsize = AtomicUsize::new(0);
                     if LINF.fetch_add(1, Ordering::Relaxed) < 80 {
                         crate::thunks::slog(b"LINVA-FIX pc=0x");
@@ -3095,6 +3116,23 @@ pub fn run_linux_image(
                     crate::thunks::slog(b"\n");
                 }
                 machine.cpu.pc = pc + 4; // `paciasp` is a no-op
+                continue;
+            }
+            if pc == VMAP_RAW_ORR_PC {
+                // Emulate `orr x0, x0, #0xffff000000000000` into the host
+                // alias used by every other linear-map translation.
+                let off = machine.cpu.state.x[0] & 0x0000_ffff_ffff_ffff;
+                let alias = 0xffff_8000_8000_0000u64.wrapping_add(off);
+                machine.cpu.state.x[0] = alias;
+                machine.cpu.pc = pc + 4;
+                static VMO: AtomicUsize = AtomicUsize::new(0);
+                if VMO.fetch_add(1, Ordering::Relaxed) < 20 {
+                    crate::thunks::slog(b"VMAP-ORR-FIX off=0x");
+                    crate::thunks::slog_u64(off);
+                    crate::thunks::slog(b" ->0x");
+                    crate::thunks::slog_u64(alias);
+                    crate::thunks::slog(b"\n");
+                }
                 continue;
             }
             if pc == MEMCMP_FIX_PC {
