@@ -172,6 +172,8 @@ const HVC_SPECTRE_PC: u64 = 0xffff_8000_8002_afb4;
 const MEMCMP_FIX_PC: u64 = 0xffff_8000_80bf_83a0;
 const PCPU_ALLOC_FIRST_PC: u64 = 0xffff_8000_8147_184c;
 const ALT_PATCH_PC: u64 = 0xffff_8000_80c4_26b0;
+const RUNTIME_FIXUP_ORR_PC: u64 = 0xffff_8000_80c3_401c;
+const RUNTIME_FIXUP_PTR_ORR_PC: u64 = 0xffff_8000_80c3_3f74;
 const HVC_EXTRA_PCS: [u64; 5] = [
     0xffff_8000_814c_dca8, 0xffff_8000_814c_dd84, 0xffff_8000_814c_de54,
     0xffff_8000_814c_dfc0, 0xffff_8000_814c_e114,
@@ -1695,6 +1697,8 @@ pub fn run_linux_image(
         MEMCMP_FIX_PC,
         PCPU_ALLOC_FIRST_PC,
         ALT_PATCH_PC,
+        RUNTIME_FIXUP_ORR_PC,
+        RUNTIME_FIXUP_PTR_ORR_PC,
     ]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
@@ -2458,6 +2462,29 @@ pub fn run_linux_image(
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         if let Stop::Breakpoint(pc) = stop {
+            if pc == RUNTIME_FIXUP_ORR_PC || pc == RUNTIME_FIXUP_PTR_ORR_PC {
+                let raw = machine.cpu.state.x[2] | 0xffff_0000_0000_0000;
+                let alias = if raw >> 32 == 0xffff_0000
+                    && raw < 0xffff_8000_0000_0000
+                {
+                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
+                    phys.wrapping_add(0xffff_8000_0000_0000)
+                        .wrapping_add(crate::host::linux_ram_base())
+                } else {
+                    raw
+                };
+                machine.cpu.state.x[2] = alias; // emulate `orr x2, x2, #0xffff0000...`
+                if alias != raw {
+                    static RF: AtomicUsize = AtomicUsize::new(0);
+                    if RF.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::thunks::slog(b"RT-FIX raw=0x"); crate::thunks::slog_u64(raw);
+                        crate::thunks::slog(b" ->0x"); crate::thunks::slog_u64(alias);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+                machine.cpu.pc = pc + 4;
+                continue;
+            }
             if pc == ALT_PATCH_PC {
                 let raw = machine.cpu.state.x[2];
                 if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
