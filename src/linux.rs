@@ -159,6 +159,20 @@ const SPARSE_ALLOC_PC: u64 = 0xffff_8000_8147_d78c;
 const SPARSE_INDEX_ALLOC_PC: u64 = 0xffff_8000_80c4_5b10;
 /// sparse_init_nid: `bl memblock_alloc_try_nid` for the section usemap.
 const USEMAP_ALLOC_PC: u64 = 0xffff_8000_8147_d230;
+/// memblock_alloc_internal return in memblock_alloc_try_nid:
+/// `mov x22, x0` — x0 is the raw ARM __va() alias passed straight to memset.
+const MEMBLOCK_INTERNAL_RET_PC: u64 = 0xffff_8000_8147_6fd4;
+const MEMBLOCK_RAW_RET_PC: u64 = 0xffff_8000_8147_6ea0;
+const MEMMAP_ALLOC_RET_PC: u64 = 0xffff_8000_8146_d288;
+/// `__arm_smccc_hvc`: `hvc #0` — emulated PSCI call without taking an
+/// exception, so guest EL/PSTATE is never disturbed.
+const HVC_PC: u64 = 0xffff_8000_8002_ab18;
+const HVC_SMCCC_VERSION_PC: u64 = 0xffff_8000_814c_db90;
+const MEMCMP_FIX_PC: u64 = 0xffff_8000_80bf_83a0;
+const HVC_EXTRA_PCS: [u64; 5] = [
+    0xffff_8000_814c_dca8, 0xffff_8000_814c_dd84, 0xffff_8000_814c_de54,
+    0xffff_8000_814c_dfc0, 0xffff_8000_814c_e114,
+];
 /// Boot arguments the emulated machine cannot boot without.
 const REQUIRED_BOOTARGS: &[&[u8]] = &[
     b"console=ttyAMA0,115200",
@@ -1667,6 +1681,14 @@ pub fn run_linux_image(
         SPARSE_ALLOC_PC,
         SPARSE_INDEX_ALLOC_PC,
         USEMAP_ALLOC_PC,
+        MEMBLOCK_INTERNAL_RET_PC,
+        MEMBLOCK_RAW_RET_PC,
+        MEMMAP_ALLOC_RET_PC,
+        HVC_PC,
+        HVC_SMCCC_VERSION_PC,
+        HVC_EXTRA_PCS[0], HVC_EXTRA_PCS[1], HVC_EXTRA_PCS[2],
+        HVC_EXTRA_PCS[3], HVC_EXTRA_PCS[4],
+        MEMCMP_FIX_PC,
     ]);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
@@ -2430,6 +2452,48 @@ pub fn run_linux_image(
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         if let Stop::Breakpoint(pc) = stop {
+            if pc == MEMCMP_FIX_PC {
+                let ram_base = crate::host::linux_ram_base() as u64;
+                for reg in [0usize, 1] {
+                    let raw = machine.cpu.state.x[reg];
+                    if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
+                        let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
+                        let alias = phys.wrapping_add(0xffff_8000_0000_0000)
+                            .wrapping_add(ram_base);
+                        machine.cpu.state.x[reg] = alias;
+                        static MF: AtomicUsize = AtomicUsize::new(0);
+                        if MF.fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::thunks::slog(b"MEMCMP-FIX x"); crate::thunks::slog_u64(reg as u64);
+                            crate::thunks::slog(b" raw=0x"); crate::thunks::slog_u64(raw);
+                            crate::thunks::slog(b" ->0x"); crate::thunks::slog_u64(alias);
+                            crate::thunks::slog(b"\n");
+                        }
+                    }
+                }
+                machine.cpu.pc = pc + 4; // `bti c` is a no-op
+                continue;
+            }
+            if pc == HVC_PC
+                || pc == HVC_SMCCC_VERSION_PC
+                || HVC_EXTRA_PCS.contains(&pc)
+            {
+                let fid = machine.cpu.state.x[0];
+                let ret: u64 = match fid {
+                    0x8400_0000 | 0xc400_0000 => 0x0001_0001,
+                    0x8400_0001..=0x8400_0012 => 0,
+                    0xc400_0001..=0xc400_0012 => 0,
+                    _ => u64::MAX,
+                };
+                machine.cpu.state.x[0] = ret;
+                machine.cpu.state.x[1] = 0;
+                machine.cpu.state.x[2] = 0;
+                machine.cpu.state.x[3] = 0;
+                machine.cpu.pc = pc + 4;
+                crate::thunks::slog(b"PSCI-HVC fid=0x"); crate::thunks::slog_u64(fid);
+                crate::thunks::slog(b" ret=0x"); crate::thunks::slog_u64(ret);
+                crate::thunks::slog(b"\n");
+                continue;
+            }
             if pc == DIE_FAULT_ORR_PC || pc == DIE_FAULT_ORR2_PC {
                 let raw = machine.cpu.state.x[22];
                 if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
@@ -2442,6 +2506,35 @@ pub fn run_linux_image(
                         crate::thunks::slog(b"VA-FIX3 die_fault pc=0x"); crate::thunks::slog_u64(pc);
                         crate::thunks::slog(b" x22=0x"); crate::thunks::slog_u64(raw);
                         crate::thunks::slog(b"->0x"); crate::thunks::slog_u64(alias);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+                machine.cpu.pc = pc + 4;
+                continue;
+            }
+            if pc == MEMBLOCK_INTERNAL_RET_PC
+                || pc == MEMBLOCK_RAW_RET_PC
+                || pc == MEMMAP_ALLOC_RET_PC
+            {
+                let raw = machine.cpu.state.x[0];
+                let alias = if raw >> 32 == 0xffff_0000
+                    && raw < 0xffff_8000_0000_0000
+                {
+                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
+                    phys.wrapping_add(0xffff_8000_0000_0000)
+                        .wrapping_add(crate::host::linux_ram_base())
+                } else {
+                    raw
+                };
+                machine.cpu.state.x[0] = alias;
+                if pc == MEMBLOCK_INTERNAL_RET_PC {
+                    machine.cpu.state.x[22] = alias; // emulate `mov x22, x0`
+                }
+                if alias != raw {
+                    static UF: AtomicUsize = AtomicUsize::new(0);
+                    if UF.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::thunks::slog(b"USMAP-FIX raw=0x"); crate::thunks::slog_u64(raw);
+                        crate::thunks::slog(b" ->0x"); crate::thunks::slog_u64(alias);
                         crate::thunks::slog(b"\n");
                     }
                 }

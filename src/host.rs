@@ -1021,6 +1021,35 @@ pub unsafe fn install_linux_mmu(
             host_huge_pte_word(ram_base.wrapping_add(i * TWO_MIB), 0),
         );
     }
+    // Low-half host window for ARM __va() aliases below RAM. The kernel can
+    // return 0xffff0000_... pointers whose canonical alias is HIGH_VA +
+    // ram_base + phys; map that whole 1 GiB low window with 2 MiB leaves.
+    {
+        const VA_LOW: u64 = 0xffff_8000_4000_0000;
+        let pdpt_i = ((VA_LOW >> 30) & 0x1ff) as usize;
+        set(pdpt, pdpt_i, pd_low | 0x7);
+        for i in 0..512usize {
+            set(pd_low, i, host_huge_pte_word(i as u64 * TWO_MIB, 0));
+        }
+        crate::thunks::slog(b"LOW-MAP va=0x"); crate::thunks::slog_u64(VA_LOW);
+        crate::thunks::slog(b"\n");
+    }
+    // Sparse usemap code also reads the same backing through the kernel's
+    // vmemmap-style alias 0xffffffffef3ff000. Map that one 2 MiB block with
+    // 4 KiB PTEs from the still-unused pdpt_low page.
+    {
+        const VMEM_ALIAS: u64 = 0xffff_ffff_ef3f_f000;
+        const BACK: u64 = 0x2f20_0000;
+        let pd_i = ((VMEM_ALIAS >> 21) & 0x1ff) as usize;
+        core::ptr::write_bytes(pdpt_low as *mut u8, 0, 4096);
+        for i in 0..512usize {
+            set(pdpt_low, i, (BACK.wrapping_add(i as u64 * 4096)) | 0x7);
+        }
+        set(pd_fix, pd_i, pdpt_low | 0x7);
+        crate::thunks::slog(b"VMEM-MAP va=0x"); crate::thunks::slog_u64(VMEM_ALIAS);
+        crate::thunks::slog(b" pd=0x"); crate::thunks::slog_u64(pd_i as u64);
+        crate::thunks::slog(b"\n");
+    }
     // CR3 is installed once here. Every later relocation change is mirrored
     // into the shadow tables and made visible by `flush_pending()` at a
     // run-loop boundary.
