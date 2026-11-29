@@ -10,7 +10,7 @@ use crate::efi::{BootServices, Con, ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, SUCCESS
 #[cfg(target_os = "uefi")]
 use crate::thunks::AllocatePagesFn;
 #[cfg(target_os = "uefi")]
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(target_os = "uefi")]
 use stela_engine::machine::Machine;
 
@@ -2002,7 +2002,25 @@ pub fn run_linux_image(
     machine.set_breakpoints(&linux_breakpoints);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
-    machine.set_traces(&[0xffff_8000_813e_a19c]);
+    machine.set_traces(&[
+        0xffff_8000_813e_a19c,
+        0xffff_8000_8144_2154, // arm64_memblock_init
+        0xffff_8000_8144_34b0, // paging_init
+        0xffff_8000_8146_d470, // free_area_init
+        0xffff_8000_8147_1f30, // pcpu_setup_first_chunk
+        0xffff_8000_8147_88f0, // kmem_cache_init
+        0xffff_8000_8147_d70c, // sparse_init
+        0xffff_8000_814b_ef30, // setup_per_cpu_areas
+        0xffff_8000_814c_bd80, // efi_init
+        0xffff_8000_8147_8b10, // create_boot_cache #1
+        0xffff_8000_8147_8b58, // create_boot_cache #2
+        0xffff_8000_8147_8b84, // bootstrap helpers
+        0xffff_8000_8147_8b8c, // create_kmalloc_caches
+        0xffff_8000_8147_8b98, // SLUB pr_info
+        0xffff_8000_8147_48e4, // create_kmalloc_caches entry
+        0xffff_8000_8147_8c3c, // kmem_cache_init _printk #1
+        0xffff_8000_8147_8d3c, // kmem_cache_init _printk #2
+    ]);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     crate::host::reset_gpc_log();
@@ -2209,6 +2227,17 @@ pub fn run_linux_image(
         let stop = machine.run(next_limit);
         #[cfg(not(feature = "diag"))]
         let stop = machine.run(block_limit);
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        {
+            static TL: AtomicUsize = AtomicUsize::new(0);
+            for hit in machine.take_trace_hits() {
+                if TL.fetch_add(1, Ordering::Relaxed) < 40 {
+                    crate::thunks::slog(b"INIT-TRACE pc=0x");
+                    crate::thunks::slog_u64(hit.pc);
+                    crate::thunks::slog(b"\n");
+                }
+            }
+        }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         {
             static CL: AtomicUsize = AtomicUsize::new(0);
@@ -2895,6 +2924,11 @@ pub fn run_linux_image(
             }
             if pc == NODEDATA_FIX_PC {
                 use stela_engine::machine::Host as _;
+                static NDF_DONE: AtomicBool = AtomicBool::new(false);
+                if NDF_DONE.swap(true, Ordering::Relaxed) {
+                    machine.cpu.pc = pc + 4; // `paciasp`
+                    continue;
+                }
                 let ram_base = crate::host::linux_ram_base() as u64;
                 let slot = 0xffff_8000_818c_d1e0u64
                     .wrapping_sub(0xffff_8000_0000_0000).wrapping_sub(ram_base);
@@ -2982,6 +3016,11 @@ pub fn run_linux_image(
                     let _ = machine.host.write_ram(slab, &0u32.to_le_bytes());
                     crate::thunks::slog(b"SLAB-FIX field=slab_state val=0\n");
                 }
+                // This PC is __free_pages_core(), reached for every freed page.
+                // The one-time patch is done; drop the hot breakpoint so the
+                // buddy allocator is not stopped once per page.
+                linux_breakpoints.retain(|&bp| bp != NODEDATA_FIX_PC);
+                machine.set_breakpoints(&linux_breakpoints);
                 machine.cpu.pc = pc + 4; // `paciasp`
                 continue;
             }
