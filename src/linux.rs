@@ -243,6 +243,12 @@ const ICC_WRITES: &[(u64, stela_engine::machine::system::Register, usize)] = &[
 /// GICD_PIDR2 at 0xffe8. The emulated MMIO read can return 0 here, which
 /// makes the kernel reject the distributor. Force a GICv3 PIDR2 result
 /// only at this one validation read.
+/// `gic_dist_init`: `and w3, w0, #0x1f` after reading GICD_TYPER. The
+/// emulated MMIO read returns 0 here, so the kernel reports 0 SPIs.
+const GIC_TYPER_PC: u64 = 0xffff_8000_8149_df64;
+/// `arch_timer_starting_cpu`: `ldar w19, [x20]` on the counter access
+/// sequence. This site is not covered by the existing LDAR_FIX_PC.
+const TIMER_LDAR_PC: u64 = 0xffff_8000_801a_ba70;
 const GIC_VALIDATE_PCS: &[u64] = &[
     0xffff_8000_8149_8584, // distributor PIDR2
     0xffff_8000_8149_ba58, // redistributor PIDR2 (gic_iterate_rdists)
@@ -2068,6 +2074,8 @@ pub fn run_linux_image(
     linux_breakpoints.extend_from_slice(VMAP_RAW_ORR_PCS);
     linux_breakpoints.extend_from_slice(PTE_CLEAR_MOV_PCS);
     linux_breakpoints.extend_from_slice(GIC_VALIDATE_PCS);
+    linux_breakpoints.push(GIC_TYPER_PC);
+    linux_breakpoints.push(TIMER_LDAR_PC);
     for &(pc, _, _) in ICC_READS {
         linux_breakpoints.push(pc);
     }
@@ -3190,6 +3198,44 @@ pub fn run_linux_image(
                     crate::thunks::slog(b"\n");
                 }
                 machine.cpu.pc = pc + 4; // `paciasp` is a no-op
+                continue;
+            }
+            if pc == TIMER_LDAR_PC {
+                use stela_engine::machine::Host as _;
+                let va = machine.cpu.state.x[20];
+                let phys = va.wrapping_sub(0xffff_8000_0000_0000)
+                    .wrapping_sub(crate::host::linux_ram_base());
+                let mut b = [0u8; 4];
+                let val = if machine.host.read_ram(phys, &mut b) {
+                    u32::from_le_bytes(b)
+                } else {
+                    0
+                };
+                machine.cpu.state.x[19] = val as u64;
+                machine.cpu.pc = pc + 4; // `ldar w19, [x20]`
+                static TLD: AtomicUsize = AtomicUsize::new(0);
+                if TLD.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::thunks::slog(b"TIMER-LDAR va=0x");
+                    crate::thunks::slog_u64(va);
+                    crate::thunks::slog(b" val=0x");
+                    crate::thunks::slog_u64(val as u64);
+                    crate::thunks::slog(b"\n");
+                }
+                continue;
+            }
+            if pc == GIC_TYPER_PC {
+                let read = machine.cpu.state.x[0] as u32;
+                let typer = if read & 0x1f == 0 { 0x08 } else { read & 0x1f };
+                machine.cpu.state.x[3] = typer as u64;
+                machine.cpu.pc = pc + 4; // `and w3, w0, #0x1f`
+                static GICT: AtomicUsize = AtomicUsize::new(0);
+                if GICT.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::thunks::slog(b"GIC-TYPER read=0x");
+                    crate::thunks::slog_u64(read as u64);
+                    crate::thunks::slog(b" used=0x");
+                    crate::thunks::slog_u64(typer as u64);
+                    crate::thunks::slog(b"\n");
+                }
                 continue;
             }
             if let Some(&(_, dst, reg)) = ICC_READS.iter().find(|&&(at, _, _)| at == pc) {
