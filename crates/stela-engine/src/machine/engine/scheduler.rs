@@ -80,6 +80,16 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.mirrors.refresh_count(offset);
     }
 
+    /// Last system count from `Machine::now`, for boot diagnostics.
+    pub fn debug_now(&self) -> u64 {
+        super::interrupts::LAST_NOW.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Last native-branch count computed by `read_at`, for boot diagnostics.
+    pub fn debug_aligned_count(&self) -> u64 {
+        super::clock::ALIGN.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The last wrapped CountState offset that `sync` clamped, or 0.
     pub fn debug_offset_fix(&self) -> u64 {
         super::clock::OFFSET_FIX.load(core::sync::atomic::Ordering::Relaxed)

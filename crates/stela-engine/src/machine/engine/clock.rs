@@ -914,6 +914,10 @@ pub(super) static LAST_WRITE_BASE: core::sync::atomic::AtomicU64 = core::sync::a
 pub(super) static LAST_WRITE_VALUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub(super) static LAST_WRITER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// Last native-branch count from `read_at`, for boot diagnostics.
+pub(super) static ALIGN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 /// Last wrapped CountState offset replaced by a saturating one, for boot diag.
 pub(super) static OFFSET_FIX: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
@@ -1034,15 +1038,17 @@ impl Clock {
                 * self.count.per_tsc as u128) >> 64) as u64;
             // The published count is a floor too: clearing the reader's
             // clamp before a run must not let a later read go back.
-            let count = scaled.max(self.last_published).max(self.count.last);
-            self.count.last = count; tag_write(7, count);
+            let offset = self.own.offset.load(core::sync::atomic::Ordering::Relaxed);
+            let count = scaled.saturating_add(offset);
+            ALIGN.store(count, core::sync::atomic::Ordering::Relaxed);
+            self.count.last = count.max(self.count.last); tag_write(7, self.count.last);
             LAST_WRITE_HOST.store(host, core::sync::atomic::Ordering::Relaxed);
             LAST_WRITE_SCALED.store(scaled, core::sync::atomic::Ordering::Relaxed);
             LAST_WRITE_BASE.store(self.count.base, core::sync::atomic::Ordering::Relaxed);
             LAST_WRITE_VALUE.store(self.count.last, core::sync::atomic::Ordering::Relaxed);
             LAST_HOST.store(host, core::sync::atomic::Ordering::Relaxed);
             LAST_WRITER.store(1, core::sync::atomic::Ordering::Relaxed);
-            return self.count.last;
+            return count;
         }
         self.count.last = host
             .saturating_add(self.lead)

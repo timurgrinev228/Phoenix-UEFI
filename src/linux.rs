@@ -1912,6 +1912,19 @@ pub fn run_linux_image(
         let stop = machine.run(block_limit);
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         {
+            static CL: AtomicUsize = AtomicUsize::new(0);
+            let k = CL.fetch_add(1, Ordering::Relaxed);
+            if k < 40 || k % 4096 == 0 {
+                let now = machine.debug_now();
+                let thunk = machine.debug_aligned_count();
+                crate::thunks::slog(b"CLOCK-ALIGN now=0x"); crate::thunks::slog_u64(now);
+                crate::thunks::slog(b" thunk=0x"); crate::thunks::slog_u64(thunk);
+                crate::thunks::slog(b" delta=0x"); crate::thunks::slog_u64(now.wrapping_sub(thunk));
+                crate::thunks::slog(b"\n");
+            }
+        }
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        {
             static OL: core::sync::atomic::AtomicBool =
                 core::sync::atomic::AtomicBool::new(false);
             let old = machine.debug_offset_fix();
