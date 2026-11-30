@@ -3430,11 +3430,21 @@ pub fn run_linux_image(
                         // reprograms the timer, clearing the core FIQ.
                         let ctx = machine.cpu.vgic_context(true);
                         let _ = machine.cpu.vgic.access(ICH_LR0_EL2, Some(0), &ctx);
+                        // The engine's core timer stays asserted while
+                        // CNTV_CTL.ENABLE is set with an expired compare; the
+                        // guest handler reprograms it after we return.
+                        let now = machine.cpu.read(Register::CNTVCT_EL0);
+                        machine.cpu.registers.set(Register::CNTV_CTL_EL0, 0, 0);
+                        machine.cpu.registers.set(
+                            Register::CNTV_CVAL_EL0, 0,
+                            now.wrapping_add(60_000_000));
                         static ISF: AtomicUsize = AtomicUsize::new(0);
                         if ISF.fetch_add(1, Ordering::Relaxed) < 8 {
                             crate::thunks::slog(b"IRQ-STORM-FIX intid=0x");
                             crate::thunks::slog_u64(intid);
-                            crate::thunks::slog(b" src=vgic-lr0\n");
+                            crate::thunks::slog(b" src=vgic-lr0 cntv=0 lr0=0 cval=0x");
+                            crate::thunks::slog_u64(now.wrapping_add(60_000_000));
+                            crate::thunks::slog(b"\n");
                         }
                         intid
                     } else {
