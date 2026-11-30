@@ -3412,9 +3412,16 @@ pub fn run_linux_image(
                 if reg == Register::ICC_PMR_EL1 {
                     value &= 0xf8; // five implemented priority bits
                 } else if reg == Register::ICC_IAR1_EL1 {
-                    // No vgic list-registers are pending (timer PPI is
-                    // suppressed), so acknowledge with the spurious INTID.
-                    value = 1023;
+                    let ctx = machine.cpu.vgic_context(false);
+                    let lr = match machine.cpu.vgic.access(ICH_LR0_EL2, None, &ctx) {
+                        Some(Outcome::Read(word)) => word,
+                        _ => 0,
+                    };
+                    value = if (lr >> 62) & 3 == 1 {
+                        lr & 0xffff
+                    } else {
+                        1023
+                    };
                 }
                 if reg == Register::ICC_IAR1_EL1 {
                     static IAR: AtomicUsize = AtomicUsize::new(0);
@@ -3442,6 +3449,15 @@ pub fn run_linux_image(
                 let value = if src == 31 { 0 } else { machine.cpu.state.x[src] };
                 if reg != Register::ICC_SRE_EL1 {
                     machine.cpu.registers.set(reg, 0, value);
+                }
+                if reg == Register::ICC_EOIR1_EL1 && value != 1023 {
+                    let mut saved = machine.cpu.pstate;
+                    let mut elevated = saved;
+                    elevated.el = 2;
+                    machine.cpu.pstate = elevated;
+                    let ctx = machine.cpu.vgic_context(true);
+                    let _ = machine.cpu.vgic.access(ICH_LR0_EL2, Some(0), &ctx);
+                    machine.cpu.pstate = saved;
                 }
                 if reg == Register::ICC_EOIR1_EL1 {
                     static EOI: AtomicUsize = AtomicUsize::new(0);
