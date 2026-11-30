@@ -1885,7 +1885,9 @@ pub fn run_linux_image(
         let va = 0xffff_8000_80fa_33f8u64;
         let phys = va.wrapping_sub(0xffff_8000_0000_0000)
             .wrapping_sub(crate::host::linux_ram_base());
-        let handler = 0xffff_8000_8001_0000u64;
+        // 0x80010000 is the GICv2 handler (MMIO IAR poll); the GICv3
+        // handler at 0x800100e0 uses `mrs ICC_IAR1_EL1`.
+        let handler = 0xffff_8000_8001_00e0u64;
         let _ = machine.host.write_ram(phys, &handler.to_le_bytes());
         crate::thunks::slog(b"FIQ-FIX handler=0x");
         crate::thunks::slog_u64(handler);
