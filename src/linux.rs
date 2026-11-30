@@ -1876,6 +1876,21 @@ pub fn run_linux_image(
     let host = crate::host::UefiHost::new(code_base, code_bytes, tsc_hz);
     let devices = crate::host::LinuxDevices::new();
     let mut machine = Machine::new(cpu, host, devices, profile, target);
+    {
+        use stela_engine::machine::Host as _;
+        // The emulated vgic can surface a group-0 interrupt as FIQ; the raw
+        // Image handoff never installs a root FIQ handler and panics.
+        // Point handle_arch_fiq at gic_handle_irq (kernel data, not code)
+        // so the interrupt is acknowledged instead.
+        let va = 0xffff_8000_80fa_33f8u64;
+        let phys = va.wrapping_sub(0xffff_8000_0000_0000)
+            .wrapping_sub(crate::host::linux_ram_base());
+        let handler = 0xffff_8000_8001_0000u64;
+        let _ = machine.host.write_ram(phys, &handler.to_le_bytes());
+        crate::thunks::slog(b"FIQ-FIX handler=0x");
+        crate::thunks::slog_u64(handler);
+        crate::thunks::slog(b"\n");
+    }
     #[cfg(target_os = "uefi")]
     {
         use stela_engine::machine::Host as _;
