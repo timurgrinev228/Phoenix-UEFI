@@ -2372,6 +2372,21 @@ pub fn run_linux_image(
         }
         machine.host.flush_pending();
         machine.refresh_mirrors();
+        {
+            static VG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            if VG.fetch_add(1, Ordering::Relaxed) % 4096 == 0 {
+                let ctx = machine.cpu.vgic_context(false);
+                let lr = match machine.cpu.vgic.access(ICH_LR0_EL2, None, &ctx) {
+                    Some(Outcome::Read(word)) => word,
+                    _ => 0,
+                };
+                crate::thunks::slog(b"VGIC lr0=0x");
+                crate::thunks::slog_u64(lr);
+                crate::thunks::slog(b" ints=0x");
+                crate::thunks::slog_u64(machine.statistics.interrupts);
+                crate::thunks::slog(b"\n");
+            }
+        }
         if now >= next_tick {
             // A vgic group-1 PPI still surfaces as an FIQ here (no root FIQ
             // handler), so ticks would panic the kernel mid-alloc. With
