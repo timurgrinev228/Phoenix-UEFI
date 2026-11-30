@@ -207,6 +207,9 @@ const ALT_PATCH_PC: u64 = 0xffff_8000_80c4_26b0;
 /// handoff skips the stub, so complete that alternative here.
 const AUTH_ALT_PC: u64 = 0xffff_8000_80c2_c7b0;
 const AUTH_ALT_SKIP_PC: u64 = 0xffff_8000_80c2_c7bc;
+/// EL1h IRQ and FIQ vector entries (VBAR_EL1 + 0x280 / +0x300).
+const VECTOR_IRQ_PC: u64 = 0xffff_8000_80c5_7280;
+const VECTOR_FIQ_PC: u64 = 0xffff_8000_80c5_7300;
 const RUNTIME_FIXUP_ORR_PC: u64 = 0xffff_8000_80c3_401c;
 const RUNTIME_FIXUP_PTR_ORR_PC: u64 = 0xffff_8000_80c3_3f74;
 const NODEDATA_FIX_PC: u64 = 0xffff_8000_803b_9fa4;
@@ -2131,6 +2134,8 @@ pub fn run_linux_image(
         PCPU_ALLOC_FIRST_PC,
         ALT_PATCH_PC,
         AUTH_ALT_PC,
+        VECTOR_IRQ_PC,
+        VECTOR_FIQ_PC,
         RUNTIME_FIXUP_ORR_PC,
         RUNTIME_FIXUP_PTR_ORR_PC,
         NODEDATA_FIX_PC,
@@ -3306,6 +3311,17 @@ pub fn run_linux_image(
                 }
                 continue;
             }
+            if pc == VECTOR_IRQ_PC || pc == VECTOR_FIQ_PC {
+                static VEC: AtomicUsize = AtomicUsize::new(0);
+                if VEC.fetch_add(1, Ordering::Relaxed) < 200 {
+                    crate::thunks::slog(b"VECTOR ");
+                    crate::thunks::slog(if pc == VECTOR_FIQ_PC { b"FIQ" } else { b"IRQ" });
+                    crate::thunks::slog(b" pc=0x");
+                    crate::thunks::slog_u64(pc);
+                    crate::thunks::slog(b"\n");
+                }
+                // Fall through: no hook emulation needed for vector entry.
+            }
             if pc == AUTH_ALT_PC {
                 machine.cpu.pc = AUTH_ALT_SKIP_PC;
                 static AAS: AtomicUsize = AtomicUsize::new(0);
@@ -3406,6 +3422,14 @@ pub fn run_linux_image(
                     // suppressed), so acknowledge with the spurious INTID.
                     value = 1023;
                 }
+                if reg == Register::ICC_IAR1_EL1 {
+                    static IAR: AtomicUsize = AtomicUsize::new(0);
+                    if IAR.fetch_add(1, Ordering::Relaxed) < 200 {
+                        crate::thunks::slog(b"IAR-READ intid=0x");
+                        crate::thunks::slog_u64(value);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
                 machine.cpu.state.x[dst] = value;
                 machine.cpu.pc = pc + 4; // `mrs xD, ICC_*_EL1`
                 static ICCR: AtomicUsize = AtomicUsize::new(0);
@@ -3424,6 +3448,14 @@ pub fn run_linux_image(
                 let value = if src == 31 { 0 } else { machine.cpu.state.x[src] };
                 if reg != Register::ICC_SRE_EL1 {
                     machine.cpu.registers.set(reg, 0, value);
+                }
+                if reg == Register::ICC_EOIR1_EL1 {
+                    static EOI: AtomicUsize = AtomicUsize::new(0);
+                    if EOI.fetch_add(1, Ordering::Relaxed) < 200 {
+                        crate::thunks::slog(b"EOI-WRITE intid=0x");
+                        crate::thunks::slog_u64(value);
+                        crate::thunks::slog(b"\n");
+                    }
                 }
                 machine.cpu.pc = pc + 4; // `msr ICC_*_EL1, xN`
                 static ICCW: AtomicUsize = AtomicUsize::new(0);
