@@ -256,6 +256,9 @@ const ICC_WRITES: &[(u64, stela_engine::machine::system::Register, usize)] = &[
 /// `gic_dist_init`: `and w3, w0, #0x1f` after reading GICD_TYPER. The
 /// emulated MMIO read returns 0 here, so the kernel reports 0 SPIs.
 const GIC_TYPER_PC: u64 = 0xffff_8000_8149_df64;
+/// Real GICv3 path: TYPER is read at 0x81499d8, stored to gic_data+0x240,
+/// then loaded at 0x81499a00 for the SPI-count calculation.
+const GIC_TYPER_STORE_PC: u64 = 0xffff_8000_8149_9a00;
 /// LDAR sites in the timer/clocksource path that the JIT leaves as UDF.
 /// Tuple: (PC, destination register, base register).
 #[cfg(target_os = "uefi")]
@@ -571,6 +574,11 @@ const REQUIRED_BOOTARGS: &[&[u8]] = &[
     b"nosmp",
     b"kpti=off",
     b"mitigations=off",
+    // KFENCE is compiled in with a 500-sample interval. Its pool init walks
+    // 512 pages plus 255 metadata objects through the translator; disabling
+    // it at the early param avoids that multi-minute loop without touching
+    // kernel code.
+    b"kfence.sample_interval=0",
     // The native kernel defaults to CONFIG_RODATA_FULL_DEFAULT_ENABLED, so
     // it maps the whole 1 GiB linear window at 4 KiB granularity. That is
     // ~262k PTE writes, which our translator needs minutes to execute.
@@ -2104,6 +2112,7 @@ pub fn run_linux_image(
     linux_breakpoints.extend_from_slice(PTE_CLEAR_MOV_PCS);
     linux_breakpoints.extend_from_slice(GIC_VALIDATE_PCS);
     linux_breakpoints.push(GIC_TYPER_PC);
+    linux_breakpoints.push(GIC_TYPER_STORE_PC);
     for &(pc, _, _) in TIMER_LDARS {
         linux_breakpoints.push(pc);
     }
@@ -3298,6 +3307,22 @@ pub fn run_linux_image(
                 }
                 continue;
             }
+            if pc == GIC_TYPER_STORE_PC {
+                use stela_engine::machine::Host as _;
+                let va = machine.cpu.state.x[20] + 0x240;
+                let phys = va.wrapping_sub(0xffff_8000_0000_0000)
+                    .wrapping_sub(crate::host::linux_ram_base());
+                let _ = machine.host.write_ram(phys, &0x08u32.to_le_bytes());
+                machine.cpu.state.x[1] = 0x08;
+                machine.cpu.pc = pc + 4; // `ldr w1, [x20, #0x240]`
+                static GTS: AtomicUsize = AtomicUsize::new(0);
+                if GTS.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::thunks::slog(b"GIC-TYPER-FIX stored=0x08 va=0x");
+                    crate::thunks::slog_u64(va);
+                    crate::thunks::slog(b"\n");
+                }
+                continue;
+            }
             if pc == GIC_TYPER_PC {
                 let read = machine.cpu.state.x[0] as u32;
                 let typer = if read & 0x1f == 0 { 0x08 } else { read & 0x1f };
@@ -4295,7 +4320,7 @@ mod tests {
         let scan = scan_fdt(&patched, &info).unwrap();
         // The input ends in a space, so adding the three missing required
         // arguments leaves a double separator before them.
-        let expected = b"console=ttyAMA0,115200 loglevel=4 nosmp  kpti=off mitigations=off rodata=off efi=noruntime earlycon=pl011,0x9000000\0";
+        let expected = b"console=ttyAMA0,115200 loglevel=4 nosmp  kpti=off mitigations=off kfence.sample_interval=0 rodata=off efi=noruntime earlycon=pl011,0x9000000\0";
         assert_eq!(
             prop_value(&patched, find_prop(&scan, b"/chosen", b"bootargs").unwrap()),
             expected
