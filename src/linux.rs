@@ -257,7 +257,10 @@ const TIMER_LDARS: &[(u64, usize, usize)] = &[
 /// so a breakpoint inside it is never taken. Complete it from the block
 /// entry: yield; ldar w1,[x0]; tbnz w1,#0,yield; ldr w3,[x0]; cmp w3,w1.
 #[cfg(target_os = "uefi")]
-const TIMER_SPIN_PC: u64 = 0xffff_8000_801a_bd30;
+const TIMER_SPIN_PCS: &[u64] = &[
+    0xffff_8000_801a_bd2c,
+    0xffff_8000_801a_bd30,
+];
 #[cfg(target_os = "uefi")]
 const TIMER_SPIN_EXIT_PC: u64 = 0xffff_8000_801a_bd50;
 const GIC_VALIDATE_PCS: &[u64] = &[
@@ -2090,7 +2093,7 @@ pub fn run_linux_image(
     for &(pc, _, _) in TIMER_LDARS {
         linux_breakpoints.push(pc);
     }
-    linux_breakpoints.push(TIMER_SPIN_PC);
+    linux_breakpoints.extend_from_slice(TIMER_SPIN_PCS);
     for &(pc, _, _) in ICC_READS {
         linux_breakpoints.push(pc);
     }
@@ -3215,7 +3218,7 @@ pub fn run_linux_image(
                 machine.cpu.pc = pc + 4; // `paciasp` is a no-op
                 continue;
             }
-            if pc == TIMER_SPIN_PC {
+            if TIMER_SPIN_PCS.contains(&pc) {
                 use stela_engine::machine::Host as _;
                 let va = machine.cpu.state.x[0];
                 let phys = va.wrapping_sub(0xffff_8000_0000_0000)
@@ -3228,7 +3231,7 @@ pub fn run_linux_image(
                 };
                 machine.cpu.state.x[1] = val as u64;
                 machine.cpu.pc = if val & 1 != 0 {
-                    TIMER_SPIN_PC
+                    0xffff_8000_801a_bd30
                 } else {
                     TIMER_SPIN_EXIT_PC
                 };
