@@ -209,7 +209,8 @@ const AUTH_ALT_PC: u64 = 0xffff_8000_80c2_c7b0;
 const AUTH_ALT_SKIP_PC: u64 = 0xffff_8000_80c2_c7bc;
 /// Second ARM64_ALWAYS_BOOT BRK (in copy_thread) that the EFI stub would
 /// patch to a NOP before the raw Image handoff.
-const COPY_THREAD_ALT_PC: u64 = 0xffff_8000_8019_bdc;
+const COPY_THREAD_ALT_PC: u64 = 0xffff_8000_8019_b10;
+const COPY_THREAD_ALT_SKIP_PC: u64 = 0xffff_8000_8019_b14;
 /// EL1h IRQ and FIQ vector entries (VBAR_EL1 + 0x280 / +0x300).
 const VECTOR_IRQ_PC: u64 = 0xffff_8000_80c5_7280;
 const VECTOR_FIQ_PC: u64 = 0xffff_8000_80c5_7300;
@@ -3311,7 +3312,7 @@ pub fn run_linux_image(
                 continue;
             }
             if pc == COPY_THREAD_ALT_PC {
-                machine.cpu.pc = pc + 4; // patched BRK -> NOP
+                machine.cpu.pc = COPY_THREAD_ALT_SKIP_PC; // patched branch target
                 static CTA: AtomicUsize = AtomicUsize::new(0);
                 if CTA.fetch_add(1, Ordering::Relaxed) < 4 {
                     crate::thunks::slog(b"ALT-SKIP copy_thread pc=0x");
