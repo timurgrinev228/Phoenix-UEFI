@@ -1366,7 +1366,9 @@ fn patch_timer(editor: &mut FdtEditor<'_>, strings: &mut StringTable<'_>) -> Res
     if !has_node(&editor.scan, TIMER) {
         return Ok(());
     }
-    let value = CNTFRQ_HZ.to_be_bytes();
+    // clock-frequency is a 32-bit DT cell; an 8-byte value would be read
+    // as two cells and of_property_read_u32() would see the high cell (0).
+    let value = (CNTFRQ_HZ as u32).to_be_bytes();
     match find_prop(&editor.scan, TIMER, b"clock-frequency").cloned() {
         Some(prop) => editor.replace_prop(&prop, &value)?,
         None => editor.insert_prop(TIMER, b"clock-frequency", &value, strings)?,
@@ -4210,7 +4212,7 @@ mod tests {
         );
 
         let timer = find_prop(&scan, b"/timer", b"clock-frequency").unwrap();
-        assert_eq!(prop_value(&patched, timer), CNTFRQ_HZ.to_be_bytes());
+        assert_eq!(prop_value(&patched, timer), (CNTFRQ_HZ as u32).to_be_bytes());
 
         let bootargs = find_prop(&scan, b"/chosen", b"bootargs").unwrap();
         let mut expected = canonical_args();
@@ -4263,7 +4265,7 @@ mod tests {
                 &patched,
                 find_prop(&scan, b"/timer", b"clock-frequency").unwrap()
             ),
-            CNTFRQ_HZ.to_be_bytes()
+            (CNTFRQ_HZ as u32).to_be_bytes()
         );
         let reg = find_prop(&scan, b"/memory@40000000", b"reg").unwrap();
         assert_eq!(
