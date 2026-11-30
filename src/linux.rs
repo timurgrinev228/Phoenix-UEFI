@@ -209,8 +209,8 @@ const AUTH_ALT_PC: u64 = 0xffff_8000_80c2_c7b0;
 const AUTH_ALT_SKIP_PC: u64 = 0xffff_8000_80c2_c7bc;
 /// Second ARM64_ALWAYS_BOOT BRK (in copy_thread) that the EFI stub would
 /// patch to a NOP before the raw Image handoff.
-const COPY_THREAD_ALT_PC: u64 = 0xffff_8000_8019_b10;
-const COPY_THREAD_ALT_SKIP_PC: u64 = 0xffff_8000_8019_b14;
+const COPY_THREAD_ALT_PC: u64 = 0xffff_8000_8001_9b10;
+const COPY_THREAD_ALT_SKIP_PC: u64 = 0xffff_8000_8001_9b14;
 /// EL1h IRQ and FIQ vector entries (VBAR_EL1 + 0x280 / +0x300).
 const VECTOR_IRQ_PC: u64 = 0xffff_8000_80c5_7280;
 const VECTOR_FIQ_PC: u64 = 0xffff_8000_80c5_7300;
@@ -1976,7 +1976,7 @@ pub fn run_linux_image(
         ];
         // copy_thread's ARM64_ALWAYS_BOOT alternative: the EFI stub patches
         // this BRK to a NOP. Do the same in guest text before rest_init.
-        const COPY_THREAD_BRK_VA: u64 = 0xffff_8000_8019_bdc;
+        const COPY_THREAD_BRK_VA: u64 = 0xffff_8000_8001_9bdc;
         let ct_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(COPY_THREAD_BRK_VA));
         let ct_ok = machine.host.write_ram(ct_phys, &0xd503_201fu32.to_le_bytes());
         crate::thunks::slog(b"ALT-NOP copy_thread ok=");
