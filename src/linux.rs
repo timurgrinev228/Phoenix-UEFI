@@ -207,6 +207,9 @@ const ALT_PATCH_PC: u64 = 0xffff_8000_80c4_26b0;
 /// handoff skips the stub, so complete that alternative here.
 const AUTH_ALT_PC: u64 = 0xffff_8000_80c2_c7b0;
 const AUTH_ALT_SKIP_PC: u64 = 0xffff_8000_80c2_c7bc;
+/// Second ARM64_ALWAYS_BOOT BRK (in copy_thread) that the EFI stub would
+/// patch to a NOP before the raw Image handoff.
+const COPY_THREAD_ALT_PC: u64 = 0xffff_8000_8019_bdc;
 /// EL1h IRQ and FIQ vector entries (VBAR_EL1 + 0x280 / +0x300).
 const VECTOR_IRQ_PC: u64 = 0xffff_8000_80c5_7280;
 const VECTOR_FIQ_PC: u64 = 0xffff_8000_80c5_7300;
@@ -2135,6 +2138,7 @@ pub fn run_linux_image(
         PCPU_ALLOC_FIRST_PC,
         ALT_PATCH_PC,
         AUTH_ALT_PC,
+        COPY_THREAD_ALT_PC,
         VECTOR_IRQ_PC,
         VECTOR_FIQ_PC,
         RUNTIME_FIXUP_ORR_PC,
@@ -3302,6 +3306,16 @@ pub fn run_linux_image(
                     crate::thunks::slog_u64(pc);
                     crate::thunks::slog(b" val=0x");
                     crate::thunks::slog_u64(CNTFRQ_HZ);
+                    crate::thunks::slog(b"\n");
+                }
+                continue;
+            }
+            if pc == COPY_THREAD_ALT_PC {
+                machine.cpu.pc = pc + 4; // patched BRK -> NOP
+                static CTA: AtomicUsize = AtomicUsize::new(0);
+                if CTA.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::thunks::slog(b"ALT-SKIP copy_thread pc=0x");
+                    crate::thunks::slog_u64(pc);
                     crate::thunks::slog(b"\n");
                 }
                 continue;
