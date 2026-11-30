@@ -261,6 +261,7 @@ const ICC_WRITES: &[(u64, stela_engine::machine::system::Register, usize)] = &[
     (0xffff_8000_8001_0114, stela_engine::machine::system::Register::ICC_EOIR1_EL1, 0),
     (0xffff_8000_8001_0154, stela_engine::machine::system::Register::ICC_DIR_EL1, 19),
     (0xffff_8000_8001_01d4, stela_engine::machine::system::Register::ICC_EOIR1_EL1, 19),
+    (0xffff_8000_806f_0020, stela_engine::machine::system::Register::ICC_DIR_EL1, 3),
 ];
 /// `gic_validate_dist_version`: `and w0, w0, #0xf0` after reading
 /// GICD_PIDR2 at 0xffe8. The emulated MMIO read can return 0 here, which
