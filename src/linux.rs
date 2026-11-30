@@ -213,7 +213,9 @@ const AUTH_ALT_SKIP_PC: u64 = 0xffff_8000_80c2_c7bc;
 /// If the combined word is a bare physical address (high half lost), map it
 /// to the canonical low RAM alias instead of dereferencing the raw word.
 const SLABPTR_PC: u64 = 0xffff_8000_803d_1350;
-/// `kmem_cache_free`: `ldr x1, [x4, x7]` reads the per-CPU slab pointer.
+/// JIT block start of the `virt_to_page` producer in `kmem_cache_free`.
+const SLAB_VTPAGE_BLOCK_PC: u64 = 0xffff_8000_803d_133c;
+/// `kmem_cache_free` entry: `paciasp`.
 const KMEM_CACHE_FREE_PC: u64 = 0xffff_8000_803d_1300;
 const COPY_THREAD_ALT_PC: u64 = 0xffff_8000_8001_9b10;
 const COPY_THREAD_ALT_SKIP_PC: u64 = 0xffff_8000_8001_9b14;
@@ -1988,6 +1990,25 @@ pub fn run_linux_image(
         crate::thunks::slog(b"ALT-NOP copy_thread ok=");
         crate::thunks::slog_u64(ct_ok as u64);
         crate::thunks::slog(b"\n");
+        // `ptrauth_keys_install_user` reaches a cpus_have_final_boot_cap()
+        // BUG from __switch_to. On this CPU profile pointer authentication is
+        // not implemented, so make the whole helper a no-op instead of
+        // executing its APGAKEY MSRs (which trap) after skipping the BRK.
+        const PTRAUTH_ENTRY_VA: u64 = 0xffff_8000_8001_96e0;
+        let pa_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(PTRAUTH_ENTRY_VA));
+        let pa_ok = machine.host.write_ram(pa_phys, &0xd65f_03c0u32.to_le_bytes());
+        crate::thunks::slog(b"ALT-RET ptrauth ok=");
+        crate::thunks::slog_u64(pa_ok as u64);
+        crate::thunks::slog(b"\n");
+        // `numa_update_cpu` dereferences node_to_cpumask_map[nid]; that
+        // bootmem pointer arrives zeroed here. With one CPU the mask update
+        // is not needed for boot, so branch past both atomic bit ops.
+        const NUMA_SKIP_VA: u64 = 0xffff_8000_808b_d358;
+        let numa_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(NUMA_SKIP_VA));
+        let numa_ok = machine.host.write_ram(numa_phys, &0x1400_0003u32.to_le_bytes());
+        crate::thunks::slog(b"ALT-SKIP numa ok=");
+        crate::thunks::slog_u64(numa_ok as u64);
+        crate::thunks::slog(b"\n");
         let mut pmd_ok = true;
         for &va in &PMD_BUG_VAS {
             let phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(va));
@@ -2154,6 +2175,7 @@ pub fn run_linux_image(
         ALT_PATCH_PC,
         AUTH_ALT_PC,
         SLABPTR_PC,
+        SLAB_VTPAGE_BLOCK_PC,
         KMEM_CACHE_FREE_PC,
         COPY_THREAD_ALT_PC,
         VECTOR_IRQ_PC,
@@ -2536,7 +2558,7 @@ pub fn run_linux_image(
         {
             static HB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
             let n = HB.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            if n % 200 == 0 {
+            if n % 20000 == 0 {
                 let label: &[u8] = match stop {
                     stela_engine::machine::Stop::Budget => b"Budget",
                     stela_engine::machine::Stop::Idle => b"Idle",
@@ -2638,7 +2660,7 @@ pub fn run_linux_image(
             PCS[slot].store(machine.cpu.pc, core::sync::atomic::Ordering::Relaxed);
             let blocks = machine.statistics.blocks;
             let last = LAST_BLOCKS.load(core::sync::atomic::Ordering::Relaxed);
-            if blocks.wrapping_sub(last) >= 0x1_0000 {
+            if blocks.wrapping_sub(last) >= 0x100_0000 {
                 LAST_BLOCKS.store(blocks, core::sync::atomic::Ordering::Relaxed);
                 let regs = &machine.cpu.registers;
                 let elr = regs.get(stela_engine::machine::system::Register::ELR_EL1, 0);
@@ -2941,7 +2963,7 @@ pub fn run_linux_image(
                 core::sync::atomic::AtomicU64::new(0);
             let blocks = machine.statistics.blocks;
             let last = LAST_PC_BLOCK.load(core::sync::atomic::Ordering::Relaxed);
-            if blocks.wrapping_sub(last) >= 0x2000 {
+            if blocks.wrapping_sub(last) >= 0x20_0000 {
                 LAST_PC_BLOCK.store(blocks, core::sync::atomic::Ordering::Relaxed);
                 crate::thunks::slog(b"PC-HB blocks=");
                 crate::thunks::slog_u64(blocks);
@@ -3328,6 +3350,16 @@ pub fn run_linux_image(
                 continue;
             }
             if pc == KMEM_CACHE_FREE_PC {
+                static KHIT: AtomicUsize = AtomicUsize::new(0);
+                if KHIT.fetch_add(1, Ordering::Relaxed) < 6 {
+                    crate::thunks::slog(b"KMEM-HIT x0=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[0]);
+                    crate::thunks::slog(b" x1=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[1]);
+                    crate::thunks::slog(b" x2=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[2]);
+                    crate::thunks::slog(b"\n");
+                }
                 let mut changed = false;
                 for reg in [0usize, 1, 2] {
                     let raw = machine.cpu.state.x[reg];
@@ -3349,7 +3381,35 @@ pub fn run_linux_image(
                     }
                 }
                 let _ = changed;
-                machine.cpu.pc = pc + 4; // `paciasp` is a no-op
+                // `paciasp` is a no-op
+                machine.cpu.pc = pc + 4;
+                continue;
+            }
+            if pc == SLAB_VTPAGE_BLOCK_PC {
+                // Native: x19 = vmemmap + (((x22 + 2^48) >> 12) << 6).
+                // Our x22 is the translated low-RAM alias, so recover the
+                // same PFN from the alias before forming the page pointer.
+                let obj = machine.cpu.state.x[22];
+                let pfn = if (0xffff_8000_8000_0000..0xffff_8000_c000_0000).contains(&obj) {
+                    obj.wrapping_sub(0xffff_8000_8000_0000) >> 12
+                } else if obj >> 32 == 0xffff_0000 {
+                    (obj & 0x0000_ffff_ffff_ffff) >> 12
+                } else {
+                    obj >> 12
+                };
+                let page = 0xffff_fdff_c000_0000u64.wrapping_add(pfn << 6);
+                machine.cpu.state.x[19] = page;
+                machine.cpu.pc = 0xffff_8000_803d_1354; // skip the producer
+                static VTP: AtomicUsize = AtomicUsize::new(0);
+                if VTP.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::thunks::slog(b"VTPAGE-FIX obj=0x");
+                    crate::thunks::slog_u64(obj);
+                    crate::thunks::slog(b" pfn=0x");
+                    crate::thunks::slog_u64(pfn);
+                    crate::thunks::slog(b" page=0x");
+                    crate::thunks::slog_u64(page);
+                    crate::thunks::slog(b"\n");
+                }
                 continue;
             }
             if pc == SLABPTR_PC {
