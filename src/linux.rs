@@ -4104,6 +4104,16 @@ fn inject_timer_ppi(machine: &mut Machine<crate::host::UefiHost, crate::host::Li
             &context,
         );
         let _ = machine.cpu.vgic.access(ICH_HCR_EL2, Some(1), &context);
+        let check = match machine.cpu.vgic.access(ICH_LR0_EL2, None, &context) {
+            Some(Outcome::Read(word)) => word,
+            _ => 0,
+        };
+        static LRSET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        if LRSET.fetch_add(1, Ordering::Relaxed) < 20 {
+            crate::thunks::slog(b"TIMER-LR-SET 0x");
+            crate::thunks::slog_u64(check);
+            crate::thunks::slog(b"\n");
+        }
     }
     machine.cpu.pstate = saved;
 }
