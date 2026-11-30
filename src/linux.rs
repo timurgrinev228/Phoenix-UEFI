@@ -209,9 +209,12 @@ const AUTH_ALT_PC: u64 = 0xffff_8000_80c2_c7b0;
 const AUTH_ALT_SKIP_PC: u64 = 0xffff_8000_80c2_c7bc;
 /// Second ARM64_ALWAYS_BOOT BRK (in copy_thread) that the EFI stub would
 /// patch to a NOP before the raw Image handoff.
-/// Entry probes for the slab-free path that produced the DABT.
+/// `kmem_cache_free` virt_to_page producer: `add x19, x0, x19, lsl #6`.
+/// If the combined word is a bare physical address (high half lost), map it
+/// to the canonical low RAM alias instead of dereferencing the raw word.
+const SLABPTR_PC: u64 = 0xffff_8000_803d_1350;
+/// `kmem_cache_free`: `ldr x1, [x4, x7]` reads the per-CPU slab pointer.
 const KMEM_CACHE_FREE_PC: u64 = 0xffff_8000_803d_1300;
-const SLAB_UPDATE_PC: u64 = 0xffff_8000_803c_d040;
 const COPY_THREAD_ALT_PC: u64 = 0xffff_8000_8001_9b10;
 const COPY_THREAD_ALT_SKIP_PC: u64 = 0xffff_8000_8001_9b14;
 /// EL1h IRQ and FIQ vector entries (VBAR_EL1 + 0x280 / +0x300).
@@ -2150,9 +2153,9 @@ pub fn run_linux_image(
         PCPU_ALLOC_FIRST_PC,
         ALT_PATCH_PC,
         AUTH_ALT_PC,
-        COPY_THREAD_ALT_PC,
+        SLABPTR_PC,
         KMEM_CACHE_FREE_PC,
-        SLAB_UPDATE_PC,
+        COPY_THREAD_ALT_PC,
         VECTOR_IRQ_PC,
         VECTOR_FIQ_PC,
         RUNTIME_FIXUP_ORR_PC,
@@ -3324,19 +3327,54 @@ pub fn run_linux_image(
                 }
                 continue;
             }
-            if pc == KMEM_CACHE_FREE_PC || pc == SLAB_UPDATE_PC {
-                static SLP: AtomicUsize = AtomicUsize::new(0);
-                if SLP.fetch_add(1, Ordering::Relaxed) < 24 {
-                    crate::thunks::slog(b"SLABPROBE pc=0x");
-                    crate::thunks::slog_u64(pc);
-                    crate::thunks::slog(b" x0=0x");
-                    crate::thunks::slog_u64(machine.cpu.state.x[0]);
-                    crate::thunks::slog(b" x1=0x");
-                    crate::thunks::slog_u64(machine.cpu.state.x[1]);
-                    crate::thunks::slog(b" x2=0x");
-                    crate::thunks::slog_u64(machine.cpu.state.x[2]);
-                    crate::thunks::slog(b"\n");
+            if pc == KMEM_CACHE_FREE_PC {
+                let mut changed = false;
+                for reg in [0usize, 1, 2] {
+                    let raw = machine.cpu.state.x[reg];
+                    if raw != 0 && raw < 0x0000_0001_0000_0000 {
+                        let fixed = 0xffff_8000_8000_0000u64
+                            .wrapping_add(raw.wrapping_sub(crate::host::linux_ram_base()));
+                        machine.cpu.state.x[reg] = fixed;
+                        changed = true;
+                        static KCF: AtomicUsize = AtomicUsize::new(0);
+                        if KCF.fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::thunks::slog(b"SLABPTR-FIX reg=");
+                            crate::thunks::slog_u64(reg as u64);
+                            crate::thunks::slog(b" old=0x");
+                            crate::thunks::slog_u64(raw);
+                            crate::thunks::slog(b" new=0x");
+                            crate::thunks::slog_u64(fixed);
+                            crate::thunks::slog(b"\n");
+                        }
+                    }
                 }
+                let _ = changed;
+                machine.cpu.pc = pc + 4; // `paciasp` is a no-op
+                continue;
+            }
+            if pc == SLABPTR_PC {
+                let raw = machine.cpu.state.x[0]
+                    .wrapping_add(machine.cpu.state.x[19].wrapping_shl(6));
+                let fixed = if raw < 0x0000_0001_0000_0000 {
+                    let phys = raw;
+                    0xffff_8000_8000_0000u64
+                        .wrapping_add(phys.wrapping_sub(crate::host::linux_ram_base()))
+                } else {
+                    raw
+                };
+                machine.cpu.state.x[19] = fixed;
+                machine.cpu.pc = pc + 4; // `add x19, x0, x19, lsl #6`
+                if fixed != raw {
+                    static SPF: AtomicUsize = AtomicUsize::new(0);
+                    if SPF.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::thunks::slog(b"SLABPTR-FIX old=0x");
+                        crate::thunks::slog_u64(raw);
+                        crate::thunks::slog(b" new=0x");
+                        crate::thunks::slog_u64(fixed);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+                continue;
             }
             if pc == COPY_THREAD_ALT_PC {
                 machine.cpu.pc = COPY_THREAD_ALT_SKIP_PC; // patched branch target
