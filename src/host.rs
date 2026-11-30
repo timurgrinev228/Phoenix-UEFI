@@ -182,6 +182,9 @@ fn gicd_read(offset: u64) -> u64 {
         0x0004 => 0x08,
         // GICD_IIDR, matching the native reference.
         0x0008 => 0x043b,
+        // GICD_IGROUPRn: PPIs and SPIs are group 1 (IRQ), so a timer tick
+        // cannot arrive as an FIQ with no root FIQ handler.
+        0x0080..=0x00a0 => 0xffff_ffff,
         // GICD_PIDR2 reports a GICv3 implementation.
         0x0fe8 | 0xffe8 => 0x3b,
         _ => 0,
@@ -194,6 +197,8 @@ fn gicr_read(offset: u64) -> u64 {
         // GICR_TYPER: processor 0 and the LAST redistributor.
         0x0008 => 1 << 4,
         0x000c => 0,
+        // GICR_IGROUPR0: PPIs are group 1, not FIQ.
+        0x0080 | 0x0084 => 0xffff_ffff,
         0xff68 | 0xffe8 => 0x3b,
         _ => 0,
     }
@@ -827,11 +832,16 @@ unsafe fn init_device_bounce(base: *mut u8) {
     // GICD_TYPER, GICD_PIDR2 at both v2 and v3 offsets.
     poke_u32(base, 0x0004, 0x08);
     poke_u32(base, 0x0008, 0x043b);
+    for off in (0x0080..=0x00a0).step_by(4) {
+        poke_u32(base, off, 0xffff_ffff);
+    }
     poke_u32(base, 0x0fe8, 0x3b);
     poke_u32(base, 0xffe8, 0x3b);
     // One GICR: TYPER LAST and PIDR2.
     poke_u32(base, GICR_BLOCK_OFFSET + 0x0008, 1 << 4);
     poke_u32(base, GICR_BLOCK_OFFSET + 0x000c, 0);
+    poke_u32(base, GICR_BLOCK_OFFSET + 0x0080, 0xffff_ffff);
+    poke_u32(base, GICR_BLOCK_OFFSET + 0x0084, 0xffff_ffff);
     poke_u32(base, GICR_BLOCK_OFFSET + 0xff68, 0x3b);
     poke_u32(base, GICR_BLOCK_OFFSET + 0xffe8, 0x3b);
     // PL011 UARTFR: TXFE | RXFE.
