@@ -1974,6 +1974,14 @@ pub fn run_linux_image(
             0xffff_8000_8003_b950,
             0xffff_8000_8003_b954,
         ];
+        // copy_thread's ARM64_ALWAYS_BOOT alternative: the EFI stub patches
+        // this BRK to a NOP. Do the same in guest text before rest_init.
+        const COPY_THREAD_BRK_VA: u64 = 0xffff_8000_8019_bdc;
+        let ct_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(COPY_THREAD_BRK_VA));
+        let ct_ok = machine.host.write_ram(ct_phys, &0xd503_201fu32.to_le_bytes());
+        crate::thunks::slog(b"ALT-NOP copy_thread ok=");
+        crate::thunks::slog_u64(ct_ok as u64);
+        crate::thunks::slog(b"\n");
         let mut pmd_ok = true;
         for &va in &PMD_BUG_VAS {
             let phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(va));
