@@ -3421,12 +3421,25 @@ pub fn run_linux_image(
                         Some(Outcome::Read(word)) => word,
                         _ => 0,
                     };
-                    machine.cpu.pstate = saved;
                     value = if (lr >> 62) & 3 == 1 {
-                        lr & 0xffff
+                        let intid = lr & 0xffff;
+                        // Deactivate on acknowledge: the guest's EOIR1 is
+                        // inside a JIT block and its PC breakpoint is never
+                        // taken. The kernel still runs the timer handler and
+                        // reprograms the timer, clearing the core FIQ.
+                        let ctx = machine.cpu.vgic_context(true);
+                        let _ = machine.cpu.vgic.access(ICH_LR0_EL2, Some(0), &ctx);
+                        static ISF: AtomicUsize = AtomicUsize::new(0);
+                        if ISF.fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::thunks::slog(b"IRQ-STORM-FIX intid=0x");
+                            crate::thunks::slog_u64(intid);
+                            crate::thunks::slog(b" src=vgic-lr0\n");
+                        }
+                        intid
                     } else {
                         1023
                     };
+                    machine.cpu.pstate = saved;
                 }
                 if reg == Register::ICC_IAR1_EL1 {
                     static IAR: AtomicUsize = AtomicUsize::new(0);
