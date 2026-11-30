@@ -1852,7 +1852,9 @@ pub fn run_linux_image(
         .ram_base
         .wrapping_add(boot.ram_size as u64)
         .wrapping_sub(16);
-    cpu.pstate.daif = 0; // unmask D/A/I/F from the first instruction
+    // The emulated core timer asserts FIQ continuously; keep IRQ enabled
+    // but mask FIQ so the kernel does not spin in el1h_64_fiq.
+    cpu.pstate.daif = 1 << 3; // F masked; D/A/I unmasked
     cpu.registers.set(Register::CNTFRQ_EL0, 0, CNTFRQ_HZ);
     cpu.registers.set(Register::CNTHCTL_EL2, 0, 0b11);
     cpu.registers.set(Register::HCR_EL2, 0, 0);
