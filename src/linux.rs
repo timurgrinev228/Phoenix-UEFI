@@ -209,6 +209,9 @@ const AUTH_ALT_PC: u64 = 0xffff_8000_80c2_c7b0;
 const AUTH_ALT_SKIP_PC: u64 = 0xffff_8000_80c2_c7bc;
 /// Second ARM64_ALWAYS_BOOT BRK (in copy_thread) that the EFI stub would
 /// patch to a NOP before the raw Image handoff.
+/// Entry probes for the slab-free path that produced the DABT.
+const KMEM_CACHE_FREE_PC: u64 = 0xffff_8000_803d_1300;
+const SLAB_UPDATE_PC: u64 = 0xffff_8000_803c_d040;
 const COPY_THREAD_ALT_PC: u64 = 0xffff_8000_8001_9b10;
 const COPY_THREAD_ALT_SKIP_PC: u64 = 0xffff_8000_8001_9b14;
 /// EL1h IRQ and FIQ vector entries (VBAR_EL1 + 0x280 / +0x300).
@@ -2148,6 +2151,8 @@ pub fn run_linux_image(
         ALT_PATCH_PC,
         AUTH_ALT_PC,
         COPY_THREAD_ALT_PC,
+        KMEM_CACHE_FREE_PC,
+        SLAB_UPDATE_PC,
         VECTOR_IRQ_PC,
         VECTOR_FIQ_PC,
         RUNTIME_FIXUP_ORR_PC,
@@ -3318,6 +3323,20 @@ pub fn run_linux_image(
                     crate::thunks::slog(b"\n");
                 }
                 continue;
+            }
+            if pc == KMEM_CACHE_FREE_PC || pc == SLAB_UPDATE_PC {
+                static SLP: AtomicUsize = AtomicUsize::new(0);
+                if SLP.fetch_add(1, Ordering::Relaxed) < 24 {
+                    crate::thunks::slog(b"SLABPROBE pc=0x");
+                    crate::thunks::slog_u64(pc);
+                    crate::thunks::slog(b" x0=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[0]);
+                    crate::thunks::slog(b" x1=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[1]);
+                    crate::thunks::slog(b" x2=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[2]);
+                    crate::thunks::slog(b"\n");
+                }
             }
             if pc == COPY_THREAD_ALT_PC {
                 machine.cpu.pc = COPY_THREAD_ALT_SKIP_PC; // patched branch target
