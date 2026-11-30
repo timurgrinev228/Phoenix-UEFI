@@ -243,6 +243,8 @@ const ICC_READS: &[(u64, usize, stela_engine::machine::system::Register)] = &[
     (0xffff_8000_806f_0e80, 3, stela_engine::machine::system::Register::ICC_CTLR_EL1),
     (0xffff_8000_806f_0f14, 0, stela_engine::machine::system::Register::ICC_CTLR_EL1),
     (0xffff_8000_806f_11c0, 0, stela_engine::machine::system::Register::ICC_CTLR_EL1),
+    (0xffff_8000_8001_00f4, 19, stela_engine::machine::system::Register::ICC_IAR1_EL1),
+    (0xffff_8000_8001_01a8, 19, stela_engine::machine::system::Register::ICC_IAR1_EL1),
 ];
 #[cfg(target_os = "uefi")]
 const ICC_WRITES: &[(u64, stela_engine::machine::system::Register, usize)] = &[
@@ -253,6 +255,9 @@ const ICC_WRITES: &[(u64, stela_engine::machine::system::Register, usize)] = &[
     (0xffff_8000_806f_0e9c, stela_engine::machine::system::Register::ICC_BPR1_EL1, 31),
     (0xffff_8000_806f_0ea8, stela_engine::machine::system::Register::ICC_CTLR_EL1, 1),
     (0xffff_8000_806f_0f0c, stela_engine::machine::system::Register::ICC_IGRPEN1_EL1, 0),
+    (0xffff_8000_8001_0114, stela_engine::machine::system::Register::ICC_EOIR1_EL1, 0),
+    (0xffff_8000_8001_0154, stela_engine::machine::system::Register::ICC_DIR_EL1, 19),
+    (0xffff_8000_8001_01d4, stela_engine::machine::system::Register::ICC_EOIR1_EL1, 19),
 ];
 /// `gic_validate_dist_version`: `and w0, w0, #0xf0` after reading
 /// GICD_PIDR2 at 0xffe8. The emulated MMIO read can return 0 here, which
@@ -3396,6 +3401,10 @@ pub fn run_linux_image(
                 let mut value = machine.cpu.registers.get(reg, 0);
                 if reg == Register::ICC_PMR_EL1 {
                     value &= 0xf8; // five implemented priority bits
+                } else if reg == Register::ICC_IAR1_EL1 {
+                    // No vgic list-registers are pending (timer PPI is
+                    // suppressed), so acknowledge with the spurious INTID.
+                    value = 1023;
                 }
                 machine.cpu.state.x[dst] = value;
                 machine.cpu.pc = pc + 4; // `mrs xD, ICC_*_EL1`
