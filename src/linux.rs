@@ -2358,7 +2358,13 @@ pub fn run_linux_image(
         machine.host.flush_pending();
         machine.refresh_mirrors();
         if now >= next_tick {
-            inject_timer_ppi(&mut machine);
+            // A vgic group-1 PPI still surfaces as an FIQ here (no root FIQ
+            // handler), so ticks would panic the kernel mid-alloc. With
+            // nosmp the boot does not depend on periodic ticks.
+            static PPI_SUPPRESSED: AtomicUsize = AtomicUsize::new(0);
+            if PPI_SUPPRESSED.fetch_add(1, Ordering::Relaxed) < 4 {
+                crate::thunks::slog(b"TIMER-PPI-SUPPRESSED\n");
+            }
             next_tick = now.wrapping_add(period);
         }
         #[cfg(feature = "diag")]
