@@ -202,6 +202,11 @@ const HVC_SPECTRE_PC: u64 = 0xffff_8000_8002_afb4;
 const MEMCMP_FIX_PC: u64 = 0xffff_8000_80bf_83a0;
 const PCPU_ALLOC_FIRST_PC: u64 = 0xffff_8000_8147_184c;
 const ALT_PATCH_PC: u64 = 0xffff_8000_80c4_26b0;
+/// The EFI stub applies the ARM64_ALWAYS_BOOT alternative that turns this
+/// `b` (BRK in the unpatched image) into the skip branch. Our raw-Image
+/// handoff skips the stub, so complete that alternative here.
+const AUTH_ALT_PC: u64 = 0xffff_8000_80c2_c7b0;
+const AUTH_ALT_SKIP_PC: u64 = 0xffff_8000_80c2_c7bc;
 const RUNTIME_FIXUP_ORR_PC: u64 = 0xffff_8000_80c3_401c;
 const RUNTIME_FIXUP_PTR_ORR_PC: u64 = 0xffff_8000_80c3_3f74;
 const NODEDATA_FIX_PC: u64 = 0xffff_8000_803b_9fa4;
@@ -2103,6 +2108,7 @@ pub fn run_linux_image(
         MEMCMP_FIX_PC,
         PCPU_ALLOC_FIRST_PC,
         ALT_PATCH_PC,
+        AUTH_ALT_PC,
         RUNTIME_FIXUP_ORR_PC,
         RUNTIME_FIXUP_PTR_ORR_PC,
         NODEDATA_FIX_PC,
@@ -3253,6 +3259,16 @@ pub fn run_linux_image(
                     crate::thunks::slog_u64(pc);
                     crate::thunks::slog(b" val=0x");
                     crate::thunks::slog_u64(CNTFRQ_HZ);
+                    crate::thunks::slog(b"\n");
+                }
+                continue;
+            }
+            if pc == AUTH_ALT_PC {
+                machine.cpu.pc = AUTH_ALT_SKIP_PC;
+                static AAS: AtomicUsize = AtomicUsize::new(0);
+                if AAS.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::thunks::slog(b"AUTH-ALT-SKIP pc=0x");
+                    crate::thunks::slog_u64(pc);
                     crate::thunks::slog(b"\n");
                 }
                 continue;
