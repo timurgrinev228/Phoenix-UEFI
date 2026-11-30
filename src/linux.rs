@@ -1780,7 +1780,9 @@ pub fn run_linux_image(
     }
 
     let chip = Chip::DEFAULT;
-    let target = TargetCpu::Baseline;
+    // The guest kernel uses 32-bit LDAR in tick/clockevent spin loops.
+    // Baseline rejects those accesses as UNDEFINED; the host has CMPXCHG16B.
+    let target = TargetCpu::Baseline.with_atomic_load16();
     let mut fixed = identification::derive(chip, target, true, Speculation::NONE);
     let mut midr = false;
     for row in fixed.iter_mut() {
