@@ -214,6 +214,16 @@ const LDAR_FIX_PC: u64 = 0xffff_8000_803b_f250;
 /// arrives in x0 as a raw ARM linear VA and is dereferenced through x19.
 /// GDB at host #GP 0x700f7a56 showed PC 0xffff80008003bd40 with
 /// x19 = 0xffff000002112010.
+/// `arch_timer_of_init` reads CNTFRQ_EL0 to publish the counter rate;
+/// the engine's copy is lost by the time EL1 runs. Return the frequency
+/// the DTB and the guest counter were configured with.
+#[cfg(target_os = "uefi")]
+const CNTFRQ_READS: &[(u64, usize)] = &[
+    (0xffff_8000_8023_d98, 0),
+    (0xffff_8000_8026_e58, 20),
+    (0xffff_8000_814d_0a88, 0),
+    (0xffff_8000_814d_0cf0, 0),
+];
 /// The engine exposes only the virtual GICv3 CPU interface: with HCR_EL2
 /// unchanged, EL1 MRS/MSR of the physical ICC_* registers is UNDEFINED.
 /// Complete the accesses the boot path actually makes from our own
@@ -2096,6 +2106,9 @@ pub fn run_linux_image(
         linux_breakpoints.push(pc);
     }
     linux_breakpoints.extend_from_slice(TIMER_SPIN_PCS);
+    for &(pc, _) in CNTFRQ_READS {
+        linux_breakpoints.push(pc);
+    }
     for &(pc, _, _) in ICC_READS {
         linux_breakpoints.push(pc);
     }
@@ -3218,6 +3231,19 @@ pub fn run_linux_image(
                     crate::thunks::slog(b"\n");
                 }
                 machine.cpu.pc = pc + 4; // `paciasp` is a no-op
+                continue;
+            }
+            if let Some(&(_, dst)) = CNTFRQ_READS.iter().find(|&&(at, _)| at == pc) {
+                machine.cpu.state.x[dst] = CNTFRQ_HZ;
+                machine.cpu.pc = pc + 4; // `mrs xD, CNTFRQ_EL0`
+                static CFR: AtomicUsize = AtomicUsize::new(0);
+                if CFR.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::thunks::slog(b"CNTFRQ-MRS pc=0x");
+                    crate::thunks::slog_u64(pc);
+                    crate::thunks::slog(b" val=0x");
+                    crate::thunks::slog_u64(CNTFRQ_HZ);
+                    crate::thunks::slog(b"\n");
+                }
                 continue;
             }
             if TIMER_SPIN_PCS.contains(&pc) {
