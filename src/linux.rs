@@ -3264,8 +3264,10 @@ pub fn run_linux_image(
             }
             if let Some(&(_, reg, src)) = ICC_WRITES.iter().find(|&&(at, _, _)| at == pc) {
                 // ICC_SRE_EL1 is RAO/WI in the engine's GIC model.
+                // src == 31 denotes XZR in this table; never index x[31].
+                let value = if src == 31 { 0 } else { machine.cpu.state.x[src] };
                 if reg != Register::ICC_SRE_EL1 {
-                    machine.cpu.registers.set(reg, 0, machine.cpu.state.x[src]);
+                    machine.cpu.registers.set(reg, 0, value);
                 }
                 machine.cpu.pc = pc + 4; // `msr ICC_*_EL1, xN`
                 static ICCW: AtomicUsize = AtomicUsize::new(0);
@@ -3273,7 +3275,7 @@ pub fn run_linux_image(
                     crate::thunks::slog(b"ICC-MSR pc=0x");
                     crate::thunks::slog_u64(pc);
                     crate::thunks::slog(b" val=0x");
-                    crate::thunks::slog_u64(machine.cpu.state.x[src]);
+                    crate::thunks::slog_u64(value);
                     crate::thunks::slog(b"\n");
                 }
                 continue;
