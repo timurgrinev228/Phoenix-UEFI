@@ -3441,6 +3441,27 @@ pub fn run_linux_image(
                         1023
                     };
                     machine.cpu.pstate = saved;
+                    static IARS: AtomicUsize = AtomicUsize::new(0);
+                    let seq = IARS.fetch_add(1, Ordering::Relaxed);
+                    if seq < 20 {
+                        let hcr = machine.cpu.registers.get(Register::HCR_EL2, 0);
+                        let cntv = machine.cpu.registers.get(Register::CNTV_CTL_EL0, 0);
+                        crate::thunks::slog(b"IAR-STATE n=");
+                        crate::thunks::slog_u64(seq as u64);
+                        crate::thunks::slog(b" intid=0x");
+                        crate::thunks::slog_u64(value);
+                        crate::thunks::slog(b" lr=0x");
+                        crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                        crate::thunks::slog(b" hcr=0x");
+                        crate::thunks::slog_u64(hcr);
+                        crate::thunks::slog(b" cntv=0x");
+                        crate::thunks::slog_u64(cntv);
+                        crate::thunks::slog(b" lr0=0x");
+                        crate::thunks::slog_u64(lr);
+                        crate::thunks::slog(b" pend=0x");
+                        crate::thunks::slog_u64(machine.cpu.state.pending as u64);
+                        crate::thunks::slog(b"\n");
+                    }
                 }
                 if reg == Register::ICC_IAR1_EL1 {
                     static IAR: AtomicUsize = AtomicUsize::new(0);
