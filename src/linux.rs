@@ -253,6 +253,13 @@ const TIMER_LDARS: &[(u64, usize, usize)] = &[
     (0xffff_8000_801a_ba70, 19, 20),
     (0xffff_8000_801a_bd34, 1, 0),
 ];
+/// The `ldar w1,[x0]` loop at 0x801bad34 is compiled as a JIT self-loop,
+/// so a breakpoint inside it is never taken. Complete it from the block
+/// entry: yield; ldar w1,[x0]; tbnz w1,#0,yield; ldr w3,[x0]; cmp w3,w1.
+#[cfg(target_os = "uefi")]
+const TIMER_SPIN_PC: u64 = 0xffff_8000_801a_bd30;
+#[cfg(target_os = "uefi")]
+const TIMER_SPIN_EXIT_PC: u64 = 0xffff_8000_801a_bd50;
 const GIC_VALIDATE_PCS: &[u64] = &[
     0xffff_8000_8149_8584, // distributor PIDR2
     0xffff_8000_8149_ba58, // redistributor PIDR2 (alternate path)
@@ -2083,6 +2090,7 @@ pub fn run_linux_image(
     for &(pc, _, _) in TIMER_LDARS {
         linux_breakpoints.push(pc);
     }
+    linux_breakpoints.push(TIMER_SPIN_PC);
     for &(pc, _, _) in ICC_READS {
         linux_breakpoints.push(pc);
     }
@@ -3205,6 +3213,33 @@ pub fn run_linux_image(
                     crate::thunks::slog(b"\n");
                 }
                 machine.cpu.pc = pc + 4; // `paciasp` is a no-op
+                continue;
+            }
+            if pc == TIMER_SPIN_PC {
+                use stela_engine::machine::Host as _;
+                let va = machine.cpu.state.x[0];
+                let phys = va.wrapping_sub(0xffff_8000_0000_0000)
+                    .wrapping_sub(crate::host::linux_ram_base());
+                let mut b = [0u8; 4];
+                let val = if machine.host.read_ram(phys, &mut b) {
+                    u32::from_le_bytes(b)
+                } else {
+                    0
+                };
+                machine.cpu.state.x[1] = val as u64;
+                machine.cpu.pc = if val & 1 != 0 {
+                    TIMER_SPIN_PC
+                } else {
+                    TIMER_SPIN_EXIT_PC
+                };
+                static TSP: AtomicUsize = AtomicUsize::new(0);
+                if TSP.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::thunks::slog(b"TIMER-SPIN va=0x");
+                    crate::thunks::slog_u64(va);
+                    crate::thunks::slog(b" val=0x");
+                    crate::thunks::slog_u64(val as u64);
+                    crate::thunks::slog(b"\n");
+                }
                 continue;
             }
             if let Some(&(_, dst, base)) = TIMER_LDARS.iter().find(|&&(at, _, _)| at == pc) {
