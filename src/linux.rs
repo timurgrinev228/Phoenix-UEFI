@@ -2000,15 +2000,25 @@ pub fn run_linux_image(
         crate::thunks::slog(b"ALT-RET ptrauth ok=");
         crate::thunks::slog_u64(pa_ok as u64);
         crate::thunks::slog(b"\n");
-        // `numa_update_cpu` dereferences node_to_cpumask_map[nid]; that
-        // bootmem pointer arrives zeroed here. With one CPU the mask update
-        // is not needed for boot, so branch past both atomic bit ops.
-        const NUMA_SKIP_VA: u64 = 0xffff_8000_808b_d358;
-        let numa_phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(NUMA_SKIP_VA));
-        let numa_ok = machine.host.write_ram(numa_phys, &0x1400_0003u32.to_le_bytes());
-        crate::thunks::slog(b"ALT-SKIP numa ok=");
-        crate::thunks::slog_u64(numa_ok as u64);
-        crate::thunks::slog(b"\n");
+        // `numa_update_cpu` dereferences node_to_cpumask_map[0]; that bootmem
+        // pointer arrives zeroed here. Give it a real zeroed cpumask page so
+        // the normal atomic set_cpu path runs instead of faulting.
+        let nodemap_phys = 0xffff_8000_8210_3300u64
+            .wrapping_sub(0xffff_8000_0000_0000)
+            .wrapping_sub(boot.ram_base);
+        let mut nm = [0u8; 8];
+        let nm_empty = machine.host.read_ram(nodemap_phys, &mut nm)
+            && u64::from_le_bytes(nm) == 0;
+        if nm_empty {
+            if let Some(phys) = crate::host::alloc_unreserved_pages(1) {
+                let _ = machine.host.write_ram(phys, &[0u8; 512]);
+                let mask_va = phys.wrapping_add(0xffff_8000_0000_0000)
+                    .wrapping_add(boot.ram_base);
+                let _ = machine.host.write_ram(nodemap_phys, &mask_va.to_le_bytes());
+                crate::thunks::slog(b"NODEMAP-FIX mask=0x"); crate::thunks::slog_u64(mask_va);
+                crate::thunks::slog(b"\n");
+            }
+        }
         let mut pmd_ok = true;
         for &va in &PMD_BUG_VAS {
             let phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(va));
@@ -2203,11 +2213,11 @@ pub fn run_linux_image(
     for &(pc, _, _) in ICC_WRITES {
         linux_breakpoints.push(pc);
     }
+    linux_breakpoints.push(PAGEMETA_TBZ_PC);
+    linux_breakpoints.push(PAGEMETA_CBZ_PC);
     for &(pc, _, _, _) in LINVA_SITES {
         linux_breakpoints.push(pc);
     }
-    linux_breakpoints.push(PAGEMETA_TBZ_PC);
-    linux_breakpoints.push(PAGEMETA_CBZ_PC);
     machine.set_breakpoints(&linux_breakpoints);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
