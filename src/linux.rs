@@ -3412,11 +3412,16 @@ pub fn run_linux_image(
                 if reg == Register::ICC_PMR_EL1 {
                     value &= 0xf8; // five implemented priority bits
                 } else if reg == Register::ICC_IAR1_EL1 {
-                    let ctx = machine.cpu.vgic_context(false);
+                    let saved = machine.cpu.pstate;
+                    let mut elevated = saved;
+                    elevated.el = 2;
+                    machine.cpu.pstate = elevated;
+                    let ctx = machine.cpu.vgic_context(true);
                     let lr = match machine.cpu.vgic.access(ICH_LR0_EL2, None, &ctx) {
                         Some(Outcome::Read(word)) => word,
                         _ => 0,
                     };
+                    machine.cpu.pstate = saved;
                     value = if (lr >> 62) & 3 == 1 {
                         lr & 0xffff
                     } else {
