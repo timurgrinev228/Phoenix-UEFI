@@ -14,8 +14,12 @@ x86-64 UEFI firmware
 This is a research/compatibility layer, not a production bootloader. It is
 being developed on QEMU/OVMF first; the real-hardware slice is experimental.
 
-Current state: the rEFInd chain works and Linux reaches its boot banner; an
-early-boot fixmap/pgtable fault is still unresolved. See `docs/STATUS.md`.
+Current state: the rEFInd chain works and the ARM64 Alpine kernel boots
+through memory/NUMA, SLUB, RCU, GICv3 and timer init, reaches `rest_init`,
+switches context, starts `kthreadd` and enters `init_mm_internals()`. It still
+dies before `Run /init` because host-supplied pages inside guest RAM are being
+reused by the buddy allocator, which corrupts `struct page` metadata. See
+`docs/STATUS.md` for the full snapshot and the active fix.
 
 ## Translator: Stela — authorship and licence
 
@@ -55,36 +59,33 @@ vendored crates.
   Boot arguments are patched into the DTB as
   `console=ttyAMA0,115200 loglevel=4 nosmp` (uniprocessor boot, synchronous
   printk on the emulated PL011).
-- **Linux banner**: serial output reaches
-
-  ```
-  Linux version 6.12.115-0-virt (buildozer@build-3-22-aarch64) ...
-  ```
-
+- **Linux boot milestones** (all observed in `__log_buf` on the current
+  `linux-boot` build):
+  - `Linux version 6.12.115-0-virt ...`, `efi: EFI v2.7 by EDK II`
+  - ACPI 2.0 / SMBIOS 3.0, NUMA node 0, `psci: PSCIv1.1`, percpu, embedded
+    alternatives, dentry/inode caches, `Built 1 zonelists`, SWIOTLB
+  - `SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=1, Nodes=1`, RCU
+    tasks/trace, `NR_IRQS: 64`, GICv3 (256 SPIs), `arch_timer` at 62.5 MHz
+  - `rest_init`, first context switch, `kthreadd`, `init_mm_internals()`
 - **Early-boot fixes** (all on the `linux-boot` path):
   - **Guest counter**: `mrs cntvct_el0` is decoded as `CounterRead` and
-    completed inline from a host TSC-backed count. The native reader uses its
-    own zeroed `Count` state (`Clock::advance`,
-    `detach_shared_for_native`, `clear_native_clamp`) and the mirrored CNTVCT
-    cell opens from the alias offset unconditionally, so `__delay_cycles` no
-    longer stalls on a stale or clamped count.
-  - **BRK shim**: the `brk #0x800` fault from `early_pgtable_alloc` is
-    intercepted and resumed through a hand-written 64-byte allocator at
-    `0x4144_2dfc` that returns distinct zeroed pages from a reserved pool at
-    `0x43000000` (`BRK-PATCH #` diagnostic).
-  - **Fixmap / high-half alias**: `install_linux_mmu()` copies the firmware
-    PML4, maps the ARM linear window `0xffff8000...` over guest RAM, bounces
-    GICD/GICR/PL011 MMIO to a serviced RAM area, and points the fixmap pdpt
-    slot 511 at 8 MiB of zeroed scratch outside guest RAM so fixmap stores
-    cannot clobber kernel data (`LINUX MMU alias=` diagnostic).
-  - **CR3 / ConOut**: the new PML4 is loaded into CR3; once it is live,
-    `con()` returns a null ConOut because that table no longer maps the
-    firmware high half. Diagnostics go to COM1 via `slog`, and kernel PL011
-    writes are drained from the bounce DR by `flush_linux_uart()`.
+    completed inline from a host TSC-backed count.
+  - **PSCI / timer / GIC**: `hvc #0` is emulated without taking an EL2
+    exception; core PPI 26 is acknowledged with EOI-clear to stop the timer
+    interrupt storm.
+  - **Fixmap / high-half alias**: `install_linux_mmu()` maps the ARM linear
+    window over guest RAM, bounces GIC/PL011 MMIO to serviced RAM, and points
+    fixmap slot 511 at zeroed scratch outside guest RAM.
+  - **CR3 / ConOut**: the new PML4 is loaded into CR3; once live, `con()`
+    returns a null ConOut and diagnostics go to COM1 via `slog`.
+  - **Slab / ptrauth / NUMA**: `VTPAGE-FIX` reconstructs `struct page *`
+    without truncation; ptrauth keys installation is a safe no-op; NUMA
+    cpumask allocation returns a real zeroed mask instead of NULL.
 - **No Apple AIC/ISP/SMC/DCP/AGX emulation**: only ACPI/SMBIOS nameplate
   spoofing (`Apple Inc.`, `MacBookPro18,4`, `Apple M1 Pro`), 4 KiB pages.
-- Builds and tests: `cargo test` (4 passed), `cargo test --features linux-boot`
-  (7 passed), release builds for `default`, `linux-boot`, `diag`, `hw-real`.
+- Builds and tests: `cargo test --features linux-boot` (22 passed),
+  `cargo test -p stela-formats` (65 passed), release builds for `default`,
+  `linux-boot`, `diag`, `hw-real`.
 
 ## Screenshots and demo
 
@@ -98,11 +99,19 @@ ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
 
 ## What does **not** work yet
 
-- Linux still stops in early boot after the banner: the frozen-counter stall
-  and the `brk #0x800` fault are bypassed, but an early fixmap/pgtable fault
-  remains unresolved. The kernel has not reached `Freeing unused kernel
-  memory`, `/init` or a getty. Boot is slow and fragile; `HB`, `LOGBUF` and
-  `PANIC-STR` diagnostics go to COM1.
+- Linux still stops before `Memory:`, `Run /init` and getty. The current
+  failure is allocator metadata corruption: `__rmqueue_pcplist` reports a
+  broken `struct page` list (a saved `finish_task_switch` return address shows
+  up where `lru.prev` belongs), then `deactivate_slab` dereferences a NULL
+  `kmem_cache_node`. Page tables, sparse usemaps, cpumasks and node data are
+  supplied from host pools inside guest RAM; the DTB now reserves those ranges
+  so memblock cannot hand them out again. This fix is under test.
+- A guest `brk #0x800` inside the list-debug warning can make the x86 host
+  take a #UD while unwinding; the BRK exit path needs to be hardened.
+- Boot is slow and fragile: roughly 8 million translated guest blocks in
+  9 minutes on QEMU/KVM, versus a native ARM64 QEMU getty in 2-3 seconds. The
+  cost is the ~250 host breakpoints used for pointer translation plus
+  shadow-MMU exits. `HB`, `LOGBUF` and `PANIC-STR` diagnostics go to COM1.
 - No guest GIC distributor/redistributor/ITS model and no xHCI passthrough:
   `stela-engine` only models the CPU-side ICC virtual interface. The Linux
   device model here is a minimal PL011/GIC/timer shim (`src/host.rs`).
@@ -112,6 +121,29 @@ ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
   PCI config space on WB-mapped MMIO, incomplete VT-d teardown, APs not parked.
 - No audio/Wi-Fi/GPU acceleration; no macOS guest support.
 
+## Development notes
+
+Most of the work is a fixed loop: run, catch the first bad guest PC, compare it
+with a native ARM64 run, apply one exact-PC fix, rebuild and repeat.
+
+- **Host hooks** live in `src/linux.rs` as `const *_PC` values tied to
+  `System.map-6.12.115-0-virt-v3.22`. Each hook either rewrites one register
+  or instruction at a known call site. Global register normalization and
+  chain-wide recompilation are deliberately avoided; they hide the first
+  divergent field instead of fixing it.
+- **Guest log**: COM1 stops being a reliable cursor after SWIOTLB. The real
+  kernel log is read from `__log_buf` at the stable guest VA
+  `0xffff80008187a000` with GDB, then checked for milestones and Oops text.
+- **Native ground truth**: the same Alpine Image/DTB/initramfs is booted under
+  `qemu-system-aarch64 -machine virt -cpu cortex-a57` and paused in GDB at the
+  failing guest PC. Registers and memory are compared before choosing a fix.
+- **Kernel image**: `./origdecomp.elf` is the decompressed kernel
+  ELF at VMA `0xffff800080000000`, used with `aarch64-linux-gnu-objdump` to
+  read the exact instruction around each hook.
+- **Bisect by first divergence**: a fix is kept only if the boot reaches a new
+  milestone without earlier warnings. The current bug list is ordered by the
+  first corrupted structure, not by the eventual panic.
+
 ## Repository layout
 
 - `src/` — UEFI entry, thunks, host/device model, Linux loader, ACPI/SMBIOS,
@@ -119,7 +151,8 @@ ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
 - `crates/` — vendored Stela runtime and compiler.
 - `dts/` — device tree source for the virtual board.
 - `esp/` — local QEMU test ESP (rEFInd, ARM64 Linux, icons).
-- `docs/` — screenshots, demo, and `STATUS.md` (boot-status snapshot).
+- `docs/` — screenshots, demo, and `STATUS.md` (boot-status snapshot with the
+  current blocker and fix inventory).
 
 ## Build
 
