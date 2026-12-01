@@ -2,5 +2,7 @@
 /OVMF_*.fd
 /esp/
 /dist/
+/serial.log
+/monitor.sock
 # rEFInd, the ARM64 kernel/initramfs and built EFI binaries are test payloads, not source.
 *.efi

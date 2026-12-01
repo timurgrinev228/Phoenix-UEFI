@@ -126,9 +126,9 @@ ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
 Most of the work is a fixed loop: run, catch the first bad guest PC, compare it
 with a native ARM64 run, apply one exact-PC fix, rebuild and repeat.
 
-- **Host hooks** live in `src/linux.rs` as `const *_PC` values tied to
-  `System.map-6.12.115-0-virt-v3.22`. Each hook either rewrites one register
-  or instruction at a known call site. Global register normalization and
+- **Host hooks** live in `src/linux.rs` as `const *_PC` values tied to the
+  matching `System.map` for the Alpine kernel. Each hook either rewrites one
+  register or instruction at a known call site. Global register normalization and
   chain-wide recompilation are deliberately avoided; they hide the first
   divergent field instead of fixing it.
 - **Guest log**: COM1 stops being a reliable cursor after SWIOTLB. The real
@@ -137,9 +137,10 @@ with a native ARM64 run, apply one exact-PC fix, rebuild and repeat.
 - **Native ground truth**: the same Alpine Image/DTB/initramfs is booted under
   `qemu-system-aarch64 -machine virt -cpu cortex-a57` and paused in GDB at the
   failing guest PC. Registers and memory are compared before choosing a fix.
-- **Kernel image**: `./origdecomp.elf` is the decompressed kernel
-  ELF at VMA `0xffff800080000000`, used with `aarch64-linux-gnu-objdump` to
-  read the exact instruction around each hook.
+- **Kernel image**: a decompressed kernel ELF at VMA `0xffff800080000000`
+  (keep it outside the repository, for example `build/origdecomp.elf`) is used
+  with `aarch64-linux-gnu-objdump` to read the exact instruction around each
+  hook.
 - **Bisect by first divergence**: a fix is kept only if the boot reaches a new
   milestone without earlier warnings. The current bug list is ordered by the
   first corrupted structure, not by the eventual panic.
@@ -150,7 +151,8 @@ with a native ARM64 run, apply one exact-PC fix, rebuild and repeat.
   real-hardware slice.
 - `crates/` — vendored Stela runtime and compiler.
 - `dts/` — device tree source for the virtual board.
-- `esp/` — local QEMU test ESP (rEFInd, ARM64 Linux, icons).
+- `esp/` — local QEMU test ESP (rEFInd, ARM64 Linux, icons); created by the
+  developer and ignored by git.
 - `docs/` — screenshots, demo, and `STATUS.md` (boot-status snapshot with the
   current blocker and fix inventory).
 
@@ -167,17 +169,32 @@ feature sets: `BOOTX64.EFI`, `BOOTX64-LINUX.EFI`, `BOOTX64-HW.EFI`.
 
 ## QEMU run (Linux chain)
 
+Run everything from the repository root. The ESP (`esp/`) must already contain
+the ARM64 rEFInd payload, the Alpine `Image`, DTB and initramfs; the command
+below only installs this project as the x86 boot entry.
+
 ```bash
-# run from the repository root
+mkdir -p esp/EFI/BOOT
 cp target/x86_64-unknown-uefi/release/phoenix-uefi-boot.efi \
-   ./chain-esp-now/EFI/BOOT/BOOTX64.EFI
+   esp/EFI/BOOT/BOOTX64.EFI
+cp /usr/share/edk2/x64/OVMF_VARS.4m.fd OVMF_VARS.fd
+
 qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -m 2048 \
-  -drive if=pflash,format=raw,readonly=on,file=OVMF_CODE.4m.fd \
-  -drive if=pflash,format=raw,file=./chain-gtk-vars.fd \
-  -drive format=raw,file=fat:rw:./chain-esp-now \
-  -display gtk -k en-us -serial file:./linux-window.log \
-  -monitor unix:./linux-mon.sock,server,nowait
+  -drive if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd \
+  -drive if=pflash,format=raw,file=OVMF_VARS.fd \
+  -drive format=raw,file=fat:rw:esp \
+  -display gtk -k en-us \
+  -serial file:serial.log \
+  -monitor unix:monitor.sock,server,nowait
 ```
+
+On distributions that keep OVMF elsewhere, substitute the matching
+`OVMF_CODE*.fd` path (for example `/usr/share/OVMF/` or
+`/usr/share/edk2/ovmf/`). `OVMF_VARS.fd`, `esp/`, `serial.log` and the monitor
+socket are all repository-local and covered by `.gitignore`.
+
+The kernel log is not read from `serial.log` once SWIOTLB is active; use the
+`__log_buf` dump procedure described in `docs/STATUS.md`.
 
 ## Licence
 
