@@ -298,7 +298,7 @@ static LINUX_PML4: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "linux-boot")]
 const PGTABLE_POOL_BASE: u64 = 0x4380_0000;
 #[cfg(feature = "linux-boot")]
-const PGTABLE_POOL_PAGES: u64 = 131_072; // 512 MiB
+const PGTABLE_POOL_PAGES: u64 = 2_048; // 8 MiB, covered by the DTB reservation
 #[cfg(feature = "linux-boot")]
 static PGTABLE_POOL_CURSOR: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "linux-boot")]
@@ -3125,6 +3125,24 @@ phx_ud_handler:
     mov dx, 0x3f8
     mov al, 0x55
     out dx, al
+    mov al, 0x47
+    out dx, al
+    mov rax, [0x60000]
+    mov rcx, 16
+ud_guest_hex:
+    rol rax, 4
+    mov r9, rax
+    and r9, 0xf
+    add r9b, 0x30
+    cmp r9b, 0x39
+    jbe ud_guest_put
+    add r9b, 7
+ud_guest_put:
+    mov al, r9b
+    out dx, al
+    loop ud_guest_hex
+    mov al, 0x52
+    out dx, al
     mov rax, [rsp+32]
     mov rcx, 16
 ud_hex:
@@ -3248,14 +3266,32 @@ pub unsafe fn clear_dtb_watch() {
 pub unsafe fn install_fault_idt() {
     unsafe {
         core::arch::asm!("sidt [rdi]", in("rdi") core::ptr::addr_of_mut!(OLD_IDT), options(nostack));
-        core::ptr::write_bytes(core::ptr::addr_of_mut!(IDT), 0, core::mem::size_of_val(&IDT));
-        set_gate(6, phx_ud_handler as u64);
-        set_gate(14, phx_pf_handler as u64);
+        // Copy the live firmware IDT and redirect only #UD and #PF. A private
+        // table containing just those two gates would turn the first timer
+        // interrupt into #GP -> #DF -> triple fault reset.
+        let src = OLD_IDT.base as *const u64;
+        let words = ((OLD_IDT.limit as usize) + 1).min(core::mem::size_of_val(&IDT)) / 8;
+        for (i, slot) in IDT.iter_mut().enumerate().take(words) {
+            *slot = core::ptr::read_volatile(src.add(i));
+        }
+        for (vector, handler) in [
+            (6usize, phx_ud_handler as u64),
+            (14usize, phx_pf_handler as u64),
+        ] {
+            let lo = IDT[vector * 2];
+            let hi = IDT[vector * 2 + 1];
+            // Keep selector, IST and attribute bytes; replace the offset.
+            IDT[vector * 2] = (lo & 0x0000_ffff_ffff_0000)
+                | ((handler >> 16) & 0xffff) << 48
+                | (handler & 0xffff);
+            IDT[vector * 2 + 1] = (hi & !0xffff_ffff) | ((handler >> 32) & 0xffff_ffff);
+        }
         let idtr = Idtr {
             limit: (core::mem::size_of_val(&IDT) - 1) as u16,
-            base: core::ptr::addr_of!(IDT) as u64,
+            base: IDT.as_ptr() as u64,
         };
         core::arch::asm!("lidt [rdi]", in("rdi") &idtr as *const Idtr, options(nostack));
+        crate::thunks::slog(b"FAULT-IDT installed\n");
     }
 }
 

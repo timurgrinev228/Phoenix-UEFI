@@ -724,10 +724,14 @@ pub fn load_linux_image_detailed(
             efi,
         },
     )?;
-    // Keep the BRK hook's page-table pool out of memblock's free list.
+    // Keep every host-supplied guest-RAM pool out of memblock's free list.
+    // These pages are handed to the kernel as page tables, cpumasks, node
+    // data and sparse usemaps; without a reservation the buddy allocator
+    // later reuses them and silently corrupts kernel metadata.
     let hook_pool = base.wrapping_add(PGTABLE_HOOK_POOL_OFFSET);
     let mut reserves = alloc::vec![
-        (hook_pool, 16 * 4096),
+        (base.wrapping_add(0x0310_0000), 0x60_0000),
+        (hook_pool, 0x80_0000),
         (dtb_addr, patched.len() as u64),
         (0x6f00_0000, 0x10_0000),
     ];
@@ -1885,6 +1889,13 @@ pub fn run_linux_image(
         con.puts(b"LINUX MMU install failed\r\n");
         return 0x8000_0000_0000_0002;
     }
+    // Catch x86 #UD/#PF inside JIT blocks instead of letting firmware
+    // triple-fault. The handler prints RIP and halts; recovery is the next
+    // step once the faulting guest path is identified.
+    #[cfg(target_os = "uefi")]
+    unsafe {
+        crate::host::install_fault_idt();
+    }
     crate::host::set_con(con);
     // The thunk console is a second global pointer into firmware. Clear it
     // too: any later SVC-side logging after our PML4 is loaded would jump
@@ -2000,25 +2011,6 @@ pub fn run_linux_image(
         crate::thunks::slog(b"ALT-RET ptrauth ok=");
         crate::thunks::slog_u64(pa_ok as u64);
         crate::thunks::slog(b"\n");
-        // `numa_update_cpu` dereferences node_to_cpumask_map[0]; that bootmem
-        // pointer arrives zeroed here. Give it a real zeroed cpumask page so
-        // the normal atomic set_cpu path runs instead of faulting.
-        let nodemap_phys = 0xffff_8000_8210_3300u64
-            .wrapping_sub(0xffff_8000_0000_0000)
-            .wrapping_sub(boot.ram_base);
-        let mut nm = [0u8; 8];
-        let nm_empty = machine.host.read_ram(nodemap_phys, &mut nm)
-            && u64::from_le_bytes(nm) == 0;
-        if nm_empty {
-            if let Some(phys) = crate::host::alloc_unreserved_pages(1) {
-                let _ = machine.host.write_ram(phys, &[0u8; 512]);
-                let mask_va = phys.wrapping_add(0xffff_8000_0000_0000)
-                    .wrapping_add(boot.ram_base);
-                let _ = machine.host.write_ram(nodemap_phys, &mask_va.to_le_bytes());
-                crate::thunks::slog(b"NODEMAP-FIX mask=0x"); crate::thunks::slog_u64(mask_va);
-                crate::thunks::slog(b"\n");
-            }
-        }
         let mut pmd_ok = true;
         for &va in &PMD_BUG_VAS {
             let phys = boot.entry.wrapping_sub(PRIMARY_ENTRY_VA.wrapping_sub(va));
@@ -2977,6 +2969,8 @@ pub fn run_linux_image(
                 LAST_PC_BLOCK.store(blocks, core::sync::atomic::Ordering::Relaxed);
                 crate::thunks::slog(b"PC-HB blocks=");
                 crate::thunks::slog_u64(blocks);
+                crate::thunks::slog(b" arena=0x");
+                crate::thunks::slog_u64(crate::uefi_alloc::post_ebs_state().2);
                 crate::thunks::slog(b" pc=");
                 crate::thunks::slog_u64(machine.cpu.pc);
                 crate::thunks::slog(b" x0=");
@@ -3873,6 +3867,11 @@ pub fn run_linux_image(
                 continue;
             }
             if pc == CPU_ALLOC_PC {
+                use stela_engine::machine::Host as _;
+                // x0 is `&node_to_cpumask_map[node]`. The original function
+                // writes the allocated pointer there; since we bypass it,
+                // write the slot ourselves or numa_update_cpu derefs NULL.
+                let slot_va = machine.cpu.state.x[0];
                 let phys = match crate::host::alloc_unreserved_pages(1) {
                     Some(p) => p,
                     None => {
@@ -3881,8 +3880,12 @@ pub fn run_linux_image(
                         continue;
                     }
                 };
+                let _ = machine.host.write_ram(phys, &[0u8; 512]);
                 let va = phys.wrapping_add(0xffff_8000_0000_0000)
                     .wrapping_add(crate::host::linux_ram_base());
+                let slot_phys = slot_va.wrapping_sub(0xffff_8000_0000_0000)
+                    .wrapping_sub(crate::host::linux_ram_base());
+                let _ = machine.host.write_ram(slot_phys, &va.to_le_bytes());
                 machine.cpu.state.x[0] = va;
                 machine.cpu.pc = machine.cpu.state.x[30];
                 crate::thunks::slog(b"CPUMASK-ALLOC phys=0x"); crate::thunks::slog_u64(phys);
