@@ -995,7 +995,10 @@ pub unsafe fn install_linux_mmu(
     {
         const VM_LO: u64 = 0xffff_fdff_c000_0000;
         const VM_HI: u64 = 0xffff_fdff_c200_0000;
-        const VM_BACK: u64 = 0x3e00_0000;
+        // 0x3e000000 was also handed to the guest as its vmemmap page-table
+        // frame, so native struct-page reads hit the guest's own PTEs. Put
+        // the backing in a separate, never-allocated window instead.
+        const VM_BACK: u64 = 0x1e00_0000;
         const VM_PDPT: u64 = 0x3ffe_0000;
         const VM_PD: u64 = 0x3fff_0000;
         core::ptr::write_bytes(VM_PDPT as *mut u8, 0, 4096);
@@ -3291,6 +3294,21 @@ pub unsafe fn install_fault_idt() {
             base: IDT.as_ptr() as u64,
         };
         core::arch::asm!("lidt [rdi]", in("rdi") &idtr as *const Idtr, options(nostack));
+        // EDK II's protocol-list walker dereferences a NULL list link and
+        // takes a #PF at -16 once the guest is far enough to fire an event.
+        // Add a NULL check to that one comparison; leave the rest untouched.
+        let patch: [u8; 8] = [0x48, 0x85, 0xf6, 0x74, 0x2d, 0x90, 0x90, 0x90];
+        let mut cr0: u64;
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+        let saved = cr0;
+        cr0 &= !(1u64 << 16); // CR0.WP: allow writing the firmware code page
+        core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
+        core::ptr::copy_nonoverlapping(
+            patch.as_ptr(),
+            0x7fb8_8944usize as *mut u8,
+            patch.len(),
+        );
+        core::arch::asm!("mov cr0, {}", in(reg) saved, options(nomem, nostack));
         crate::thunks::slog(b"FAULT-IDT installed\n");
     }
 }

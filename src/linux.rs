@@ -108,7 +108,7 @@ fn rewrite_slab_pmd(host: &mut crate::host::UefiHost) -> bool {
     const PMD_ADDR: u64 = 0x0000_0000_2f3f_e000;
     const PFN_MASK: u64 = 0x000f_ffff_e0_0000;
     const OLD_PHYS: u64 = 0x0000_0000_2f40_0000;
-    const NEW_PHYS: u64 = 0x0000_0000_3e00_0000;
+    const NEW_PHYS: u64 = 0x0000_0000_1e00_0000;
     let mut bytes = [0u8; 8];
     if !host.read_ram(PMD_ADDR, &mut bytes) {
         return false;
@@ -3053,7 +3053,7 @@ pub fn run_linux_image(
                 let phys = if page >> 32 == 0xffff_8000 {
                     page.wrapping_sub(0xffff_8000_0000_0000).wrapping_sub(ra)
                 } else if (0xffff_fdff_c000_0000..0xffff_fdff_c200_0000).contains(&page) {
-                    0x3e00_0000u64.wrapping_add(page - 0xffff_fdff_c000_0000)
+                    0x1e00_0000u64.wrapping_add(page - 0xffff_fdff_c000_0000)
                 } else if page >> 32 == 0xffff_0000 {
                     page.wrapping_sub(0xffff_0000_0000_0000)
                 } else {
