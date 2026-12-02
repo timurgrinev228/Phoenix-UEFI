@@ -219,6 +219,9 @@ const SLAB_VTPAGE_BLOCK_PC: u64 = 0xffff_8000_803d_133c;
 const KMEM_CACHE_FREE_PC: u64 = 0xffff_8000_803d_1300;
 const COPY_THREAD_ALT_PC: u64 = 0xffff_8000_8001_9b10;
 const COPY_THREAD_ALT_SKIP_PC: u64 = 0xffff_8000_8001_9b14;
+/// nVHE hyp relocations are irrelevant on this synthetic non-KVM board; the
+/// function builds 0xffff0000_... aliases the host does not map.
+const KVM_APPLY_HYP_RELOC_PC: u64 = 0xffff_8000_8144_7280;
 /// EL1h IRQ and FIQ vector entries (VBAR_EL1 + 0x280 / +0x300).
 const VECTOR_IRQ_PC: u64 = 0xffff_8000_80c5_7280;
 const VECTOR_FIQ_PC: u64 = 0xffff_8000_80c5_7300;
@@ -2180,6 +2183,7 @@ pub fn run_linux_image(
         SLAB_VTPAGE_BLOCK_PC,
         KMEM_CACHE_FREE_PC,
         COPY_THREAD_ALT_PC,
+        KVM_APPLY_HYP_RELOC_PC,
         VECTOR_IRQ_PC,
         VECTOR_FIQ_PC,
         RUNTIME_FIXUP_ORR_PC,
@@ -3508,6 +3512,18 @@ pub fn run_linux_image(
                 if CTA.fetch_add(1, Ordering::Relaxed) < 4 {
                     crate::thunks::slog(b"ALT-SKIP copy_thread pc=0x");
                     crate::thunks::slog_u64(pc);
+                    crate::thunks::slog(b"\n");
+                }
+                continue;
+            }
+            if pc == KVM_APPLY_HYP_RELOC_PC {
+                // void kvm_apply_hyp_relocations(void): called only from
+                // smp_cpus_done+0x1bc and never used when KVM is absent.
+                machine.cpu.pc = machine.cpu.state.x[30];
+                static KHR: AtomicUsize = AtomicUsize::new(0);
+                if KHR.fetch_add(1, Ordering::Relaxed) < 4 {
+                    crate::thunks::slog(b"KVM-RELOC-SKIP lr=0x");
+                    crate::thunks::slog_u64(machine.cpu.pc);
                     crate::thunks::slog(b"\n");
                 }
                 continue;
