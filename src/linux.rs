@@ -10,7 +10,7 @@ use crate::efi::{BootServices, Con, ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, SUCCESS
 #[cfg(target_os = "uefi")]
 use crate::thunks::AllocatePagesFn;
 #[cfg(target_os = "uefi")]
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(target_os = "uefi")]
 use stela_engine::machine::Machine;
 
@@ -2417,6 +2417,17 @@ pub fn run_linux_image(
                 crate::thunks::slog_u64(crate::uefi_alloc::POST_EBS_EXHAUSTED.load(
                     core::sync::atomic::Ordering::Relaxed,
                 ));
+                static LAST_CURSOR: AtomicU64 = AtomicU64::new(0);
+                let state = crate::uefi_alloc::post_ebs_state();
+                let cursor = state.2;
+                let last = LAST_CURSOR.load(Ordering::Relaxed);
+                if cursor.wrapping_sub(last) >= 0x10_0000 {
+                    LAST_CURSOR.store(cursor, Ordering::Relaxed);
+                    crate::thunks::slog(b" ARENA cursor=0x");
+                    crate::thunks::slog_u64(cursor);
+                    crate::thunks::slog(b" end=0x");
+                    crate::thunks::slog_u64(state.3);
+                }
                 crate::thunks::slog(b"\n");
             }
         }

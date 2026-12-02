@@ -30,6 +30,48 @@ static POST_EBS_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static POST_EBS_END: AtomicUsize = AtomicUsize::new(0);
 pub static POST_EBS_EXHAUSTED: AtomicU64 = AtomicU64::new(0);
 
+/// Tiny lock-free ring of the last post-EBS allocations. No heap, so the
+/// log itself cannot consume the arena it is measuring.
+const LOG_SLOTS: usize = 64;
+static mut LOG_SIZE: [u64; LOG_SLOTS] = [0; LOG_SLOTS];
+static mut LOG_INDEX: [u64; LOG_SLOTS] = [0; LOG_SLOTS];
+static mut LOG_CURSOR: [u64; LOG_SLOTS] = [0; LOG_SLOTS];
+static LOG_NEXT: AtomicUsize = AtomicUsize::new(0);
+static LOG_DUMPED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "uefi")]
+fn dump_post_ebs_once() {
+    if LOG_DUMPED.swap(1, Ordering::Relaxed) != 0 {
+        return;
+    }
+    let base = POST_EBS_BASE.load(Ordering::Relaxed) as u64;
+    let cursor = POST_EBS_CURSOR.load(Ordering::Relaxed) as u64;
+    let end = POST_EBS_END.load(Ordering::Relaxed) as u64;
+    let calls = ALLOC_CALLS.load(Ordering::Relaxed);
+    let slog = crate::thunks::slog;
+    use crate::thunks::slog_u64;
+    slog(b"\nARENA-DUMP base=0x");
+    slog_u64(base);
+    slog(b" cursor=0x");
+    slog_u64(cursor);
+    slog(b" end=0x");
+    slog_u64(end);
+    slog(b" calls=");
+    slog_u64(calls);
+    slog(b"\n");
+    let next = LOG_NEXT.load(Ordering::Relaxed);
+    for offset in 0..24usize.min(next.min(LOG_SLOTS)) {
+        let slot = (next + LOG_SLOTS - 1 - offset) % LOG_SLOTS;
+        slog(b"ARENA-LOG i=");
+        slog_u64(unsafe { (*core::ptr::addr_of!(LOG_INDEX))[slot] });
+        slog(b" size=");
+        slog_u64(unsafe { (*core::ptr::addr_of!(LOG_SIZE))[slot] });
+        slog(b" cursor=0x");
+        slog_u64(unsafe { (*core::ptr::addr_of!(LOG_CURSOR))[slot] });
+        slog(b"\n");
+    }
+}
+
 type FreePagesFn = extern "efiapi" fn(u64) -> Status;
 
 /// Reserve the arena and switch the global allocator over. Must be called
@@ -88,6 +130,8 @@ unsafe fn post_ebs_alloc(layout: Layout) -> *mut u8 {
             Some(n) if n <= end => n,
             _ => {
                 POST_EBS_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(target_os = "uefi")]
+                dump_post_ebs_once();
                 return ptr::null_mut();
             }
         };
@@ -95,6 +139,10 @@ unsafe fn post_ebs_alloc(layout: Layout) -> *mut u8 {
             .compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
+            let slot = LOG_NEXT.fetch_add(1, Ordering::Relaxed) % LOG_SLOTS;
+            (*core::ptr::addr_of_mut!(LOG_SIZE))[slot] = layout.size() as u64;
+            (*core::ptr::addr_of_mut!(LOG_INDEX))[slot] = ALLOC_CALLS.load(Ordering::Relaxed);
+            (*core::ptr::addr_of_mut!(LOG_CURSOR))[slot] = next as u64;
             let _ = base;
             return start as *mut u8;
         }

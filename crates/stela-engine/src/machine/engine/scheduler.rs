@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// Copy a chain tail into caller-owned scratch. Calling `to_vec()` here
+/// leaked a fresh allocation on every chained exit once the UEFI bump
+/// allocator had no `dealloc`.
+fn copy_tail<const N: usize>(tail: Option<[u8; N]>, dst: &mut [u8]) -> Option<usize> {
+    let tail = tail?;
+    let bytes = dst.get_mut(..tail.len())?;
+    bytes.copy_from_slice(&tail);
+    Some(tail.len())
+}
+
 /// Native runs between two promotion steps, each of which reads the cells
 /// the runs' cell probes named, at most one a run: a lock and a few
 /// lookups in 1024 runs.
@@ -1264,15 +1274,17 @@ impl<H: Host, D: Devices> Machine<H, D> {
         };
         let at = tail.0 as u64;
         let probe = probe + chain::PROBE_ENTRY as u64;
-        let code = match returning {
-            true => chain::paired_tail(at, word, retired, probe).map(|code| code.to_vec()),
-            false => chain::lookup_tail(at, word, retired, probe, btype).map(|code| code.to_vec()),
+        let mut scratch = [0u8; chain::TAIL_ROOM];
+        let code_len = if returning {
+            copy_tail(chain::paired_tail(at, word, retired, probe), &mut scratch)
+        } else {
+            copy_tail(chain::lookup_tail(at, word, retired, probe, btype), &mut scratch)
         };
-        let (Some(code), Some(jump)) = (code, chain::jump(site, at)) else {
+        let (Some(code_len), Some(jump)) = (code_len, chain::jump(site, at)) else {
             return false;
         };
-        self.patch_native(tail, &code);
-        self.profile_code(tail, code.len(), step_timing::CodeRegion::Lookup);
+        self.patch_native(tail, &scratch[..code_len]);
+        self.profile_code(tail, code_len, step_timing::CodeRegion::Lookup);
         self.patch_point(NativeCode(site as usize), jump);
         self.statistics.lookups += 1;
         true
@@ -1370,13 +1382,12 @@ impl<H: Host, D: Devices> Machine<H, D> {
             })
             .flatten();
         let stamped_cell = stamped.map(|(_, number)| number);
-        let code = match stamped {
-            Some((code, _)) => Some(code.to_vec()),
-            None => {
-                chain::cell_tail(at, cell, next_pc, word, retired, entry).map(|code| code.to_vec())
-            }
+        let mut scratch = [0u8; chain::TAIL_ROOM];
+        let code_len = match stamped {
+            Some((code, _)) => copy_tail(Some(code), &mut scratch),
+            None => copy_tail(chain::cell_tail(at, cell, next_pc, word, retired, entry), &mut scratch),
         };
-        let (Some(code), Some(jump)) = (code, chain::jump(site, at)) else {
+        let (Some(code_len), Some(jump)) = (code_len, chain::jump(site, at)) else {
             cache.targets.release_cells(site..=site);
             return false;
         };
@@ -1384,12 +1395,12 @@ impl<H: Host, D: Devices> Machine<H, D> {
             cache.targets.note_stamped(number);
             self.statistics.stamped_tails += 1;
         }
-        self.patch_native(tail, &code);
+        self.patch_native(tail, &scratch[..code_len]);
         let region = match stamped_cell {
             Some(_) => step_timing::CodeRegion::Stamped,
             None => step_timing::CodeRegion::Lookup,
         };
-        self.profile_code(tail, code.len(), region);
+        self.profile_code(tail, code_len, region);
         self.patch_point(NativeCode(site as usize), jump);
         self.statistics.links += 1;
         true
