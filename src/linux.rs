@@ -222,6 +222,10 @@ const COPY_THREAD_ALT_SKIP_PC: u64 = 0xffff_8000_8001_9b14;
 /// nVHE hyp relocations are irrelevant on this synthetic non-KVM board; the
 /// function builds 0xffff0000_... aliases the host does not map.
 const KVM_APPLY_HYP_RELOC_PC: u64 = 0xffff_8000_8144_7280;
+/// `cpu_enable_cnp` entry. Its call to `__cpu_replace_ttbr1` chains into a
+/// cached block that also holds the TTBR0 swap and the trampoline branch, so
+/// the idmap PTE must be installed before that call. `reserved_pg_dir` starts empty.
+const TTBR0_SWAP_PC: u64 = 0xffff_8000_8002_4e90;
 /// EL1h IRQ and FIQ vector entries (VBAR_EL1 + 0x280 / +0x300).
 const VECTOR_IRQ_PC: u64 = 0xffff_8000_80c5_7280;
 const VECTOR_FIQ_PC: u64 = 0xffff_8000_80c5_7300;
@@ -2184,6 +2188,7 @@ pub fn run_linux_image(
         KMEM_CACHE_FREE_PC,
         COPY_THREAD_ALT_PC,
         KVM_APPLY_HYP_RELOC_PC,
+        TTBR0_SWAP_PC,
         VECTOR_IRQ_PC,
         VECTOR_FIQ_PC,
         RUNTIME_FIXUP_ORR_PC,
@@ -3527,6 +3532,59 @@ pub fn run_linux_image(
                     crate::thunks::slog(b"\n");
                 }
                 continue;
+            }
+            if pc == TTBR0_SWAP_PC {
+                use stela_engine::machine::Host as _;
+                static IDM: AtomicBool = AtomicBool::new(false);
+                if !IDM.swap(true, Ordering::Relaxed) {
+                    const RESERVED: u64 = 0x4142_a000;
+                    const SCRATCH_PT: u64 = 0x2140_3000;
+                    const TRAMP_PMD: u64 = 0x4140_0000;
+                    // Reuse the attributes of the kernel-text 2 MiB block
+                    // rather than inventing a MAIR index.
+                    let ttbr1 = machine.cpu.registers.get(
+                        stela_engine::machine::system::Register::TTBR1_EL1, 0)
+                        & 0x0000_ffff_ffff_f000;
+                    let text_va = 0xffff_8000_8000_0000u64;
+                    let mut table = ttbr1;
+                    let mut attrs = 0u64;
+                    let mut found = false;
+                    for shift in [39u32, 30, 21, 12] {
+                        let mut word = [0u8; 8];
+                        let slot = table.wrapping_add(((text_va >> shift) & 0x1ff) * 8);
+                        if !machine.host.read_ram(slot, &mut word) { break; }
+                        let desc = u64::from_le_bytes(word);
+                        if desc & 1 == 0 { break; }
+                        if shift == 12 || (shift == 21 && desc & 2 == 0) {
+                            // A leaf (2 MiB block or 4 KiB PTE): its low
+                            // attribute bits are valid for our block too.
+                            attrs = (desc & 0x0000_0000_0000_0fff) & !2
+                                | (desc & 0x0060_0000_0000_0000);
+                            found = attrs & 1 != 0;
+                            break;
+                        }
+                        table = desc & 0x000f_ffff_ffff_f000;
+                    }
+                    if found {
+                        let zero = [0u8; 4096];
+                        let _ = machine.host.write_ram(SCRATCH_PT, &zero);
+                        let block = TRAMP_PMD | attrs;
+                        let _ = machine.host.write_ram(
+                            SCRATCH_PT.wrapping_add(10 * 8), &block.to_le_bytes());
+                        let pgd = SCRATCH_PT | 0x3;
+                        let _ = machine.host.write_ram(RESERVED, &pgd.to_le_bytes());
+                        crate::thunks::slog(b"IDMAP-GUEST pgd=0x");
+                        crate::thunks::slog_u64(RESERVED);
+                        crate::thunks::slog(b" entry=0x");
+                        crate::thunks::slog_u64(pgd);
+                        crate::thunks::slog(b" block=0x");
+                        crate::thunks::slog_u64(block);
+                        crate::thunks::slog(b"\n");
+                    } else {
+                        crate::thunks::slog(b"IDMAP-GUEST attrs-unavailable\n");
+                    }
+                }
+                // Fall through: execute the original `msr ttbr0_el1, x0`.
             }
             if pc == VECTOR_IRQ_PC || pc == VECTOR_FIQ_PC {
                 static VEC: AtomicUsize = AtomicUsize::new(0);
