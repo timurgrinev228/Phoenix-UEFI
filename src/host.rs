@@ -2439,6 +2439,96 @@ impl Host for UefiHost {
             crate::thunks::slog(b" trap=");
             crate::thunks::slog_u64(fault.trap);
             crate::thunks::slog(b"\n");
+            // Diagnostic: the fault's host GPRs settled into a guest frame.
+            static REGS_LOG: AtomicUsize = AtomicUsize::new(0);
+            if REGS_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                use stela_compiler::x86_64::pinned::settle;
+                let mut staged = guest.clone();
+                settle(&HostGprSnapshot::legacy(fault.gprs), &mut staged);
+                let alias = 0xffff_8000_0000_0000u64;
+                let ram = crate::host::linux_ram_base();
+                let phys = |va: u64| va.wrapping_sub(alias).wrapping_sub(ram);
+                let readable = |va: u64| -> bool {
+                    va >= alias && phys(va) < 0x8000_0000
+                };
+                macro_rules! rd64 {
+                    ($va:expr) => {{
+                        let p = phys($va);
+                        let mut w = [0u8; 8];
+                        if p < 0x8000_0000 && self.read_ram(p, &mut w) {
+                            u64::from_le_bytes(w)
+                        } else { 0 }
+                    }};
+                }
+                let x = &staged.x;
+                crate::thunks::slog(b"NAT-REGS far=0x");
+                crate::thunks::slog_u64(fault.cr2);
+                for i in [0usize, 1, 19, 22] {
+                    crate::thunks::slog(b" x");
+                    crate::thunks::slog_u64(i as u64);
+                    crate::thunks::slog(b"=0x");
+                    crate::thunks::slog_u64(x[i]);
+                }
+                crate::thunks::slog(b" sp=0x");
+                crate::thunks::slog_u64(staged.sp);
+                crate::thunks::slog(b" x29=0x");
+                crate::thunks::slog_u64(x[29]);
+                crate::thunks::slog(b" x30=0x");
+                crate::thunks::slog_u64(x[30]);
+                crate::thunks::slog(b"\n");
+                for start in (0..31).step_by(8) {
+                    crate::thunks::slog(b"NAT-X ");
+                    for i in start..(start + 8).min(31) {
+                        crate::thunks::slog_u64(i as u64);
+                        crate::thunks::slog(b"=0x");
+                        crate::thunks::slog_u64(x[i]);
+                        crate::thunks::slog(b" ");
+                    }
+                    crate::thunks::slog(b"\n");
+                }
+                let idx_va = x[22].wrapping_add(6720);
+                let idx_p = phys(idx_va);
+                let mut idx_bytes = [0u8; 8];
+                let idx_ok = idx_p < 0x8000_0000
+                    && self.read_ram(idx_p, &mut idx_bytes);
+                let idx_s32 = if idx_ok {
+                    i32::from_le_bytes(idx_bytes[..4].try_into().unwrap()) as i64 as u64
+                } else { u64::MAX };
+                crate::thunks::slog(b"NAT-FIELD idxva=0x");
+                crate::thunks::slog_u64(idx_va);
+                crate::thunks::slog(b" phys=0x");
+                crate::thunks::slog_u64(idx_p);
+                crate::thunks::slog(b" s32=");
+                crate::thunks::slog_u64(idx_s32);
+                crate::thunks::slog(b" raw8=0x");
+                crate::thunks::slog_u64(if idx_ok {
+                    u64::from_le_bytes(idx_bytes)
+                } else { 0 });
+                crate::thunks::slog(b"\n");
+                let flags = if readable(x[19]) { rd64!(x[19]) } else { 0 };
+                let memcg = if readable(x[19]) { rd64!(x[19].wrapping_add(56)) } else { 0 };
+                let node_va = 0xffff_8000_818c_d1e0u64
+                    .wrapping_add((flags >> 62).wrapping_mul(8));
+                crate::thunks::slog(b"NAT-OBJ x0map=");
+                crate::thunks::slog_u64(readable(x[0]) as u64);
+                crate::thunks::slog(b" x0[0]=0x");
+                crate::thunks::slog_u64(if readable(x[0]) { rd64!(x[0]) } else { 0 });
+                crate::thunks::slog(b" x0[d6]=0x");
+                crate::thunks::slog_u64(if readable(x[0]) {
+                    rd64!(x[0].wrapping_add(0xd6 * 8))
+                } else { 0 });
+                crate::thunks::slog(b" x19flags=0x");
+                crate::thunks::slog_u64(flags);
+                crate::thunks::slog(b" memcg_data=0x");
+                crate::thunks::slog_u64(memcg);
+                crate::thunks::slog(b" nodeva=0x");
+                crate::thunks::slog_u64(node_va);
+                crate::thunks::slog(b" nodephys=0x");
+                crate::thunks::slog_u64(phys(node_va));
+                crate::thunks::slog(b" node=0x");
+                crate::thunks::slog_u64(if readable(node_va) { rd64!(node_va) } else { 0 });
+                crate::thunks::slog(b"\n");
+            }
             return NativeExit::Fault(NativeFault {
                 origin: NativeFaultOrigin::Exception,
                 offset,
