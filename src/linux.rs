@@ -2455,6 +2455,41 @@ pub fn run_linux_image(
         let stop = machine.run(block_limit);
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         {
+            static LAST_NF: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            let count = crate::host::NAT_FAULT_COUNT.load(Ordering::Relaxed);
+            if count != LAST_NF.swap(count, Ordering::Relaxed) {
+                crate::thunks::slog(b"NAT-RESOLVED pc=0x");
+                crate::thunks::slog_u64(machine.cpu.pc);
+                crate::thunks::slog(b"\n");
+            }
+            if let Stop::NativeFailure(failure) = &stop {
+                let reason: &[u8] = match failure.reason {
+                    stela_engine::machine::engine::NativeFailureReason::CanonicalDomain { .. } => b"CanonicalDomain",
+                    stela_engine::machine::engine::NativeFailureReason::UnknownCode => b"UnknownCode",
+                    stela_engine::machine::engine::NativeFailureReason::CodeExtent => b"CodeExtent",
+                    stela_engine::machine::engine::NativeFailureReason::InternalSite => b"InternalSite",
+                    stela_engine::machine::engine::NativeFailureReason::TrapSiteMismatch => b"TrapSiteMismatch",
+                    stela_engine::machine::engine::NativeFailureReason::Position => b"Position",
+                    stela_engine::machine::engine::NativeFailureReason::Qualification(_) => b"Qualification",
+                    stela_engine::machine::engine::NativeFailureReason::StoredRecord => b"StoredRecord",
+                    stela_engine::machine::engine::NativeFailureReason::Recovery(_) => b"Recovery",
+                };
+                crate::thunks::slog(b"NATIVE-FAIL pc=0x");
+                crate::thunks::slog_u64(failure.pc);
+                crate::thunks::slog(b" off=0x");
+                crate::thunks::slog_u64(failure.native_offset as u64);
+                crate::thunks::slog(b" trap=");
+                crate::thunks::slog_u64(failure.trap as u64);
+                crate::thunks::slog(b" reason=");
+                crate::thunks::slog(reason);
+                crate::thunks::slog(b" cpu.pc=0x");
+                crate::thunks::slog_u64(machine.cpu.pc);
+                crate::thunks::slog(b"\n");
+            }
+        }
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        {
             static TL: AtomicUsize = AtomicUsize::new(0);
             for hit in machine.take_trace_hits() {
                 if TL.fetch_add(1, Ordering::Relaxed) < 40 {

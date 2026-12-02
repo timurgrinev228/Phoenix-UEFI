@@ -53,6 +53,8 @@ uefi_enter_block:
     mov r13, [rdi + {account}]
     lea r11, [rsp - 8]
     mov [rdi + {exit_rsp}], r11
+    # A native fault abandons the block's frame; restore this wrapper's RSP.
+    mov [rip + {resume_rsp}], rsp
     call rax
     mov rdi, [rsp + 24]
     mov [rdi + {sp}], rbx
@@ -77,6 +79,20 @@ uefi_enter_block:
     pop rbx
     pop rbp
     ret
+
+.global phx_fault_resume
+phx_fault_resume:
+    ldmxcsr [rsp]
+    xor eax, eax
+    mov edx, 0xffff
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
 "#,
     mxcsr = sym MXCSR,
     nzcv = const core::mem::offset_of!(GuestState, nzcv),
@@ -88,6 +104,7 @@ uefi_enter_block:
     unpack = const flag_word::UNPACK_MULTIPLIER,
     word_mask = const flag_word::WORD_MASK,
     arm_mask = const flag_word::ARM_MASK,
+    resume_rsp = sym FAULT_RESUME_RSP,
 );
 
 #[repr(C)]
@@ -2408,7 +2425,32 @@ impl Host for UefiHost {
                 }
             }
         }
+        // A previous fault's record must never be mistaken for this block's.
+        unsafe { reset_fault() };
         let exit = unsafe { uefi_enter_block(guest, code.0) };
+        if exit.kind == FAULT_KIND {
+            let fault = take_fault();
+            NAT_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+            let offset = fault.rip.wrapping_sub(code.0 as u64) as usize;
+            crate::thunks::slog(b"NAT-FAULT rip=0x");
+            crate::thunks::slog_u64(fault.rip);
+            crate::thunks::slog(b" off=0x");
+            crate::thunks::slog_u64(offset as u64);
+            crate::thunks::slog(b" trap=");
+            crate::thunks::slog_u64(fault.trap);
+            crate::thunks::slog(b"\n");
+            return NativeExit::Fault(NativeFault {
+                origin: NativeFaultOrigin::Exception,
+                offset,
+                address: fault.cr2,
+                write: fault.error & 2 != 0,
+                cause: FaultCause::InvalidOpcode,
+                trap: 6,
+                error_code: 0,
+                spills: HostSpillSnapshot::new(),
+                registers: HostGprSnapshot::legacy(fault.gprs),
+            });
+        }
         NativeExit::Exit { next_pc: exit.next_pc, kind: exit.kind }
     }
 
@@ -3079,7 +3121,12 @@ static mut FAULT_CTX: FaultContext = FaultContext {
 static mut FAULT: FaultRecord = FaultRecord {
     active: 0, trap: 0, rip: 0, error: 0, cr2: 0, gprs: [0; 16],
 };
+/// RSP just after `uefi_enter_block`'s prologue, before `call rax`.
+static FAULT_RESUME_RSP: AtomicU64 = AtomicU64::new(0);
 static CTX_PTR: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of native faults handed to the engine, for the run loop's log.
+pub static NAT_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 unsafe fn reset_fault() {
     unsafe { (*core::ptr::addr_of_mut!(FAULT)).active = 0; }
@@ -3121,47 +3168,33 @@ core::arch::global_asm!(
     r#"
 .global phx_ud_handler
 phx_ud_handler:
-    push rax
-    push rcx
-    push rdx
-    push r9
-    mov dx, 0x3f8
-    mov al, 0x55
-    out dx, al
-    mov al, 0x47
-    out dx, al
-    mov rax, [0x60000]
-    mov rcx, 16
-ud_guest_hex:
-    rol rax, 4
-    mov r9, rax
-    and r9, 0xf
-    add r9b, 0x30
-    cmp r9b, 0x39
-    jbe ud_guest_put
-    add r9b, 7
-ud_guest_put:
-    mov al, r9b
-    out dx, al
-    loop ud_guest_hex
-    mov al, 0x52
-    out dx, al
-    mov rax, [rsp+32]
-    mov rcx, 16
-ud_hex:
-    rol rax, 4
-    mov r9, rax
-    and r9, 0xf
-    add r9b, 0x30
-    cmp r9b, 0x39
-    jbe ud_put
-    add r9b, 7
-ud_put:
-    mov al, r9b
-    out dx, al
-    loop ud_hex
-    cli
-    hlt
+    # No pushes: the CPU frame stays at RSP. Fault-time RSP is at +24.
+    # All GPRs are captured in x86 encoding order before any is reused.
+    mov [rip + {fault} + {gprs} + 0], rax
+    mov [rip + {fault} + {gprs} + 8], rcx
+    mov [rip + {fault} + {gprs} + 16], rdx
+    mov [rip + {fault} + {gprs} + 24], rbx
+    mov [rip + {fault} + {gprs} + 40], rbp
+    mov [rip + {fault} + {gprs} + 48], rsi
+    mov [rip + {fault} + {gprs} + 56], rdi
+    mov [rip + {fault} + {gprs} + 64], r8
+    mov [rip + {fault} + {gprs} + 72], r9
+    mov [rip + {fault} + {gprs} + 80], r10
+    mov [rip + {fault} + {gprs} + 88], r11
+    mov [rip + {fault} + {gprs} + 96], r12
+    mov [rip + {fault} + {gprs} + 104], r13
+    mov [rip + {fault} + {gprs} + 112], r14
+    mov [rip + {fault} + {gprs} + 120], r15
+    lea rax, [rsp + 24]
+    mov [rip + {fault} + {gprs} + 32], rax
+    mov rax, [rsp]
+    mov [rip + {fault} + {rip}], rax
+    mov qword ptr [rip + {fault} + {trap}], 6
+    mov qword ptr [rip + {fault} + {error}], 0
+    mov qword ptr [rip + {fault} + {cr2}], 0
+    mov qword ptr [rip + {fault} + {active}], 1
+    mov rsp, [rip + {resume_rsp}]
+    jmp phx_fault_resume
 .global phx_pf_handler
 phx_pf_handler:
     push rax
@@ -3251,6 +3284,14 @@ db_mem_put:
     pop rax
     iretq
 "#,
+    fault = sym FAULT,
+    gprs = const core::mem::offset_of!(FaultRecord, gprs),
+    rip = const core::mem::offset_of!(FaultRecord, rip),
+    trap = const core::mem::offset_of!(FaultRecord, trap),
+    error = const core::mem::offset_of!(FaultRecord, error),
+    cr2 = const core::mem::offset_of!(FaultRecord, cr2),
+    active = const core::mem::offset_of!(FaultRecord, active),
+    resume_rsp = sym FAULT_RESUME_RSP,
 );
 
 /// One-shot write watchpoint on the staged DTB. Leave the firmware IDT
