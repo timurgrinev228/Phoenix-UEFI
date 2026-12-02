@@ -39,6 +39,29 @@ static mut LOG_CURSOR: [u64; LOG_SLOTS] = [0; LOG_SLOTS];
 static LOG_NEXT: AtomicUsize = AtomicUsize::new(0);
 static LOG_DUMPED: AtomicUsize = AtomicUsize::new(0);
 
+/// Size classes for transient post-EBS allocations: 16..=1024, seven slots.
+/// Bigger or over-aligned blocks keep the original never-reused bump path.
+const CLASS_MIN: usize = 16;
+const CLASS_MAX: usize = 1024;
+const CLASS_COUNT: usize = 7;
+static FREE_HEADS: [AtomicUsize; CLASS_COUNT] = [const { AtomicUsize::new(0) }; CLASS_COUNT];
+static CLASS_ALLOC: [AtomicU64; CLASS_COUNT] = [const { AtomicU64::new(0) }; CLASS_COUNT];
+static CLASS_REUSED: [AtomicU64; CLASS_COUNT] = [const { AtomicU64::new(0) }; CLASS_COUNT];
+static CLASS_BUMPED: [AtomicU64; CLASS_COUNT] = [const { AtomicU64::new(0) }; CLASS_COUNT];
+
+fn class_of(layout: Layout) -> Option<usize> {
+    if layout.align() > CLASS_MIN || layout.size() > CLASS_MAX {
+        return None;
+    }
+    let size = layout.size().max(CLASS_MIN);
+    let class = size.next_power_of_two();
+    if class > CLASS_MAX {
+        None
+    } else {
+        Some(class.trailing_zeros() as usize - CLASS_MIN.trailing_zeros() as usize)
+    }
+}
+
 #[cfg(target_os = "uefi")]
 fn dump_post_ebs_once() {
     if LOG_DUMPED.swap(1, Ordering::Relaxed) != 0 {
@@ -68,6 +91,20 @@ fn dump_post_ebs_once() {
         slog_u64(unsafe { (*core::ptr::addr_of!(LOG_SIZE))[slot] });
         slog(b" cursor=0x");
         slog_u64(unsafe { (*core::ptr::addr_of!(LOG_CURSOR))[slot] });
+        slog(b"\n");
+    }
+    for class in 0..CLASS_COUNT {
+        let size = CLASS_MIN << class;
+        slog(b"ARENA-CLASS size=");
+        slog_u64(size as u64);
+        slog(b" alloc=");
+        slog_u64(CLASS_ALLOC[class].load(Ordering::Relaxed));
+        slog(b" reused=");
+        slog_u64(CLASS_REUSED[class].load(Ordering::Relaxed));
+        slog(b" bumped=");
+        slog_u64(CLASS_BUMPED[class].load(Ordering::Relaxed));
+        slog(b" free=");
+        slog_u64((FREE_HEADS[class].load(Ordering::Relaxed) != 0) as u64);
         slog(b"\n");
     }
 }
@@ -119,7 +156,66 @@ pub unsafe fn activate_post_ebs() {
     crate::thunks::slog(b"POST-EBS-ARENA unavailable\n");
 }
 
+unsafe fn log_allocation(size: usize, index: u64, cursor: usize) {
+    let slot = LOG_NEXT.fetch_add(1, Ordering::Relaxed) % LOG_SLOTS;
+    (*core::ptr::addr_of_mut!(LOG_SIZE))[slot] = size as u64;
+    (*core::ptr::addr_of_mut!(LOG_INDEX))[slot] = index;
+    (*core::ptr::addr_of_mut!(LOG_CURSOR))[slot] = cursor as u64;
+}
+
+/// Bump `size` bytes with a power-of-two alignment. Failure is terminal for
+/// the arena (the caller reports it and dumps the log).
+unsafe fn bump(size: usize, align: usize) -> Option<(*mut u8, usize)> {
+    let end = POST_EBS_END.load(Ordering::Relaxed);
+    loop {
+        let old = POST_EBS_CURSOR.load(Ordering::Relaxed);
+        let start = (old + align - 1) & !(align - 1);
+        let next = match start.checked_add(size.max(1)) {
+            Some(next) if next <= end => next,
+            _ => return None,
+        };
+        if POST_EBS_CURSOR
+            .compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return Some((start as *mut u8, next));
+        }
+    }
+}
+
 unsafe fn post_ebs_alloc(layout: Layout) -> *mut u8 {
+    if let Some(class) = class_of(layout) {
+        let class_size = CLASS_MIN << class;
+        CLASS_ALLOC[class].fetch_add(1, Ordering::Relaxed);
+        loop {
+            let head = FREE_HEADS[class].load(Ordering::Acquire);
+            if head != 0 {
+                let next = *(head as *const usize);
+                if FREE_HEADS[class]
+                    .compare_exchange_weak(head, next, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    CLASS_REUSED[class].fetch_add(1, Ordering::Relaxed);
+                    log_allocation(layout.size(), ALLOC_CALLS.load(Ordering::Relaxed), POST_EBS_CURSOR.load(Ordering::Relaxed));
+                    return head as *mut u8;
+                }
+                continue;
+            }
+            match bump(class_size, class_size) {
+                Some((ptr, cursor)) => {
+                    CLASS_BUMPED[class].fetch_add(1, Ordering::Relaxed);
+                    log_allocation(layout.size(), ALLOC_CALLS.load(Ordering::Relaxed), cursor);
+                    return ptr;
+                }
+                None => {
+                    POST_EBS_EXHAUSTED.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(target_os = "uefi")]
+                    dump_post_ebs_once();
+                    return ptr::null_mut();
+                }
+            }
+        }
+    }
     let base = POST_EBS_BASE.load(Ordering::Relaxed);
     let end = POST_EBS_END.load(Ordering::Relaxed);
     let align = layout.align().max(16);
@@ -139,10 +235,7 @@ unsafe fn post_ebs_alloc(layout: Layout) -> *mut u8 {
             .compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            let slot = LOG_NEXT.fetch_add(1, Ordering::Relaxed) % LOG_SLOTS;
-            (*core::ptr::addr_of_mut!(LOG_SIZE))[slot] = layout.size() as u64;
-            (*core::ptr::addr_of_mut!(LOG_INDEX))[slot] = ALLOC_CALLS.load(Ordering::Relaxed);
-            (*core::ptr::addr_of_mut!(LOG_CURSOR))[slot] = next as u64;
+            log_allocation(layout.size(), ALLOC_CALLS.load(Ordering::Relaxed), next);
             let _ = base;
             return start as *mut u8;
         }
@@ -211,6 +304,26 @@ unsafe impl GlobalAlloc for UefiAlloc {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if POST_EBS_ACTIVE.load(Ordering::Acquire) != 0 {
+            // Only arena-owned blocks can be recycled; a pre-EBS pointer
+            // freed after activation is simply dropped, as before.
+            let address = ptr as usize;
+            let base = POST_EBS_BASE.load(Ordering::Relaxed);
+            let end = POST_EBS_END.load(Ordering::Relaxed);
+            if address < base || address >= end {
+                return;
+            }
+            if let Some(class) = class_of(layout) {
+                loop {
+                    let head = FREE_HEADS[class].load(Ordering::Acquire);
+                    *(ptr as *mut usize) = head;
+                    if FREE_HEADS[class]
+                        .compare_exchange_weak(head, address, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+            }
             return;
         }
         let f_raw = FREE_FN.load(Ordering::Relaxed);
