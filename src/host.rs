@@ -969,9 +969,10 @@ pub unsafe fn install_linux_mmu(
     // first native access from faulting while staying off guest RAM.
     const VM2_VA: u64 = 0xffff_ffff_c20d_0500;
     let mut vm2_backing = 0u64;
-    // Fixed 2 MiB-aligned frame outside guest RAM and outside the windows
-    // already used by the loader (firmware AllocatePages refused alignment 9).
-    vm2_backing = 0x3f20_0000;
+    // Fixed 2 MiB-aligned frame outside guest RAM. It must stay below
+    // POST_EBS_BASE: the JIT arena grows upward from there and overwrites
+    // any fixed window inside [0x30000000, 0x40000000) with native code.
+    vm2_backing = 0x2000_0000;
     {
         core::ptr::write_bytes(vm2_backing as *mut u8, 0, 0x20_0000);
         let vm2_pte = vm2_backing | 0x8f;
@@ -1007,17 +1008,20 @@ pub unsafe fn install_linux_mmu(
         }
     }
     // Pre-seed host mappings for the ARM64 vmalloc window the kernel uses
-    // while unflattening/sparsely populating memory. Backing pages come from
-    // the TOP of the post-EBS arena, never guest RAM. 16 x 2 MiB huge PTEs.
+    // while unflattening/sparsely populating memory. The backing and its page
+    // tables must stay below POST_EBS_BASE; the bump arena grows upward and
+    // overwrites fixed windows inside [0x30000000, 0x40000000). 16 x 2 MiB huge PTEs.
     {
         const VM_LO: u64 = 0xffff_fdff_c000_0000;
         const VM_HI: u64 = 0xffff_fdff_c200_0000;
         // 0x3e000000 was also handed to the guest as its vmemmap page-table
-        // frame, so native struct-page reads hit the guest's own PTEs. Put
-        // the backing in a separate, never-allocated window instead.
+        // frame, so native struct-page reads hit the guest's own PTEs, and it
+        // sat inside the post-EBS JIT arena. Keep this backing below the arena.
         const VM_BACK: u64 = 0x1e00_0000;
-        const VM_PDPT: u64 = 0x3ffe_0000;
-        const VM_PD: u64 = 0x3fff_0000;
+        // Page tables also have to sit below POST_EBS_BASE; the arena's
+        // bump allocator reached the old 0x3ffe/0x3fff window during boot.
+        const VM_PDPT: u64 = 0x2100_0000;
+        const VM_PD: u64 = 0x2100_1000;
         core::ptr::write_bytes(VM_PDPT as *mut u8, 0, 4096);
         core::ptr::write_bytes(VM_PD as *mut u8, 0, 4096);
         core::ptr::write_bytes(VM_BACK as *mut u8, 0, 0x200_0000);
@@ -1178,7 +1182,7 @@ impl UefiHost {
     fn install_vm2_guest_pmd(&mut self) {
         use stela_engine::machine::system::Register as SysReg;
         const VA: u64 = 0xffff_ffff_c20d_0500;
-        const BACK: u64 = 0x3f20_0000;
+        const BACK: u64 = 0x2000_0000;
         static DONE: AtomicBool = AtomicBool::new(false);
         if DONE.load(Ordering::Relaxed) || self.cpu.is_null() || !linux_mmu_ready() {
             return;

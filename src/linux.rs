@@ -3089,12 +3089,26 @@ pub fn run_linux_image(
                     page.wrapping_sub(0xffff_8000_0000_0000).wrapping_sub(ra)
                 } else if (0xffff_fdff_c000_0000..0xffff_fdff_c200_0000).contains(&page) {
                     0x1e00_0000u64.wrapping_add(page - 0xffff_fdff_c000_0000)
+                } else if (0xffff_ffff_c200_0000..0xffff_ffff_c220_0000).contains(&page) {
+                    0x2000_0000u64.wrapping_add(page - 0xffff_ffff_c200_0000)
+                } else if page >> 32 == 0xffff_ffff {
+                    // Only the preseeded 2 MiB vmemmap leaf is backed. Other
+                    // 0xffff_ffff_c... pages stay unmapped until we know their
+                    // frame; do not turn a bogus VA into a host read.
+                    static VU: AtomicUsize = AtomicUsize::new(0);
+                    if VU.fetch_add(1, Ordering::Relaxed) < 4 {
+                        crate::thunks::slog(b"PAGEMETA-VMEMMAP-UNMAPPED ptr=0x");
+                        crate::thunks::slog_u64(page);
+                        crate::thunks::slog(b"\n");
+                    }
+                    0
                 } else if page >> 32 == 0xffff_0000 {
                     page.wrapping_sub(0xffff_0000_0000_0000)
                 } else {
                     page
                 };
                 let mut rd = |off: u64| -> u64 {
+                    if phys == 0 { return 0; }
                     let mut b = [0u8; 8];
                     if machine.host.read_ram(phys.wrapping_add(off), &mut b) {
                         u64::from_le_bytes(b)
@@ -3239,7 +3253,9 @@ pub fn run_linux_image(
                 let i1 = ((v >> 30) & 0x1ff) * 8;
                 let first = 0x16au64;
                 let last = 0x170u64;
-                let back = 0x3f00_0000u64;
+                // Below POST_EBS_BASE: the old 0x3f000000 window was inside
+                // the JIT arena and got overwritten with translated code.
+                let back = 0x2020_0000u64;
                 let mut rd = |off: u64| -> u64 {
                     let mut b = [0u8; 8];
                     if machine.host.read_ram(off, &mut b) { u64::from_le_bytes(b) } else { 0 }
