@@ -1035,6 +1035,40 @@ pub unsafe fn install_linux_mmu(
         crate::thunks::slog(b" pte=0x"); crate::thunks::slog_u64(VM_BACK | 0x87);
         crate::thunks::slog(b"\n");
     }
+    // The guest runs the idmap TTBR1-swap trampoline through its low 1:1
+    // alias at 0x41427540. Ensure the host has a leaf for that one 4 KiB
+    // page, without replacing firmware's existing low-half PML4 entry.
+    {
+        const TRAMP: u64 = 0x4142_7000;
+        const SPARE: [u64; 3] = [0x2140_0000, 0x2140_1000, 0x2140_2000];
+        let mut table = pml4;
+        let mut spare = 0usize;
+        let mut huge = false;
+        for shift in [39u32, 30, 21] {
+            let index = ((TRAMP >> shift) & 0x1ff) as usize;
+            let entry = unsafe { core::ptr::read_volatile((table + index as u64 * 8) as *const u64) };
+            if entry & 1 == 0 {
+                let fresh = SPARE[spare];
+                spare += 1;
+                unsafe { core::ptr::write_bytes(fresh as *mut u8, 0, 4096) };
+                set(table, index, fresh | 0x7);
+                table = fresh;
+            } else if entry & 0x80 != 0 {
+                huge = true;
+                break;
+            } else {
+                table = entry & 0x000f_ffff_ffff_f000;
+            }
+        }
+        if !huge {
+            set(table, ((TRAMP >> 12) & 0x1ff) as usize, TRAMP | 0x7);
+        }
+        crate::thunks::slog(b"IDMAP-TRAMP va=0x41427000 leaf=0x");
+        crate::thunks::slog_u64(TRAMP | 0x7);
+        crate::thunks::slog(b" huge=");
+        crate::thunks::slog_u64(huge as u64);
+        crate::thunks::slog(b"\n");
+    }
     for (slot, table) in [pt_fix0, pt_fix1, pt_fix2].into_iter().enumerate() {
         HOST_FIXMAP_PTS[slot].store(table as usize, Ordering::Relaxed);
         set(pd_fix, FIX_PD_FIRST + slot, table | 0x7);
