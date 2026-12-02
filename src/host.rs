@@ -3444,7 +3444,18 @@ pub unsafe fn install_fault_idt() {
             patch.len(),
         );
         core::arch::asm!("mov cr0, {}", in(reg) saved, options(nomem, nostack));
-        crate::thunks::slog(b"FAULT-IDT installed\n");
+        crate::thunks::slog(b"FAULT-IDT base=0x");
+        crate::thunks::slog_u64(IDT.as_ptr() as u64);
+        for vector in [6usize, 14] {
+            let lo = IDT[vector * 2];
+            let hi = IDT[vector * 2 + 1];
+            let target = (lo & 0xffff) | ((lo >> 48) & 0xffff) << 16 | (hi & 0xffff_ffff) << 32;
+            crate::thunks::slog(b" gate");
+            crate::thunks::slog_u64(vector as u64);
+            crate::thunks::slog(b"=0x");
+            crate::thunks::slog_u64(target);
+        }
+        crate::thunks::slog(b"\nFAULT-IDT installed\n");
     }
 }
 

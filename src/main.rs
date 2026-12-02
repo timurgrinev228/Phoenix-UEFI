@@ -30,8 +30,40 @@ use efi::{
 };
 
 #[cfg(not(test))]
+struct Com1;
+
+#[cfg(not(test))]
+impl core::fmt::Write for Com1 {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for &byte in s.as_bytes() {
+            unsafe {
+                core::arch::asm!(
+                    "out dx, al",
+                    in("dx") 0x3f8u16,
+                    in("al") byte,
+                    options(nostack),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(test))]
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    use core::fmt::Write as _;
+    let location = info.location();
+    let file = location.map_or("<unknown>", |location| location.file());
+    let line = location.map_or(0, |location| location.line());
+    let _ = core::write!(
+        Com1,
+        "\nPANIC {} at {}:{} panic=0x{:x}\n",
+        info.message(),
+        file,
+        line,
+        panic as *const () as usize,
+    );
     loop {}
 }
 
@@ -306,6 +338,11 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     let con = Con(st.con_out);
     con.puts(b"\x0b");
     con.puts(b"PHOENIX UEFI -> AARCH64 LOADER (draft)\r\n");
+    con.puts(b"IMAGE efi_main=0x");
+    con.hex(efi_main as usize as u64, 16);
+    con.puts(b" panic=0x");
+    con.hex(panic as *const () as usize as u64, 16);
+    con.puts(b"\r\n");
 
     thunks::set_native_image(image as usize);
     let bs_ptr = st.boot_services;
