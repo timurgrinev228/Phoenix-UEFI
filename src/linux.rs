@@ -207,6 +207,13 @@ const ALT_PATCH_PC: u64 = 0xffff_8000_80c4_26b0;
 const ALT_PATCH_FN_PC: u64 = 0xffff_8000_80c4_26e0;
 /// `spectre_bhb_patch_loop_iter` entry: same `lm_alias` updptr in x2.
 const SPECTRE_BHB_ITER_PC: u64 = 0xffff_8000_80c4_2940;
+/// `__apply_alternatives`: the `orr x2, x2, #0xffff000000000000` before
+/// `blr` into an alternative callback. `x2` is still the bare
+/// `__pa_symbol(origptr)` offset; rewrite it and skip the ORR.
+const ALT_CB_ORR_PC: u64 = 0xffff_8000_8002_8740;
+/// Direct `bl patch_alternative` call site, where `x2` already holds
+/// `lm_alias(origptr)` (non-canonical on x86).
+const ALT_CALL_PC: u64 = 0xffff_8000_8002_8784;
 /// The EFI stub applies the ARM64_ALWAYS_BOOT alternative that turns this
 /// `b` (BRK in the unpatched image) into the skip branch. Our raw-Image
 /// handoff skips the stub, so complete that alternative here.
@@ -2196,6 +2203,8 @@ pub fn run_linux_image(
         ALT_PATCH_PC,
         ALT_PATCH_FN_PC,
         SPECTRE_BHB_ITER_PC,
+        ALT_CB_ORR_PC,
+        ALT_CALL_PC,
         AUTH_ALT_PC,
         SLABPTR_PC,
         SLAB_VTPAGE_BLOCK_PC,
@@ -3461,6 +3470,38 @@ pub fn run_linux_image(
                 } else {
                     machine.cpu.pc = machine.cpu.state.x[30];
                 }
+                continue;
+            }
+            if pc == ALT_CB_ORR_PC {
+                let raw = machine.cpu.state.x[2];
+                let alias = raw
+                    .wrapping_add(0xffff_8000_0000_0000)
+                    .wrapping_add(crate::host::linux_ram_base());
+                machine.cpu.state.x[2] = alias;
+                static ACB: AtomicUsize = AtomicUsize::new(0);
+                if ACB.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::thunks::slog(b"ALT-CB-ORR raw=0x"); crate::thunks::slog_u64(raw);
+                    crate::thunks::slog(b" ->0x"); crate::thunks::slog_u64(alias);
+                    crate::thunks::slog(b"\n");
+                }
+                machine.cpu.pc = pc + 4; // skip `orr`
+                continue;
+            }
+            if pc == ALT_CALL_PC {
+                let raw = machine.cpu.state.x[2];
+                if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
+                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
+                    let alias = phys.wrapping_add(0xffff_8000_0000_0000)
+                        .wrapping_add(crate::host::linux_ram_base());
+                    machine.cpu.state.x[2] = alias;
+                    static AC: AtomicUsize = AtomicUsize::new(0);
+                    if AC.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::thunks::slog(b"ALT-CALL raw=0x"); crate::thunks::slog_u64(raw);
+                        crate::thunks::slog(b" ->0x"); crate::thunks::slog_u64(alias);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+                machine.cpu.pc = pc + 4; // execute `bl patch_alternative`
                 continue;
             }
             if pc == ALT_PATCH_FN_PC {
