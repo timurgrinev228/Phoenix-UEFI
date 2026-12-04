@@ -26,7 +26,7 @@ because the buddy allocator's `struct page` metadata is corrupted; a
 | Allocator and RCU | `SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=1, Nodes=1`, RCU tasks/trace init |
 | Interrupts and timer | `NR_IRQS: 64`, GICv3 with 256 SPIs, `arch_timer` at 62.5 MHz, PPI 26 EOI-clear |
 | Scheduler | `rest_init`, first context switch, `kthreadd`, `init_mm_internals()` |
-| Builds and tests | `cargo test --features linux-boot` 22/22; `cargo test -p stela-formats` 65/65 |
+| Builds and tests | `cargo test` 22/22; `cargo test -p stela-formats` 65/65 |
 
 ## Fix inventory
 
@@ -98,10 +98,11 @@ panics with `Attempted to kill init!`.
 ## Verification
 
 ```bash
-cargo test --features linux-boot
+cargo test
 cargo test -p stela-formats
 cargo build --release --target x86_64-unknown-uefi
-cargo build --release --target x86_64-unknown-uefi --features linux-boot
+cargo build --release --target x86_64-unknown-uefi --features diag
+cargo build --release --target x86_64-unknown-uefi --features hw-real
 ```
 
 Boot behaviour is read from `__log_buf` dumps taken over GDB, not from COM1:

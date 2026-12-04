@@ -6,6 +6,9 @@ publish = false
 description = "x86-64 UEFI loader that translates ARM64 rEFInd and chains an ARM64 Linux kernel"
 
 [features]
+# The Linux chain is the primary build; `cargo build` and `cargo test` work
+# without extra flags. Keep the other slices opt-in.
+default = ["linux-boot"]
 hw-real = []
 linux-boot = []
 diag = []

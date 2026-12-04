@@ -83,9 +83,9 @@ vendored crates.
     cpumask allocation returns a real zeroed mask instead of NULL.
 - **No Apple AIC/ISP/SMC/DCP/AGX emulation**: only ACPI/SMBIOS nameplate
   spoofing (`Apple Inc.`, `MacBookPro18,4`, `Apple M1 Pro`), 4 KiB pages.
-- Builds and tests: `cargo test --features linux-boot` (22 passed),
-  `cargo test -p stela-formats` (65 passed), release builds for `default`,
-  `linux-boot`, `diag`, `hw-real`.
+- Builds and tests: `cargo test` (22 passed),
+  `cargo test -p stela-formats` (65 passed), release builds for the default
+  Linux chain, `diag` and `hw-real`.
 
 ## Screenshots and demo
 
@@ -161,8 +161,12 @@ with a native ARM64 run, apply one exact-PC fix, rebuild and repeat.
 ```bash
 cargo test
 cargo build --release --target x86_64-unknown-uefi
-cargo build --release --target x86_64-unknown-uefi --features linux-boot
+cargo build --release --target x86_64-unknown-uefi --features diag
+cargo build --release --target x86_64-unknown-uefi --features hw-real
 ```
+
+`linux-boot` is a default feature, so the plain build is the Linux chain.
+`diag` adds diagnostics, and `hw-real` is the real-hardware slice.
 
 Named binaries are used because Cargo overwrites the same output for all
 feature sets: `BOOTX64.EFI`, `BOOTX64-LINUX.EFI`, `BOOTX64-HW.EFI`.

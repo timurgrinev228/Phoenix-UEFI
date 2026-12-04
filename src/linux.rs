@@ -4394,7 +4394,7 @@ pub fn run_linux_image(
                 con.puts(b"LINUX MACHINE sentinel\r\n");
                 #[cfg(all(feature = "diag", target_os = "uefi"))]
                 {
-                    crate::host::diag_finish(con);
+                    crate::host::diag_finish(&con);
                     unsafe { crate::host::restore_diag_idt() };
                 }
                 return 0;
@@ -4434,7 +4434,7 @@ pub fn run_linux_image(
                     con.puts(b" sp=");
                     con.hex(machine.cpu.state.sp, 16);
                     con.puts(b"\r\n");
-                    crate::host::diag_finish(con);
+                    crate::host::diag_finish(&con);
                     unsafe { crate::host::restore_diag_idt() };
                 }
                 return 0x8000_0000_0000_0002;
