@@ -3432,9 +3432,8 @@ pub fn run_linux_image(
                 let alias = if raw >> 32 == 0xffff_0000
                     && raw < 0xffff_8000_0000_0000
                 {
-                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
-                    phys.wrapping_add(0xffff_8000_0000_0000)
-                        .wrapping_add(crate::host::linux_ram_base())
+                    raw.wrapping_sub(0xffff_0000_0000_0000)
+                        .wrapping_add(0xffff_8000_8000_0000)
                 } else {
                     raw
                 };
@@ -3453,9 +3452,8 @@ pub fn run_linux_image(
             if pc == SPECTRE_BHB_ITER_PC {
                 let raw = machine.cpu.state.x[2];
                 if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
-                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
-                    let alias = phys.wrapping_add(0xffff_8000_0000_0000)
-                        .wrapping_add(crate::host::linux_ram_base());
+                    let alias = raw.wrapping_sub(0xffff_0000_0000_0000)
+                        .wrapping_add(0xffff_8000_8000_0000);
                     machine.cpu.state.x[2] = alias;
                     static SBI: AtomicUsize = AtomicUsize::new(0);
                     if SBI.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -3474,9 +3472,7 @@ pub fn run_linux_image(
             }
             if pc == ALT_CB_ORR_PC {
                 let raw = machine.cpu.state.x[2];
-                let alias = raw
-                    .wrapping_add(0xffff_8000_0000_0000)
-                    .wrapping_add(crate::host::linux_ram_base());
+                let alias = raw.wrapping_add(0xffff_8000_8000_0000);
                 machine.cpu.state.x[2] = alias;
                 static ACB: AtomicUsize = AtomicUsize::new(0);
                 if ACB.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -3490,9 +3486,8 @@ pub fn run_linux_image(
             if pc == ALT_CALL_PC {
                 let raw = machine.cpu.state.x[2];
                 if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
-                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
-                    let alias = phys.wrapping_add(0xffff_8000_0000_0000)
-                        .wrapping_add(crate::host::linux_ram_base());
+                    let alias = raw.wrapping_sub(0xffff_0000_0000_0000)
+                        .wrapping_add(0xffff_8000_8000_0000);
                     machine.cpu.state.x[2] = alias;
                     static AC: AtomicUsize = AtomicUsize::new(0);
                     if AC.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -3507,9 +3502,8 @@ pub fn run_linux_image(
             if pc == ALT_PATCH_FN_PC {
                 let raw = machine.cpu.state.x[2];
                 if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
-                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
-                    let alias = phys.wrapping_add(0xffff_8000_0000_0000)
-                        .wrapping_add(crate::host::linux_ram_base());
+                    let alias = raw.wrapping_sub(0xffff_0000_0000_0000)
+                        .wrapping_add(0xffff_8000_8000_0000);
                     machine.cpu.state.x[2] = alias;
                     static AFP: AtomicUsize = AtomicUsize::new(0);
                     if AFP.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -3524,12 +3518,9 @@ pub fn run_linux_image(
             if pc == ALT_PATCH_PC {
                 let raw = machine.cpu.state.x[2];
                 if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
-                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
-                    let alias = phys.wrapping_add(0xffff_8000_0000_0000)
-                        .wrapping_add(crate::host::linux_ram_base());
+                    let alias = raw.wrapping_sub(0xffff_0000_0000_0000)
+                        .wrapping_add(0xffff_8000_8000_0000);
                     machine.cpu.state.x[2] = alias;
-                    machine.cpu.state.x[0] = alias
-                        .wrapping_add((machine.cpu.state.x[3] as u32 as u64).wrapping_mul(4));
                     static AF: AtomicUsize = AtomicUsize::new(0);
                     if AF.fetch_add(1, Ordering::Relaxed) < 8 {
                         crate::thunks::slog(b"ALT-FIX raw=0x"); crate::thunks::slog_u64(raw);
@@ -3537,6 +3528,8 @@ pub fn run_linux_image(
                         crate::thunks::slog(b"\n");
                     }
                 }
+                machine.cpu.state.x[0] = machine.cpu.state.x[2]
+                    .wrapping_add((machine.cpu.state.x[3] as u32 as u64).wrapping_mul(4));
                 machine.cpu.pc = pc + 4; // emulate `add x0, x2, w3, uxtw #2`
                 continue;
             }
@@ -4088,9 +4081,8 @@ pub fn run_linux_image(
                 for reg in [0usize, 1] {
                     let raw = machine.cpu.state.x[reg];
                     if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
-                        let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
-                        let alias = phys.wrapping_add(0xffff_8000_0000_0000)
-                            .wrapping_add(ram_base);
+                        let alias = raw.wrapping_sub(0xffff_0000_0000_0000)
+                            .wrapping_add(0xffff_8000_8000_0000);
                         machine.cpu.state.x[reg] = alias;
                         static MF: AtomicUsize = AtomicUsize::new(0);
                         if MF.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -4130,9 +4122,8 @@ pub fn run_linux_image(
             if pc == DIE_FAULT_ORR_PC || pc == DIE_FAULT_ORR2_PC {
                 let raw = machine.cpu.state.x[22];
                 if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
-                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
-                    let alias = phys.wrapping_add(0xffff_8000_0000_0000)
-                        .wrapping_add(crate::host::linux_ram_base());
+                    let alias = raw.wrapping_sub(0xffff_0000_0000_0000)
+                        .wrapping_add(0xffff_8000_8000_0000);
                     machine.cpu.state.x[22] = alias;
                     static V3: AtomicUsize = AtomicUsize::new(0);
                     if V3.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -4153,9 +4144,8 @@ pub fn run_linux_image(
                 let alias = if raw >> 32 == 0xffff_0000
                     && raw < 0xffff_8000_0000_0000
                 {
-                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
-                    phys.wrapping_add(0xffff_8000_0000_0000)
-                        .wrapping_add(crate::host::linux_ram_base())
+                    raw.wrapping_sub(0xffff_0000_0000_0000)
+                        .wrapping_add(0xffff_8000_8000_0000)
                 } else {
                     raw
                 };
