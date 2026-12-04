@@ -1812,7 +1812,8 @@ pub fn run_linux_image(
     use stela_engine::machine::exception::Pstate;
     use stela_engine::machine::identification::{self, Speculation};
     use stela_engine::machine::registers::encodings::{
-        Encoding, ID_AA64ISAR1_EL1, ID_AA64MMFR0_EL1, ID_AA64PFR0_EL1, MIDR_EL1,
+        Encoding, ID_AA64ISAR1_EL1, ID_AA64MMFR0_EL1, ID_AA64MMFR2_EL1,
+        ID_AA64PFR0_EL1, MIDR_EL1,
     };
     use stela_engine::machine::registers::Outcome;
     use stela_engine::machine::system::Register;
@@ -1852,6 +1853,12 @@ pub fn run_linux_image(
                 row.1 &= !((0xfu64 << 4) | (0xfu64 << 8) | (0xfu64 << 16)); // API/APB/DPB
             }
             ID_AA64MMFR0_EL1 => row.1 &= !(0xfu64 << 20), // TGRan16 -> 4 KiB
+            ID_AA64MMFR2_EL1 => {
+                // Cortex-A57 is ARMv8.0 and has no FEAT_TTCNP. Advertising
+                // CnP sends cpu_enable_cnp() through the TTBR1 trampoline,
+                // which this board does not model.
+                row.1 &= !0xfu64;
+            }
             ID_AA64PFR0_EL1 => row.1 = (row.1 & !(0xfu64 << 20)) | (1u64 << 20), // GICv3
             _ => {}
         }
@@ -2820,6 +2827,71 @@ pub fn run_linux_image(
             next_limit = core::cmp::max(next_limit + 512, machine.statistics.blocks + 512);
         }
         crate::host::flush_linux_uart();
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        if matches!(stop, Stop::Idle | Stop::Waiting) {
+            // On the first idle, print the tail of the printk ring, not its
+            // head: this is the last thing the kernel logged before WFI.
+            static IDLE_LOG_DUMP: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            if IDLE_LOG_DUMP.fetch_add(1, core::sync::atomic::Ordering::Relaxed) == 0 {
+                const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_8142_70a0;
+                const PRINTK_LOG_BUF_VA: u64 = 0xffff_8000_8187_a000;
+                const PRINTK_LOG_BUF_LEN: usize = 0x2_0000;
+                let log_phys = boot
+                    .entry
+                    .wrapping_add(PRINTK_LOG_BUF_VA.wrapping_sub(PRIMARY_ENTRY_VA));
+                let start = (log_phys.wrapping_sub(boot.ram_base)) as usize;
+                if let Some(region) = boot
+                    .ram_size
+                    .checked_sub(start)
+                    .and_then(|len| boot_ram_slice(boot).get(start..start + len.min(PRINTK_LOG_BUF_LEN)))
+                {
+                    let printable = |b: u8| b == b'\t' || (0x20..0x7f).contains(&b);
+                    let mut total = 0usize;
+                    let mut cursor = 0usize;
+                    let mut run_start = 0usize;
+                    while cursor <= region.len() {
+                        let ok = cursor < region.len() && printable(region[cursor]);
+                        if ok {
+                            cursor += 1;
+                            continue;
+                        }
+                        if (8..240).contains(&(cursor - run_start)) {
+                            total += 1;
+                        }
+                        run_start = cursor + 1;
+                        cursor += 1;
+                    }
+                    let from = total.saturating_sub(48);
+                    let mut index = 0usize;
+                    cursor = 0;
+                    run_start = 0;
+                    crate::thunks::slog(b"IDLE-LOG-TAIL runs=");
+                    crate::thunks::slog_u64(total as u64);
+                    crate::thunks::slog(b" from=");
+                    crate::thunks::slog_u64(from as u64);
+                    crate::thunks::slog(b"\n");
+                    while cursor <= region.len() {
+                        let ok = cursor < region.len() && printable(region[cursor]);
+                        if ok {
+                            cursor += 1;
+                            continue;
+                        }
+                        let run = &region[run_start..cursor];
+                        if (8..240).contains(&run.len()) {
+                            if index >= from {
+                                crate::thunks::slog(b"IDLE-LOG ");
+                                crate::thunks::slog(run);
+                                crate::thunks::slog(b"\n");
+                            }
+                            index += 1;
+                        }
+                        run_start = cursor + 1;
+                        cursor += 1;
+                    }
+                }
+            }
+        }
         #[cfg(feature = "linux-boot")]
         {
             static DUMP_LOG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -2987,8 +3059,9 @@ pub fn run_linux_image(
             }
             if cursor != 0 {
                 if let Some(relative) = ram[cursor..].iter().position(|&b| b == b'\n') {
-                    con.puts(&ram[cursor..cursor + relative]);
-                    con.puts(b"\r\n");
+                    // Firmware ConOut is dead after our PML4; use COM1.
+                    crate::thunks::slog(&ram[cursor..cursor + relative]);
+                    crate::thunks::slog(b"\r\n");
                     cursor += relative + 1;
                 }
             }
@@ -3003,8 +3076,8 @@ pub fn run_linux_image(
                     if line.len() < 256
                         && line.iter().all(|b| b.is_ascii_graphic() || *b == b' ')
                     {
-                        con.puts(line);
-                        con.puts(b"\r\n");
+                        crate::thunks::slog(line);
+                        crate::thunks::slog(b"\r\n");
                         lines += 1;
                     }
                     cursor = end + 1;
@@ -3535,54 +3608,109 @@ pub fn run_linux_image(
             }
             if pc == TTBR0_SWAP_PC {
                 use stela_engine::machine::Host as _;
-                static IDM: AtomicBool = AtomicBool::new(false);
-                if !IDM.swap(true, Ordering::Relaxed) {
+                // The kernel clears `reserved_pg_dir` during init and calls
+                // this again for every stopper thread; install the identity
+                // entry on every entry, not just once.
+                static IDM: AtomicUsize = AtomicUsize::new(0);
+                let idm_count = IDM.fetch_add(1, Ordering::Relaxed);
+                {
                     const RESERVED: u64 = 0x4142_a000;
-                    const SCRATCH_PT: u64 = 0x2140_3000;
-                    const TRAMP_PMD: u64 = 0x4140_0000;
-                    // Reuse the attributes of the kernel-text 2 MiB block
-                    // rather than inventing a MAIR index.
+                    const IDMAP_TEXT_HI: u64 = 0xffff_8000_8142_7000;
+                    // Copy attributes from the executable kernel-text leaf
+                    // mapped at the high alias of the trampoline, not from
+                    // whichever leaf a different VA happened to reach.
                     let ttbr1 = machine.cpu.registers.get(
                         stela_engine::machine::system::Register::TTBR1_EL1, 0)
                         & 0x0000_ffff_ffff_f000;
-                    let text_va = 0xffff_8000_8000_0000u64;
                     let mut table = ttbr1;
-                    let mut attrs = 0u64;
-                    let mut found = false;
+                    let mut source = 0u64;
                     for shift in [39u32, 30, 21, 12] {
                         let mut word = [0u8; 8];
-                        let slot = table.wrapping_add(((text_va >> shift) & 0x1ff) * 8);
+                        let slot = table.wrapping_add(((IDMAP_TEXT_HI >> shift) & 0x1ff) * 8);
                         if !machine.host.read_ram(slot, &mut word) { break; }
                         let desc = u64::from_le_bytes(word);
                         if desc & 1 == 0 { break; }
-                        if shift == 12 || (shift == 21 && desc & 2 == 0) {
-                            // A leaf (2 MiB block or 4 KiB PTE): its low
-                            // attribute bits are valid for our block too.
-                            attrs = (desc & 0x0000_0000_0000_0fff) & !2
-                                | (desc & 0x0060_0000_0000_0000);
-                            found = attrs & 1 != 0;
+                        if shift == 21 && desc & 2 == 0 {
+                            source = desc; // 2 MiB block
+                            break;
+                        }
+                        if shift == 12 {
+                            source = desc; // 4 KiB PTE
                             break;
                         }
                         table = desc & 0x000f_ffff_ffff_f000;
                     }
-                    if found {
-                        let zero = [0u8; 4096];
-                        let _ = machine.host.write_ram(SCRATCH_PT, &zero);
-                        let block = TRAMP_PMD | attrs;
-                        let _ = machine.host.write_ram(
-                            SCRATCH_PT.wrapping_add(10 * 8), &block.to_le_bytes());
-                        let pgd = SCRATCH_PT | 0x3;
-                        let _ = machine.host.write_ram(RESERVED, &pgd.to_le_bytes());
-                        crate::thunks::slog(b"IDMAP-GUEST pgd=0x");
-                        crate::thunks::slog_u64(RESERVED);
-                        crate::thunks::slog(b" entry=0x");
-                        crate::thunks::slog_u64(pgd);
-                        crate::thunks::slog(b" block=0x");
-                        crate::thunks::slog_u64(block);
-                        crate::thunks::slog(b"\n");
-                    } else {
-                        crate::thunks::slog(b"IDMAP-GUEST attrs-unavailable\n");
+                    crate::thunks::slog(b"IDMAP-SRC va=0x");
+                    crate::thunks::slog_u64(IDMAP_TEXT_HI);
+                    crate::thunks::slog(b" leaf=0x");
+                    crate::thunks::slog_u64(source);
+                    crate::thunks::slog(b"\n");
+                    if source & 1 == 0 || source & 2 != 0 {
+                        // The staged kernel's PTE walk reaches a tagged table
+                        // descriptor here; fall back to the idmap ROX leaf
+                        // observed in the native reference boot:
+                        //   0xe0000041427783 (PTE_RDONLY|PTE_SHARED|PTE_AF,
+                        //   MAIR index 0, UXN/PXN clear).
+                        source = 0x781;
+                        crate::thunks::slog(b"IDMAP-SRC fallback leaf=0x781\n");
                     }
+                    {
+                        // One PUD table inside guest RAM (DTB-reserved pool),
+                        // then a 1 GiB identity block for 0x40000000..0x7fffffff.
+                        if let Some(pud) = crate::host::alloc_unreserved_pages(1) {
+                            const BLOCK_1G: u64 = 0x4000_0000;
+                            // MAIR_EL1 attr0 is Device nGnRnE; code must use
+                            // the Normal-WB index. Prefer the index whose byte
+                            // is 0xff, else the kernel's MT_NORMAL (4).
+                            let mair = machine.cpu.registers.get(
+                                stela_engine::machine::system::Register::MAIR_EL1, 0);
+                            let mut attr_idx = 4u64;
+                            for i in 0..8u64 {
+                                if (mair >> (i * 8)) & 0xff == 0xff {
+                                    attr_idx = i;
+                                    break;
+                                }
+                            }
+                            let entry = (source & 0x0000_0000_0000_0fc3)
+                                | (attr_idx << 2) | BLOCK_1G;
+                            crate::thunks::slog(b"IDMAP-MAIR=0x");
+                            crate::thunks::slog_u64(mair);
+                            crate::thunks::slog(b" idx=");
+                            crate::thunks::slog_u64(attr_idx);
+                            crate::thunks::slog(b"\n");
+                            let pgd = pud | 0x3;
+                            let _ = machine.host.write_ram(RESERVED, &pgd.to_le_bytes());
+                            let _ = machine.host.write_ram(pud.wrapping_add(8), &entry.to_le_bytes());
+                            let mut back = [0u8; 8];
+                            let readback = if machine.host.read_ram(pud.wrapping_add(8), &mut back) {
+                                u64::from_le_bytes(back)
+                            } else { 0 };
+                            crate::thunks::slog(b"IDMAP-GUEST n=");
+                            crate::thunks::slog_u64(idm_count as u64);
+                            crate::thunks::slog(b" pgd=0x");
+                            crate::thunks::slog_u64(pgd);
+                            crate::thunks::slog(b" pud=0x");
+                            crate::thunks::slog_u64(pud);
+                            crate::thunks::slog(b" entry=0x");
+                            crate::thunks::slog_u64(entry);
+                            crate::thunks::slog(b" readback=0x");
+                            crate::thunks::slog_u64(readback);
+                            crate::thunks::slog(b" uxn=");
+                            crate::thunks::slog_u64((entry >> 54) & 1);
+                            crate::thunks::slog(b" pxn=");
+                            crate::thunks::slog_u64((entry >> 53) & 1);
+                            crate::thunks::slog(b" attr=");
+                            crate::thunks::slog_u64((entry >> 2) & 7);
+                            crate::thunks::slog(b"\n");
+                        } else {
+                            crate::thunks::slog(b"IDMAP-GUEST no-frame\n");
+                        }
+                    }
+                    // One-shot breakpoint: keep it armed and the next run
+                    // stops on the same PC before the `msr` ever executes.
+                    linux_breakpoints.retain(|&bp| bp != TTBR0_SWAP_PC);
+                    machine.set_breakpoints(&linux_breakpoints);
+                    continue;
                 }
                 // Fall through: execute the original `msr ttbr0_el1, x0`.
             }
@@ -4239,6 +4367,13 @@ pub fn run_linux_image(
                     Stop::Breakpoint(_) => b"Breakpoint",
                     Stop::Budget => b"Budget",
                 };
+                // Firmware ConOut is unreachable after our PML4 is loaded;
+                // report the stop reason on COM1 as well as the console.
+                crate::thunks::slog(b"LINUX MACHINE STOP ");
+                crate::thunks::slog(label);
+                crate::thunks::slog(b" pc=0x");
+                crate::thunks::slog_u64(machine.cpu.pc);
+                crate::thunks::slog(b"\n");
                 con.puts(b"LINUX MACHINE STOP ");
                 con.puts(label);
                 con.puts(b" pc=");

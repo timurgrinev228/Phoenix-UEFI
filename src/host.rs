@@ -2567,14 +2567,21 @@ impl Host for UefiHost {
                 crate::thunks::slog_u64(if readable(node_va) { rd64!(node_va) } else { 0 });
                 crate::thunks::slog(b"\n");
             }
+            let (cause, trap, error_code) = if fault.trap == 13 {
+                // #GP from an x86 non-canonical address: the guest touched
+                // 0xffff0000_... or another tag range this host cannot map.
+                (FaultCause::NonCanonical, 13u16, fault.error)
+            } else {
+                (FaultCause::InvalidOpcode, 6u16, 0)
+            };
             return NativeExit::Fault(NativeFault {
                 origin: NativeFaultOrigin::Exception,
                 offset,
                 address: fault.cr2,
                 write: fault.error & 2 != 0,
-                cause: FaultCause::InvalidOpcode,
-                trap: 6,
-                error_code: 0,
+                cause,
+                trap,
+                error_code,
                 spills: HostSpillSnapshot::new(),
                 registers: HostGprSnapshot::legacy(fault.gprs),
             });
@@ -3323,6 +3330,36 @@ phx_ud_handler:
     mov qword ptr [rip + {fault} + {active}], 1
     mov rsp, [rip + {resume_rsp}]
     jmp phx_fault_resume
+.global phx_gp_handler
+phx_gp_handler:
+    # #GP pushes an error code: [rsp]=error, +8=RIP, +16=CS, +24=RFLAGS,
+    # +32=RSP, +40=SS.
+    mov [rip + {fault} + {gprs} + 0], rax
+    mov [rip + {fault} + {gprs} + 8], rcx
+    mov [rip + {fault} + {gprs} + 16], rdx
+    mov [rip + {fault} + {gprs} + 24], rbx
+    mov [rip + {fault} + {gprs} + 40], rbp
+    mov [rip + {fault} + {gprs} + 48], rsi
+    mov [rip + {fault} + {gprs} + 56], rdi
+    mov [rip + {fault} + {gprs} + 64], r8
+    mov [rip + {fault} + {gprs} + 72], r9
+    mov [rip + {fault} + {gprs} + 80], r10
+    mov [rip + {fault} + {gprs} + 88], r11
+    mov [rip + {fault} + {gprs} + 96], r12
+    mov [rip + {fault} + {gprs} + 104], r13
+    mov [rip + {fault} + {gprs} + 112], r14
+    mov [rip + {fault} + {gprs} + 120], r15
+    lea rax, [rsp + 32]
+    mov [rip + {fault} + {gprs} + 32], rax
+    mov rax, [rsp + 8]
+    mov [rip + {fault} + {rip}], rax
+    mov qword ptr [rip + {fault} + {trap}], 13
+    mov rax, [rsp]
+    mov [rip + {fault} + {error}], rax
+    mov qword ptr [rip + {fault} + {cr2}], 0
+    mov qword ptr [rip + {fault} + {active}], 1
+    mov rsp, [rip + {resume_rsp}]
+    jmp phx_fault_resume
 .global phx_pf_handler
 phx_pf_handler:
     push rax
@@ -3448,6 +3485,7 @@ pub unsafe fn install_fault_idt() {
         }
         for (vector, handler) in [
             (6usize, phx_ud_handler as u64),
+            (13usize, phx_gp_handler as u64),
             (14usize, phx_pf_handler as u64),
         ] {
             let lo = IDT[vector * 2];
@@ -3480,7 +3518,7 @@ pub unsafe fn install_fault_idt() {
         core::arch::asm!("mov cr0, {}", in(reg) saved, options(nomem, nostack));
         crate::thunks::slog(b"FAULT-IDT base=0x");
         crate::thunks::slog_u64(IDT.as_ptr() as u64);
-        for vector in [6usize, 14] {
+        for vector in [6usize, 13, 14] {
             let lo = IDT[vector * 2];
             let hi = IDT[vector * 2 + 1];
             let target = (lo & 0xffff) | ((lo >> 48) & 0xffff) << 16 | (hi & 0xffff_ffff) << 32;
@@ -3501,6 +3539,7 @@ pub unsafe fn restore_idt() {
 
 extern "C" {
     fn phx_ud_handler();
+    fn phx_gp_handler();
     fn phx_pf_handler();
     fn phx_db_handler();
 }
