@@ -592,9 +592,13 @@ const IMM8_MAX: u8 = 127;
 const OPCODE_INC: u8 = 1;
 
 impl RangeCheck {
-    /// Five-level paging (LA57): bits 63:48 all clear or all set.
+    /// The guest's 48-bit canonical ranges: `[0, 2^47)` and
+    /// `[0xffff8000_00000000, 2^64)`. The name is historical: hosts without
+    /// LA57 (like this one) use it as the native range, and the ARM direct
+    /// map at `0xffff0000_...` falls outside it into the translated
+    /// variant. Bits 63:47 all clear or all set.
     pub const FIVE_LEVEL: Self = Self {
-        shift: 48,
+        shift: 47,
         bias: 1,
         bound: 1,
         one_sided: false,

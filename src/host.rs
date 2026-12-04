@@ -1607,6 +1607,12 @@ impl Host for UefiHost {
 
     fn placement(&self) -> Placement { Placement::FiveLevel }
 
+    fn translation_helper(&self) -> Option<u64> {
+        let slot = &TRANSLATION_HELPER_SLOT as *const AtomicU64 as u64;
+        TRANSLATION_HELPER_SLOT.store(phx_translation_helper as usize as u64, Ordering::Relaxed);
+        Some(slot)
+    }
+
     fn guest_alias_phys(&self, va: u64) -> Option<u64> {
         let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
         let size = LINUX_RAM_SIZE.load(Ordering::Relaxed) as u64;
@@ -3260,6 +3266,32 @@ static mut FAULT: FaultRecord = FaultRecord {
 static FAULT_RESUME_RSP: AtomicU64 = AtomicU64::new(0);
 static CTX_PTR: AtomicUsize = AtomicUsize::new(0);
 
+/// Slot holding [`phx_translation_helper`]'s address, which the generated
+/// translated-variant check loads and calls.
+static TRANSLATION_HELPER_SLOT: AtomicU64 = AtomicU64::new(0);
+
+core::arch::global_asm!(
+    r#"
+.global phx_translation_helper
+phx_translation_helper:
+    # RCX is the guest address; [rsp] points at the two descriptor bytes
+    # the caller placed after the call. Skip them on return.
+    add qword ptr [rsp], 2
+    mov rax, rcx
+    mov rdx, 0xffff000000000000
+    cmp rcx, rdx
+    jb 2f
+    mov rdx, 0xffff800000000000
+    cmp rcx, rdx
+    jae 2f
+    # ARM direct map: 0xffff0000_... plus the PAGE_OFFSET -> va_ram shift.
+    mov rdx, 0x0000800080000000
+    add rax, rdx
+2:
+    ret
+"#
+);
+
 /// Number of native faults handed to the engine, for the run loop's log.
 pub static NAT_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -3540,6 +3572,7 @@ pub unsafe fn restore_idt() {
 extern "C" {
     fn phx_ud_handler();
     fn phx_gp_handler();
+    fn phx_translation_helper();
     fn phx_pf_handler();
     fn phx_db_handler();
 }
