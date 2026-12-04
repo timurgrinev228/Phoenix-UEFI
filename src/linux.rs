@@ -202,6 +202,9 @@ const HVC_SPECTRE_PC: u64 = 0xffff_8000_8002_afb4;
 const MEMCMP_FIX_PC: u64 = 0xffff_8000_80bf_83a0;
 const PCPU_ALLOC_FIRST_PC: u64 = 0xffff_8000_8147_184c;
 const ALT_PATCH_PC: u64 = 0xffff_8000_80c4_26b0;
+/// `patch_alternative` entry. Its `updptr` argument is `lm_alias(origptr)`:
+/// the 48-bit ARM linear VA at 0xffff0000_..., non-canonical on x86.
+const ALT_PATCH_FN_PC: u64 = 0xffff_8000_80c4_26e0;
 /// The EFI stub applies the ARM64_ALWAYS_BOOT alternative that turns this
 /// `b` (BRK in the unpatched image) into the skip branch. Our raw-Image
 /// handoff skips the stub, so complete that alternative here.
@@ -2189,6 +2192,7 @@ pub fn run_linux_image(
         MEMCMP_FIX_PC,
         PCPU_ALLOC_FIRST_PC,
         ALT_PATCH_PC,
+        ALT_PATCH_FN_PC,
         AUTH_ALT_PC,
         SLABPTR_PC,
         SLAB_VTPAGE_BLOCK_PC,
@@ -3432,6 +3436,23 @@ pub fn run_linux_image(
                     }
                 }
                 machine.cpu.pc = pc + 4;
+                continue;
+            }
+            if pc == ALT_PATCH_FN_PC {
+                let raw = machine.cpu.state.x[2];
+                if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
+                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
+                    let alias = phys.wrapping_add(0xffff_8000_0000_0000)
+                        .wrapping_add(crate::host::linux_ram_base());
+                    machine.cpu.state.x[2] = alias;
+                    static AFP: AtomicUsize = AtomicUsize::new(0);
+                    if AFP.fetch_add(1, Ordering::Relaxed) < 8 {
+                        crate::thunks::slog(b"ALT-FN-FIX raw=0x"); crate::thunks::slog_u64(raw);
+                        crate::thunks::slog(b" ->0x"); crate::thunks::slog_u64(alias);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+                machine.cpu.pc = pc + 4; // skip `paciasp`
                 continue;
             }
             if pc == ALT_PATCH_PC {
