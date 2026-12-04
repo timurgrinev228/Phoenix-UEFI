@@ -158,14 +158,18 @@ with a native ARM64 run, apply one exact-PC fix, rebuild and repeat.
 
 ## Build
 
+UEFI firmware only loads PE32+ images with the UEFI ABI, so the target is
+`x86_64-unknown-uefi`; a plain `x86_64`/Linux triple produces an ELF the
+firmware cannot boot. The aliases in `.cargo/config.toml` keep it short:
+
 ```bash
+cargo uefi        # release, Linux chain (default feature)
+cargo uefi-diag   # diagnostics slice
+cargo uefi-hw     # real-hardware slice
 cargo test
-cargo build --release --target x86_64-unknown-uefi
-cargo build --release --target x86_64-unknown-uefi --features diag
-cargo build --release --target x86_64-unknown-uefi --features hw-real
 ```
 
-`linux-boot` is a default feature, so the plain build is the Linux chain.
+`linux-boot` is a default feature, so `cargo uefi` is the Linux chain.
 `diag` adds diagnostics, and `hw-real` is the real-hardware slice.
 
 Named binaries are used because Cargo overwrites the same output for all

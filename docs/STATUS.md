@@ -100,9 +100,9 @@ panics with `Attempted to kill init!`.
 ```bash
 cargo test
 cargo test -p stela-formats
-cargo build --release --target x86_64-unknown-uefi
-cargo build --release --target x86_64-unknown-uefi --features diag
-cargo build --release --target x86_64-unknown-uefi --features hw-real
+cargo uefi
+cargo uefi-diag
+cargo uefi-hw
 ```
 
 Boot behaviour is read from `__log_buf` dumps taken over GDB, not from COM1:

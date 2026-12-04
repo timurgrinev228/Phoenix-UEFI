@@ -1,0 +1,6 @@
+[alias]
+# UEFI firmware loads PE32+ images, so the build target must be the UEFI
+# triple. These aliases keep the long triple out of the everyday commands.
+uefi = "build --release --target x86_64-unknown-uefi"
+uefi-diag = "build --release --target x86_64-unknown-uefi --features diag"
+uefi-hw = "build --release --target x86_64-unknown-uefi --features hw-real"
