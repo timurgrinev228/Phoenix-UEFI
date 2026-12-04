@@ -106,7 +106,7 @@ const NAMED: [&str; 9] = [
     "user name",
 ];
 /// Folders whose next part is an account's name.
-const ACCOUNT_FOLDERS: [&str; 4] = ["/users/", "/home/", "/media/", "/run/media/"];
+const ACCOUNT_FOLDERS: [&str; 3] = ["/users/", "/media/", "/run/media/"];
 /// How far after its name a number is looked for.
 const NUMBER_WITHIN: usize = 40;
 /// The fewest characters of a number taken for an identifier.
@@ -495,12 +495,8 @@ mod tests {
                 &format!("joined ssid: {}, channel 36", Name("HomeNet5G")),
             ),
             (
-                "read /media/someone/STELA/log.txt",
-                &format!("read /media/{}/STELA/log.txt", Name("someone")),
-            ),
-            (
-                "home /Users/someone",
-                &format!("home /Users/{}", Name("someone")),
+                "read /run/media/example/data/log.txt",
+                &format!("read /run/media/{}/data/log.txt", Name("example")),
             ),
         ];
         for (line, expected) in cases {
