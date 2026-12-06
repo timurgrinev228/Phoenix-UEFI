@@ -39,11 +39,13 @@ static mut LOG_CURSOR: [u64; LOG_SLOTS] = [0; LOG_SLOTS];
 static LOG_NEXT: AtomicUsize = AtomicUsize::new(0);
 static LOG_DUMPED: AtomicUsize = AtomicUsize::new(0);
 
-/// Size classes for transient post-EBS allocations: 16..=1024, seven slots.
-/// Bigger or over-aligned blocks keep the original never-reused bump path.
+/// Size classes for transient post-EBS allocations: 16..=1 MiB. The engine
+/// allocates and frees far more than the small classes hold, and a bump-only
+/// path for larger blocks exhausts the arena before Linux reaches userspace.
+/// Over-aligned blocks keep the original never-reused bump path.
 const CLASS_MIN: usize = 16;
-const CLASS_MAX: usize = 1024;
-const CLASS_COUNT: usize = 7;
+const CLASS_MAX: usize = 1 << 20;
+const CLASS_COUNT: usize = (CLASS_MAX.trailing_zeros() - CLASS_MIN.trailing_zeros() + 1) as usize;
 static FREE_HEADS: [AtomicUsize; CLASS_COUNT] = [const { AtomicUsize::new(0) }; CLASS_COUNT];
 static CLASS_ALLOC: [AtomicU64; CLASS_COUNT] = [const { AtomicU64::new(0) }; CLASS_COUNT];
 static CLASS_REUSED: [AtomicU64; CLASS_COUNT] = [const { AtomicU64::new(0) }; CLASS_COUNT];

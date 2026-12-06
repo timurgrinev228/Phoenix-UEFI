@@ -163,9 +163,6 @@ pub(crate) fn sync_shadow_fixmap(host: &mut crate::host::UefiHost) {
 
 /// Value published in `CNTFRQ_EL0`. The DTB timer node is aligned to it.
 const CNTFRQ_HZ: u64 = 62_500_000;
-/// Original Alpine early_pgtable_alloc; breakpoint here supplies a page
-/// from the monotonic pool so memblock never runs dry.
-const PTALLOC_PC: u64 = 0xffff_8000_8144_2dbc;
 /// __pi_map_range: `add x23, x6, x7` — x6 is a raw ARM64 linear VA that the
 /// native block later dereferences as a host address.
 const PT_MAP_ADD_PC: u64 = 0xffff_8000_8143_de30;
@@ -200,6 +197,8 @@ const HVC_PC: u64 = 0xffff_8000_8002_ab18;
 const HVC_SMCCC_VERSION_PC: u64 = 0xffff_8000_814c_db90;
 const HVC_SPECTRE_PC: u64 = 0xffff_8000_8002_afb4;
 const MEMCMP_FIX_PC: u64 = 0xffff_8000_80bf_83a0;
+const COPY_HIGHPAGE_PC: u64 = 0xffff_8000_8003_9540;
+const COPY_MTE_PC: u64 = 0xffff_8000_8003_95b8;
 const PCPU_ALLOC_FIRST_PC: u64 = 0xffff_8000_8147_184c;
 const ALT_PATCH_PC: u64 = 0xffff_8000_80c4_26b0;
 /// `patch_alternative` entry. Its `updptr` argument is `lm_alias(origptr)`:
@@ -288,11 +287,20 @@ const ICC_WRITES: &[(u64, stela_engine::machine::system::Register, usize)] = &[
     (0xffff_8000_806f_0e98, stela_engine::machine::system::Register::ICC_PMR_EL1, 1),
     (0xffff_8000_806f_0e9c, stela_engine::machine::system::Register::ICC_BPR1_EL1, 31),
     (0xffff_8000_806f_0ea8, stela_engine::machine::system::Register::ICC_CTLR_EL1, 1),
+    // Alternatives-patched path when `supports_deactivate` is false:
+    // `gic_write_ctlr(ICC_CTLR_EL1_EOImode_drop_dir)` becomes `msr icc_ctlr_el1, xzr`.
+    (0xffff_8000_806f_0fbc, stela_engine::machine::system::Register::ICC_CTLR_EL1, 31),
     (0xffff_8000_806f_0f0c, stela_engine::machine::system::Register::ICC_IGRPEN1_EL1, 0),
+    (0xffff_8000_806f_1104, stela_engine::machine::system::Register::ICC_IGRPEN1_EL1, 31),
     (0xffff_8000_8001_0114, stela_engine::machine::system::Register::ICC_EOIR1_EL1, 0),
     (0xffff_8000_8001_0154, stela_engine::machine::system::Register::ICC_DIR_EL1, 19),
     (0xffff_8000_8001_01d4, stela_engine::machine::system::Register::ICC_EOIR1_EL1, 19),
     (0xffff_8000_806f_0020, stela_engine::machine::system::Register::ICC_DIR_EL1, 3),
+    // `gic_eoi_irq`: `msr icc_eoir1_el1, x0` with the hwirq loaded from
+    // irq_data. The IRQ enters through the FIQ vector, so this site is hot.
+    (0xffff_8000_806f_00a0, stela_engine::machine::system::Register::ICC_EOIR1_EL1, 0),
+    (0xffff_8000_8009_f0e4, stela_engine::machine::system::Register::ICC_DIR_EL1, 1),
+    (0xffff_8000_80c6_4c28, stela_engine::machine::system::Register::ICC_DIR_EL1, 2),
 ];
 /// `gic_validate_dist_version`: `and w0, w0, #0xf0` after reading
 /// GICD_PIDR2 at 0xffe8. The emulated MMIO read can return 0 here, which
@@ -1852,7 +1860,9 @@ pub fn run_linux_image(
     let chip = Chip::DEFAULT;
     // The guest kernel uses 32-bit LDAR in tick/clockevent spin loops.
     // Baseline rejects those accesses as UNDEFINED; the host has CMPXCHG16B.
-    let target = TargetCpu::Baseline.with_atomic_load16();
+    // The modeled Apple M2 identifies FEAT_LSE, so SLUB's pair compare-exchange
+    // is a CASP and needs CX16 lowering rather than a guest UNDEFINED.
+    let target = TargetCpu::Baseline.with_atomic_load16().with_cx16();
     let mut fixed = identification::derive(chip, target, true, Speculation::NONE);
     let mut midr = false;
     for row in fixed.iter_mut() {
@@ -2171,15 +2181,33 @@ pub fn run_linux_image(
         crate::thunks::slog_u64(ok as u64);
         crate::thunks::slog(b"\n");
     }
+    // copy_highpage()'s non-MTE epilogue has no `ret` in this kernel: the
+    // last zeroing slot is an out-of-line cold-path patch site. Without the
+    // MTE alternative's branch it falls into the cold block and unwinds the
+    // stack forever. Restore the return instruction.
+    {
+        use stela_engine::machine::Host as _;
+        let ret_phys = 0xffff_8000_8003_95b4u64
+            .wrapping_sub(0xffff_8000_4000_0000u64);
+        let _ = machine.host.write_ram(ret_phys, &0xd65f_03c0u32.to_le_bytes());
+        let mut rw = [0u8; 4];
+        let ok = machine.host.read_ram(ret_phys, &mut rw)
+            && u32::from_le_bytes(rw) == 0xd65f_03c0;
+        machine.discard_blocks();
+        crate::thunks::slog(b"RETPATCH ");
+        crate::thunks::slog_u64(ok as u64);
+        crate::thunks::slog(b"\n");
+    }
     // Bound native chaining so the host regains control at the early
     // pgtable walk instead of losing the slice inside one long chain.
-    machine.set_max_chain(32);
+    // One block per slice: fixmap PTEs rewritten inside a native chain
+    // must be mirrored before the next block dereferences the window.
+    machine.set_max_chain(1);
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     let mut linux_breakpoints: alloc::vec::Vec<u64> = alloc::vec![
         SENTINEL_PC,
         ALT_RETURN_PC,
         0xffff_8000_80bb_721c,
-        PTALLOC_PC,
         PT_MAP_ADD_PC,
         FIND_CPIO_MOV_PC,
         DTB_ALLOC_PC,
@@ -2199,6 +2227,8 @@ pub fn run_linux_image(
         HVC_EXTRA_PCS[0], HVC_EXTRA_PCS[1], HVC_EXTRA_PCS[2],
         HVC_EXTRA_PCS[3], HVC_EXTRA_PCS[4],
         MEMCMP_FIX_PC,
+        COPY_HIGHPAGE_PC,
+        COPY_MTE_PC,
         PCPU_ALLOC_FIRST_PC,
         ALT_PATCH_PC,
         ALT_PATCH_FN_PC,
@@ -2259,6 +2289,7 @@ pub fn run_linux_image(
         0xffff_8000_8147_8b58, // create_boot_cache #2
         0xffff_8000_8147_8b84, // bootstrap helpers
         0xffff_8000_8147_8b8c, // create_kmalloc_caches
+        0xffff_8000_8147_40d4, // new_kmalloc_cache
         0xffff_8000_8147_8b98, // SLUB pr_info
         0xffff_8000_8147_48e4, // create_kmalloc_caches entry
         0xffff_8000_8147_8c3c, // kmem_cache_init _printk #1
@@ -2492,6 +2523,15 @@ pub fn run_linux_image(
             inject_timer_ppi(&mut machine);
             next_tick = now.wrapping_add(period);
         }
+        // The host #PF resolver walks the guest's TTBR1 tables from
+        // interrupt context, where it cannot borrow the machine.
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        crate::host::set_guest_ttbr1(
+            machine.cpu.registers.get(
+                stela_engine::machine::system::Register::TTBR1_EL1,
+                0,
+            ),
+        );
         #[cfg(feature = "diag")]
         let stop = machine.run(next_limit);
         #[cfg(not(feature = "diag"))]
@@ -2534,12 +2574,36 @@ pub fn run_linux_image(
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         {
             static TL: AtomicUsize = AtomicUsize::new(0);
+            static CHAIN_UP: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            let mut raise_chain = false;
             for hit in machine.take_trace_hits() {
                 if TL.fetch_add(1, Ordering::Relaxed) < 40 {
                     crate::thunks::slog(b"INIT-TRACE pc=0x");
                     crate::thunks::slog_u64(hit.pc);
                     crate::thunks::slog(b"\n");
                 }
+                // Paging is complete by the time the slab bootstrap runs;
+                // the early fixmap-coherence limit is no longer needed.
+                if hit.pc == 0xffff_8000_8147_88f0 {
+                    raise_chain = true;
+                }
+                if hit.pc == 0xffff_8000_8147_40d4 {
+                    static NC: AtomicUsize = AtomicUsize::new(0);
+                    if NC.fetch_add(1, Ordering::Relaxed) < 200 {
+                        crate::thunks::slog(b"NEWCACHE x0=0x");
+                        crate::thunks::slog_u64(hit.arguments[0]);
+                        crate::thunks::slog(b" x1=0x");
+                        crate::thunks::slog_u64(hit.arguments[1]);
+                        crate::thunks::slog(b" lr=0x");
+                        crate::thunks::slog_u64(hit.lr);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+            }
+            if raise_chain && !CHAIN_UP.swap(true, Ordering::Relaxed) {
+                machine.set_max_chain(32);
+                crate::thunks::slog(b"CHAIN-UP max=32\n");
             }
         }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
@@ -3024,13 +3088,61 @@ pub fn run_linux_image(
         {
             static LAST_PC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
             static REPEATS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            static RING: [core::sync::atomic::AtomicU64; 8] =
+                [const { core::sync::atomic::AtomicU64::new(0) }; 8];
+            static RING_AT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            let ring_at = RING_AT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            RING[ring_at & 7].store(machine.cpu.pc, core::sync::atomic::Ordering::Relaxed);
             let old = LAST_PC.swap(machine.cpu.pc, core::sync::atomic::Ordering::Relaxed);
-            let repeats = if old == machine.cpu.pc {
+            // A breakpoint handler always advances the guest PC, so a run of
+            // them at the same address is progress (a string loop calling
+            // `memcmp`/`strcmp`), never the stall this detector hunts.
+            let repeats = if matches!(stop, stela_engine::machine::Stop::Breakpoint(_)) {
+                REPEATS.store(0, core::sync::atomic::Ordering::Relaxed);
+                0
+            } else if old == machine.cpu.pc {
                 REPEATS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1
             } else {
                 REPEATS.store(0, core::sync::atomic::Ordering::Relaxed);
                 0
             };
+            if repeats == 1999 {
+                let label: &[u8] = match &stop {
+                    stela_engine::machine::Stop::Budget => b"Budget",
+                    stela_engine::machine::Stop::Idle => b"Idle",
+                    stela_engine::machine::Stop::Waiting => b"Waiting",
+                    stela_engine::machine::Stop::Reset(_) => b"Reset",
+                    stela_engine::machine::Stop::Unsupported(_) => b"Unsupported",
+                    stela_engine::machine::Stop::NativeFailure(_) => b"NativeFailure",
+                    stela_engine::machine::Stop::DeviceRead(_) => b"DeviceRead",
+                    stela_engine::machine::Stop::DeviceWrite(_) => b"DeviceWrite",
+                    stela_engine::machine::Stop::Breakpoint(_) => b"Breakpoint",
+                };
+                crate::thunks::slog(b"LINUX STALL pc=");
+                crate::thunks::slog_u64(machine.cpu.pc);
+                crate::thunks::slog(b" stop=");
+                crate::thunks::slog(label);
+                crate::thunks::slog(b" blocks=");
+                crate::thunks::slog_u64(machine.statistics.blocks);
+                crate::thunks::slog(b" retired=");
+                crate::thunks::slog_u64(machine.cpu.retired);
+                crate::thunks::slog(b" sp=0x");
+                crate::thunks::slog_u64(machine.cpu.state.sp);
+                crate::thunks::slog(b" lr=0x");
+                crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                for i in 0..8 {
+                    crate::thunks::slog(b" x");
+                    crate::thunks::slog_u64(i as u64);
+                    crate::thunks::slog(b"=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[i]);
+                }
+                crate::thunks::slog(b" ring=");
+                for i in 0..8 {
+                    crate::thunks::slog_u64(RING[i].load(core::sync::atomic::Ordering::Relaxed));
+                    crate::thunks::slog(b",");
+                }
+                crate::thunks::slog(b"\n");
+            }
             if repeats == 2000 {
                 crate::thunks::slog(b"LINUX LOOP pc=");
                 crate::thunks::slog_u64(machine.cpu.pc);
@@ -3075,9 +3187,17 @@ pub fn run_linux_image(
             }
             if cursor != 0 {
                 if let Some(relative) = ram[cursor..].iter().position(|&b| b == b'\n') {
-                    // Firmware ConOut is dead after our PML4; use COM1.
-                    crate::thunks::slog(&ram[cursor..cursor + relative]);
-                    crate::thunks::slog(b"\r\n");
+                    let line = &ram[cursor..cursor + relative];
+                    // RAM between log lines is not text: a span up to the
+                    // next newline can be megabytes of binary, and emitting
+                    // it over COM1 byte-by-byte stalls the whole boot.
+                    if line.len() < 256
+                        && line.iter().all(|b| b.is_ascii_graphic() || *b == b' ')
+                    {
+                        // Firmware ConOut is dead after our PML4; use COM1.
+                        crate::thunks::slog(line);
+                        crate::thunks::slog(b"\r\n");
+                    }
                     cursor += relative + 1;
                 }
             }
@@ -3119,6 +3239,42 @@ pub fn run_linux_image(
                 crate::thunks::slog_u64(machine.cpu.pc);
                 crate::thunks::slog(b" x0=");
                 crate::thunks::slog_u64(machine.cpu.state.x[0]);
+                crate::thunks::slog(b" x1=");
+                crate::thunks::slog_u64(machine.cpu.state.x[1]);
+                crate::thunks::slog(b" x29=");
+                crate::thunks::slog_u64(machine.cpu.state.x[29]);
+                crate::thunks::slog(b" x30=");
+                crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                if (0xffff_8000_803c_0000..0xffff_8000_803e_0000).contains(&machine.cpu.pc) {
+                    use stela_engine::machine::Host as _;
+                    static FW: AtomicUsize = AtomicUsize::new(0);
+                    if FW.fetch_add(1, Ordering::Relaxed) < 3 {
+                        let image = 0xffff_8000_4000_0000u64;
+                        let mut fp = machine.cpu.state.x[29];
+                        for level in 0..6u64 {
+                            if !(image..0xffff_8000_8212_0000).contains(&fp) || fp & 0xf != 0 {
+                                break;
+                            }
+                            let mut pair = [0u8; 16];
+                            if !machine.host.read_ram(fp - image, &mut pair) {
+                                break;
+                            }
+                            let prev = u64::from_le_bytes(pair[0..8].try_into().unwrap());
+                            let lr = u64::from_le_bytes(pair[8..16].try_into().unwrap());
+                            crate::thunks::slog(b"SLAB-FRAME ");
+                            crate::thunks::slog_u64(level);
+                            crate::thunks::slog(b" fp=0x");
+                            crate::thunks::slog_u64(fp);
+                            crate::thunks::slog(b" lr=0x");
+                            crate::thunks::slog_u64(lr);
+                            crate::thunks::slog(b"\n");
+                            if prev <= fp {
+                                break;
+                            }
+                            fp = prev;
+                        }
+                    }
+                }
                 let cnt = machine.debug_counter_state();
                 let cv = machine.cpu.registers.get(
                     stela_engine::machine::system::Register::CNTVOFF_EL2,
@@ -3269,36 +3425,22 @@ pub fn run_linux_image(
                 if let Some(&(_, dst, constant, shifted)) =
                     LINVA_SITES.iter().find(|site| site.0 == pc)
                 {
-                    let raw = 0xffff_0000_0000_0000u64
+                    // Keep the guest's real ARM64 linear-map VA. Translated
+                    // blocks call phx_translation_helper for these accesses;
+                    // rewriting the value here leaks host aliases into slab
+                    // objects and breaks kfree()/__ksize().
+                    let raw = machine.cpu.state.x[constant]
                         .wrapping_add(machine.cpu.state.x[shifted].wrapping_shl(12));
-                    let off = raw.wrapping_sub(0xffff_0000_0000_0000);
-                    let alias = 0xffff_8000_8000_0000u64.wrapping_add(off);
-                    let _ = constant;
-                    machine.cpu.state.x[dst] = alias;
+                    machine.cpu.state.x[dst] = raw;
                     machine.cpu.pc = pc + 4; // emulate `add xD, xC, xN, lsl #12`
-                    if pc == 0xffff_8000_803c_00f0 {
-                        static BULK: AtomicUsize = AtomicUsize::new(0);
-                        let n = BULK.fetch_add(1, Ordering::Relaxed);
-                        if n < 20 {
-                            crate::thunks::slog(b"BULK-PROBE pc=0x");
-                            crate::thunks::slog_u64(pc);
-                            crate::thunks::slog(b" raw=0x");
-                            crate::thunks::slog_u64(raw);
-                            crate::thunks::slog(b" fixed=0x");
-                            crate::thunks::slog_u64(alias);
-                            crate::thunks::slog(b" count=");
-                            crate::thunks::slog_u64(n as u64);
-                            crate::thunks::slog(b"\n");
-                        }
-                    }
                     static LINF: AtomicUsize = AtomicUsize::new(0);
                     if LINF.fetch_add(1, Ordering::Relaxed) < 80 {
-                        crate::thunks::slog(b"LINVA-FIX pc=0x");
+                        crate::thunks::slog(b"LINVA-KEEP pc=0x");
                         crate::thunks::slog_u64(pc);
-                        crate::thunks::slog(b" old=0x");
+                        crate::thunks::slog(b" base=0x");
+                        crate::thunks::slog_u64(machine.cpu.state.x[constant]);
+                        crate::thunks::slog(b" raw=0x");
                         crate::thunks::slog_u64(raw);
-                        crate::thunks::slog(b" new=0x");
-                        crate::thunks::slog_u64(alias);
                         crate::thunks::slog(b"\n");
                     }
                     continue;
@@ -4060,10 +4202,14 @@ pub fn run_linux_image(
                 continue;
             }
             if VMAP_RAW_ORR_PCS.contains(&pc) {
-                // Emulate `orr x0, x0, #0xffff000000000000` into the host
-                // alias used by every other linear-map translation.
+                // Emulate `orr x0, x0, #0xffff000000000000`. The producer
+                // computed `phys - memstart_addr` (off), so the guest linear
+                // VA is PAGE_OFFSET + off and its host alias is
+                // LINEAR_ALIAS_BASE + phys = LINEAR_ALIAS_BASE + ram_base + off.
                 let off = machine.cpu.state.x[0] & 0x0000_ffff_ffff_ffff;
-                let alias = 0xffff_8000_8000_0000u64.wrapping_add(off);
+                let alias = 0xffff_8000_0000_0000u64
+                    .wrapping_add(crate::host::linux_ram_base() as u64)
+                    .wrapping_add(off);
                 machine.cpu.state.x[0] = alias;
                 machine.cpu.pc = pc + 4;
                 static VMO: AtomicUsize = AtomicUsize::new(0);
@@ -4077,12 +4223,12 @@ pub fn run_linux_image(
                 continue;
             }
             if pc == MEMCMP_FIX_PC {
-                let ram_base = crate::host::linux_ram_base() as u64;
                 for reg in [0usize, 1] {
                     let raw = machine.cpu.state.x[reg];
                     if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
-                        let alias = raw.wrapping_sub(0xffff_0000_0000_0000)
-                            .wrapping_add(0xffff_8000_8000_0000);
+                        // Guest linear VA -> host alias:
+                        // alias = raw - PAGE_OFFSET + LINEAR_ALIAS_BASE + ram_base.
+                        let alias = raw.wrapping_add(0x0000_8000_4000_0000);
                         machine.cpu.state.x[reg] = alias;
                         static MF: AtomicUsize = AtomicUsize::new(0);
                         if MF.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -4094,6 +4240,37 @@ pub fn run_linux_image(
                     }
                 }
                 machine.cpu.pc = pc + 4; // `bti c` is a no-op
+                static MFTOTAL: AtomicUsize = AtomicUsize::new(0);
+                if MFTOTAL.fetch_add(1, Ordering::Relaxed) >= 16 {
+                    linux_breakpoints.retain(|&bp| bp != MEMCMP_FIX_PC);
+                    machine.set_breakpoints(&linux_breakpoints);
+                }
+                continue;
+            }
+            if pc == COPY_MTE_PC {
+                static CMTE: AtomicUsize = AtomicUsize::new(0);
+                if CMTE.fetch_add(1, Ordering::Relaxed) < 20 {
+                    crate::thunks::slog(b"COPYMTE x19=0x"); crate::thunks::slog_u64(machine.cpu.state.x[19]);
+                    crate::thunks::slog(b" x22=0x"); crate::thunks::slog_u64(machine.cpu.state.x[22]);
+                    crate::thunks::slog(b" x2=0x"); crate::thunks::slog_u64(machine.cpu.state.x[2]);
+                    crate::thunks::slog(b" lr=0x"); crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                    crate::thunks::slog(b"\n");
+                }
+                machine.cpu.pc = pc + 4;
+                continue;
+            }
+            if pc == COPY_HIGHPAGE_PC {
+                static CHP: AtomicUsize = AtomicUsize::new(0);
+                if CHP.fetch_add(1, Ordering::Relaxed) < 40 {
+                    crate::thunks::slog(b"COPYHP x0=0x"); crate::thunks::slog_u64(machine.cpu.state.x[0]);
+                    crate::thunks::slog(b" x1=0x"); crate::thunks::slog_u64(machine.cpu.state.x[1]);
+                    crate::thunks::slog(b" x2=0x"); crate::thunks::slog_u64(machine.cpu.state.x[2]);
+                    crate::thunks::slog(b" x19=0x"); crate::thunks::slog_u64(machine.cpu.state.x[19]);
+                    crate::thunks::slog(b" lr=0x"); crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                    crate::thunks::slog(b" sp=0x"); crate::thunks::slog_u64(machine.cpu.state.sp);
+                    crate::thunks::slog(b"\n");
+                }
+                machine.cpu.pc = pc + 4;
                 continue;
             }
             if pc == HVC_PC
@@ -4140,26 +4317,12 @@ pub fn run_linux_image(
                 || pc == MEMBLOCK_RAW_RET_PC
                 || pc == MEMMAP_ALLOC_RET_PC
             {
-                let raw = machine.cpu.state.x[0];
-                let alias = if raw >> 32 == 0xffff_0000
-                    && raw < 0xffff_8000_0000_0000
-                {
-                    raw.wrapping_sub(0xffff_0000_0000_0000)
-                        .wrapping_add(0xffff_8000_8000_0000)
-                } else {
-                    raw
-                };
-                machine.cpu.state.x[0] = alias;
+                // Hand back the true ARM linear VA. The translated path
+                // resolves ffff0000_... to guest RAM itself; rewriting it to
+                // a host alias corrupts callers that keep doing arithmetic
+                // (phys_to_virt, page-table population) before dereferencing.
                 if pc == MEMBLOCK_INTERNAL_RET_PC {
-                    machine.cpu.state.x[22] = alias; // emulate `mov x22, x0`
-                }
-                if alias != raw {
-                    static UF: AtomicUsize = AtomicUsize::new(0);
-                    if UF.fetch_add(1, Ordering::Relaxed) < 8 {
-                        crate::thunks::slog(b"USMAP-FIX raw=0x"); crate::thunks::slog_u64(raw);
-                        crate::thunks::slog(b" ->0x"); crate::thunks::slog_u64(alias);
-                        crate::thunks::slog(b"\n");
-                    }
+                    machine.cpu.state.x[22] = machine.cpu.state.x[0];
                 }
                 machine.cpu.pc = pc + 4;
                 continue;
@@ -4342,11 +4505,16 @@ pub fn run_linux_image(
                 continue;
             }
             if pc == FIND_CPIO_MOV_PC {
+                // find_cpio_data scans the staged initrd as a raw byte array.
+                // Point it at the host linear alias; the alias is mapped with
+                // 2 MiB leaves, so the scan's unaligned byte loads stay host
+                // accesses instead of taking the translated path per byte.
                 let raw = machine.cpu.state.x[21];
-                if raw >> 32 == 0xffff_0000 && raw < 0xffff_8000_0000_0000 {
-                    let phys = raw.wrapping_sub(0xffff_0000_0000_0000);
-                    let alias = phys.wrapping_add(0xffff_8000_0000_0000)
-                        .wrapping_add(crate::host::linux_ram_base().wrapping_mul(2));
+                if (0xffff_0000_0000_0000..0xffff_8000_0000_0000).contains(&raw) {
+                    let phys = raw
+                        .wrapping_sub(0xffff_0000_0000_0000)
+                        .wrapping_add(crate::host::linux_ram_base());
+                    let alias = crate::host::linux_linear_alias_base().wrapping_add(phys);
                     machine.cpu.state.x[21] = alias;
                     machine.cpu.state.x[19] = alias;
                     static V2: AtomicUsize = AtomicUsize::new(0);
@@ -4376,21 +4544,6 @@ pub fn run_linux_image(
                     }
                 }
                 machine.cpu.pc = pc + 4;
-                continue;
-            }
-            if pc == PTALLOC_PC {
-                let hits = crate::host::pgtable_cache_hits();
-                let phys = match crate::host::supply_pgtable_page(&mut machine.host, &machine.cpu.state) {
-                    Some(p) => p,
-                    None => {
-                        crate::thunks::slog(b"ALLOC-HOOK pool exhausted\n");
-                        machine.cpu.pc = machine.cpu.state.x[30];
-                        continue;
-                    }
-                };
-                machine.cpu.state.x[0] = phys;
-                machine.cpu.pc = machine.cpu.state.x[30];
-                crate::host::log_pgtable_alloc(hits != crate::host::pgtable_cache_hits(), 0, phys);
                 continue;
             }
             if pc == ALT_RETURN_PC {
@@ -4433,6 +4586,42 @@ pub fn run_linux_image(
             Stop::Budget => continue,
             Stop::Idle | Stop::Waiting => core::hint::spin_loop(),
             other => {
+                {
+                    use stela_engine::machine::Host as _;
+                    crate::thunks::slog(b"STOP-REGS x0=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[0]);
+                    crate::thunks::slog(b" x1=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[1]);
+                    crate::thunks::slog(b" x2=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[2]);
+                    crate::thunks::slog(b" sp=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.sp);
+                    crate::thunks::slog(b" lr=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                    crate::thunks::slog(b"\n");
+                    let image = 0xffff_8000_4000_0000u64;
+                    let mut fp = machine.cpu.state.x[29];
+                    for level in 0..8u64 {
+                        if !(image..0xffff_8000_8212_0000).contains(&fp) || fp & 0xf != 0 {
+                            break;
+                        }
+                        let mut pair = [0u8; 16];
+                        if !machine.host.read_ram(fp - image, &mut pair) {
+                            break;
+                        }
+                        let prev = u64::from_le_bytes(pair[0..8].try_into().unwrap());
+                        let lr = u64::from_le_bytes(pair[8..16].try_into().unwrap());
+                        crate::thunks::slog(b"STOP-FRAME ");
+                        crate::thunks::slog_u64(level);
+                        crate::thunks::slog(b" lr=0x");
+                        crate::thunks::slog_u64(lr);
+                        crate::thunks::slog(b"\n");
+                        if prev <= fp {
+                            break;
+                        }
+                        fp = prev;
+                    }
+                }
                 let label: &[u8] = match other {
                     Stop::Idle => b"Idle",
                     Stop::Waiting => b"Waiting",

@@ -300,10 +300,27 @@ impl Devices for LinuxDevices {
 
 #[cfg(feature = "linux-boot")]
 const HIGH_VA: u64 = 0xffff_8000_0000_0000;
+/// Host window for the ARM64 linear map: host VA = base + physical address.
+/// It fills the unused 2 GiB modules range exactly, so it never collides with
+/// the guest image/vmalloc range that starts at `HIGH_VA + 2 GiB`.
 #[cfg(feature = "linux-boot")]
+const LINEAR_ALIAS_BASE: u64 = 0xffff_8000_0000_0000;
+/// Guest VAs below this are the statically mapped image.
+#[cfg(feature = "linux-boot")]
+const IMAGE_VA_END: u64 = 0xffff_8000_8212_0000;
+/// First guest VA block backed by the host page-table pool and resolved from
+/// the guest's own stage-1 tables on a host #PF.
+#[cfg(feature = "linux-boot")]
+const VMALLOC_HOST_END: u64 = 0xffff_8000_c000_0000;
 #[cfg(feature = "linux-boot")]
 pub fn linux_ram_base() -> u64 {
     LINUX_RAM_BASE.load(Ordering::Relaxed) as u64
+}
+
+/// Base of the host window backing the ARM64 linear map, `base + phys`.
+#[cfg(feature = "linux-boot")]
+pub fn linux_linear_alias_base() -> u64 {
+    LINEAR_ALIAS_BASE
 }
 
 #[cfg(feature = "linux-boot")]
@@ -447,14 +464,245 @@ pub fn linux_pml4() -> u64 { LINUX_PML4.load(Ordering::Relaxed) }
 
 fn linux_linear_phys(va: u64) -> Option<u64> {
     let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
-    let offset = HIGH_VA.wrapping_add(base);
-    (va >= offset).then_some(va - offset)
+    if (0xffff_0000_0000_0000..0xffff_8000_0000_0000).contains(&va) {
+        return Some(va.wrapping_sub(0xffff_0000_0000_0000).wrapping_add(base));
+    }
+    // Host alias for the linear map: phys 0..2 GiB at LINEAR_ALIAS_BASE.
+    if (LINEAR_ALIAS_BASE..HIGH_VA + 0x8000_0000).contains(&va) {
+        return Some(va.wrapping_sub(LINEAR_ALIAS_BASE));
+    }
+    // Static kernel image window.
+    let image = 0xffff_8000_4000_0000u64;
+    (0xffff_8000_8000_0000..IMAGE_VA_END).contains(&va).then_some(va - image)
+}
+
+/// TTBR1 of the guest, refreshed before every native block. The #PF resolver
+/// runs in interrupt context and cannot borrow `Machine`, so it reads this.
+#[cfg(feature = "linux-boot")]
+static GUEST_TTBR1: AtomicU64 = AtomicU64::new(0);
+
+/// Keep the #PF resolver's copy of TTBR1 in sync with the guest.
+#[cfg(feature = "linux-boot")]
+pub fn set_guest_ttbr1(value: u64) {
+    GUEST_TTBR1.store(value, Ordering::Relaxed);
+}
+
+/// Level of the guest translation fault a failed #PF hit, plus one. Zero
+/// means the resolver did not diagnose a plain translation fault.
+#[cfg(feature = "linux-boot")]
+static PF_GUEST_LEVEL: core::sync::atomic::AtomicI64 =
+    core::sync::atomic::AtomicI64::new(0);
+
+#[cfg(feature = "linux-boot")]
+pub fn take_pf_guest_level() -> Option<i8> {
+    let value = PF_GUEST_LEVEL.swap(0, Ordering::Relaxed);
+    (value != 0).then_some((value - 1) as i8)
+}
+
+/// Walk the guest's stage-1 tables and report the level at which a
+/// translation fault occurs, or `None` if every level is present.
+#[cfg(feature = "linux-boot")]
+fn guest_va_fault_level(ttbr1: u64, va: u64) -> Option<i8> {
+    let mut table = ttbr1 & 0x0000_ffff_ffff_f000;
+    for (shift, level) in [(39u32, 0i8), (30, 1), (21, 2)] {
+        let entry = unsafe { ram_word(table.wrapping_add(((va >> shift) & 0x1ff) * 8)) }?;
+        if entry & 1 == 0 {
+            return Some(level);
+        }
+        if entry & 2 == 0 {
+            return None;
+        }
+        table = entry & 0x0000_ffff_ffff_f000;
+    }
+    let pte = unsafe { ram_word(table.wrapping_add(((va >> 12) & 0x1ff) * 8)) }?;
+    (pte & 1 == 0).then_some(3)
+}
+
+/// #PF resolver entry. Runs on a private stack from `phx_pf_handler`.
+/// Returns 1 after publishing a host PTE for the faulting vmalloc address,
+/// 0 when the fault belongs to the guest and must go to the engine.
+#[cfg(feature = "linux-boot")]
+#[unsafe(no_mangle)]
+pub extern "C" fn phx_pf_resolve(cr2: u64) -> u64 {
+    PF_GUEST_LEVEL.store(0, Ordering::Relaxed);
+    let resolved = resolve_vmalloc_page(cr2);
+    if !resolved && (IMAGE_VA_END..VMALLOC_HOST_END).contains(&cr2) {
+        let ttbr1 = GUEST_TTBR1.load(Ordering::Relaxed);
+        if let Some(level) = guest_va_fault_level(ttbr1, cr2) {
+            PF_GUEST_LEVEL.store(level as i64 + 1, Ordering::Relaxed);
+        }
+    }
+    static LOGS: AtomicUsize = AtomicUsize::new(0);
+    if LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::thunks::slog(b"PFRES cr2=0x");
+        crate::thunks::slog_u64(cr2);
+        crate::thunks::slog(b" ttbr1=0x");
+        crate::thunks::slog_u64(GUEST_TTBR1.load(Ordering::Relaxed));
+        crate::thunks::slog(b" ok=");
+        crate::thunks::slog_u64(resolved as u64);
+        crate::thunks::slog(b"\n");
+    }
+    resolved as u64
+}
+
+#[cfg(feature = "linux-boot")]
+#[inline]
+unsafe fn ram_word(physical: u64) -> Option<u64> {
+    // The low identity mapping covers all QEMU RAM and the page-table pool.
+    if physical >= 0x1_0000_0000 {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(physical as *const u64) })
+}
+
+/// Walk the guest's four-level 4 KiB stage-1 tables for `va`.
+#[cfg(feature = "linux-boot")]
+fn guest_va_phys(ttbr1: u64, va: u64) -> Option<u64> {
+    let mut table = ttbr1 & 0x0000_ffff_ffff_f000;
+    for shift in [39u32, 30, 21] {
+        let entry = unsafe { ram_word(table.wrapping_add(((va >> shift) & 0x1ff) * 8)) }?;
+        if entry & 1 == 0 {
+            return None;
+        }
+        if entry & 2 == 0 {
+            // 1 GiB or 2 MiB block. vmalloc uses 4 KiB leaves, but the
+            // image tail may resolve to a block if the kernel merges it.
+            return match shift {
+                30 => Some(
+                    (entry & 0x0000_ffff_c000_0000)
+                        | (va & 0x3fff_ffff),
+                ),
+                21 => Some(
+                    (entry & 0x0000_ffff_ffe0_0000)
+                        | (va & 0x1f_ffff),
+                ),
+                _ => None,
+            };
+        }
+        table = entry & 0x0000_ffff_ffff_f000;
+    }
+    let pte = unsafe { ram_word(table.wrapping_add(((va >> 12) & 0x1ff) * 8)) }?;
+    (pte & 1 != 0).then_some(pte & 0x0000_ffff_ffff_f000)
+}
+
+/// Host PTE slot backing `va` in the demand-mapped vmalloc window.
+#[cfg(feature = "linux-boot")]
+fn host_pte_slot(va: u64) -> Option<*mut u64> {
+    let pml4 = LINUX_PML4.load(Ordering::Relaxed);
+    if pml4 == 0 {
+        return None;
+    }
+    let pml4e = unsafe { ram_word(pml4.wrapping_add(((va >> 39) & 0x1ff) * 8)) }?;
+    if pml4e & 1 == 0 {
+        return None;
+    }
+    let pdpt = pml4e & 0x000f_ffff_ffff_f000;
+    let pdpte = unsafe { ram_word(pdpt.wrapping_add(((va >> 30) & 0x1ff) * 8)) }?;
+    if pdpte & 1 == 0 {
+        return None;
+    }
+    let pd = pdpte & 0x000f_ffff_ffff_f000;
+    let pde = unsafe { ram_word(pd.wrapping_add(((va >> 21) & 0x1ff) * 8)) }?;
+    if pde & 1 == 0 || pde & 0x80 != 0 {
+        return None;
+    }
+    let pt = pde & 0x000f_ffff_ffff_f000;
+    Some(pt.wrapping_add(((va >> 12) & 0x1ff) * 8) as *mut u64)
+}
+
+/// Resolve one host #PF in the guest image/vmalloc window from the guest's
+/// stage-1 tables. Returns true after publishing the final host PTE. The
+/// upper-level host tables are all pre-built at install time, so no paging
+/// structure changes here: the faulting access had no cached translation.
+#[cfg(feature = "linux-boot")]
+pub fn resolve_vmalloc_page(va: u64) -> bool {
+    if va < IMAGE_VA_END || va >= VMALLOC_HOST_END {
+        return false;
+    }
+    let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
+    let size = LINUX_RAM_SIZE.load(Ordering::Relaxed) as u64;
+    if base == 0 || size == 0 {
+        return false;
+    }
+    let ttbr1 = GUEST_TTBR1.load(Ordering::Relaxed);
+    let Some(phys) = guest_va_phys(ttbr1, va) else {
+        return false;
+    };
+    // ioremap() gives the kernel a vmalloc VA whose guest PTE names device
+    // MMIO. Native accesses to that VA must reach the same bounce pages the
+    // linear alias uses, so GIC/UART emulation stays coherent.
+    let host_phys = if (base..base.wrapping_add(size)).contains(&phys) {
+        phys
+    } else if let Some(back) = device_bounce_phys(phys) {
+        back
+    } else {
+        return false;
+    };
+    let Some(slot) = host_pte_slot(va) else {
+        return false;
+    };
+    unsafe { core::ptr::write_volatile(slot, host_pte_word(host_phys & !0xfff, 0)) };
+    true
+}
+
+/// Host bounce frame backing a device MMIO physical address, if any.
+#[cfg(feature = "linux-boot")]
+fn device_bounce_phys(physical: u64) -> Option<u64> {
+    let base = BOUNCE_PTR.load(Ordering::Relaxed) as u64;
+    if base == 0 {
+        return None;
+    }
+    if (GICD_BASE..GICD_BASE + GICD_SIZE).contains(&physical) {
+        return Some(base.wrapping_add(physical - GICD_BASE));
+    }
+    if (GICR_BASE..GICR_BASE + 0x2_0000).contains(&physical) {
+        return Some(base.wrapping_add(GICR_BLOCK_OFFSET as u64 + (physical - GICR_BASE)));
+    }
+    if (UART_BASE..UART_BASE + UART_SIZE).contains(&physical) {
+        return Some(base.wrapping_add(UART_BLOCK_OFFSET as u64 + (physical - UART_BASE)));
+    }
+    None
+}
+
+/// Drop host PTEs for a freed vmalloc range. Runs at a block boundary, where
+/// a full CR3 reload is safe; stale host translations must not outlive the
+/// guest's own unmap.
+#[cfg(feature = "linux-boot")]
+pub fn unmap_vmalloc_range(start: u64, end: u64) -> u64 {
+    let mut va = start & !0xfff;
+    let end = end.saturating_add(0xfff) & !0xfff;
+    let mut n = 0u64;
+    while va < end {
+        if (IMAGE_VA_END..VMALLOC_HOST_END).contains(&va) {
+            if let Some(slot) = host_pte_slot(va) {
+                unsafe { core::ptr::write_volatile(slot, 0u64) };
+                n += 1;
+            }
+        }
+        va = va.wrapping_add(0x1000);
+    }
+    n
+}
+
+#[cfg(feature = "linux-boot")]
+pub fn flush_host_tlb() {
+    unsafe {
+        core::arch::asm!("mov rax, cr3", "mov cr3, rax", out("rax") _, options(nostack));
+    }
 }
 #[cfg(feature = "linux-boot")]
 const TWO_MIB: u64 = 2 * 1024 * 1024;
 /// `FIX_FDT` for this kernel: `FIXADDR_TOP - FIX_FDT * PAGE_SIZE`.
 #[cfg(feature = "linux-boot")]
 const FIX_FDT_VA: u64 = 0xffff_ffff_ff5f_e000;
+/// Host huge-page window over the ARM64 vmemmap. Native guest accesses reach
+/// these scratch frames, so engine-mediated exclusives must use them too.
+#[cfg(feature = "linux-boot")]
+const HOST_VMEM_LO: u64 = 0xffff_fdff_c000_0000;
+#[cfg(feature = "linux-boot")]
+const HOST_VMEM_BACK: u64 = 0x1e00_0000;
+#[cfg(feature = "linux-boot")]
+const HOST_VMEM_SIZE: u64 = 0x0200_0000;
 /// Guest RAM pages holding the fixmap stage-1 tables. Host PTEs for the
 /// fixmap window point at these pages (with our own x86 flags), so native
 /// guest writes and stage-1 reads see the same bytes.
@@ -881,7 +1129,12 @@ pub unsafe fn install_linux_mmu(
     }
     let bs = &*(bs_ptr as *mut BootServices);
     let allocate: AllocatePagesFn = core::mem::transmute::<usize, AllocatePagesFn>(bs.slot(3));
-    let total_pages = TABLE_PAGES + BOUNCE_PAGES;
+    // One extra empty PT page per 2 MiB block of the demand-mapped vmalloc
+    // window. These tables must live outside guest RAM: the guest's linear map
+    // covers the whole bank, so a translated linear access would otherwise
+    // zero host page tables stored in the DTB-reserved pool.
+    const VMALLOC_PT_PAGES: usize = 512 - 16;
+    let total_pages = TABLE_PAGES + BOUNCE_PAGES + VMALLOC_PT_PAGES;
     let mut tables = 0u64;
     if allocate(0, 2, total_pages, &mut tables) != SUCCESS || tables == 0 {
         con.puts(b"LINUX MMU: AllocatePages failed\r\n");
@@ -896,7 +1149,6 @@ pub unsafe fn install_linux_mmu(
     let pt_gic = tables + 16384;
     let pt_uart = tables + 20480;
     let pdpt_low = tables + 24576;
-    let pd_low = tables + 28672;
     let pt_fix0 = tables + 32768;
     let pt_fix1 = tables + 36864;
     let pt_fix2 = tables + 40960;
@@ -904,6 +1156,7 @@ pub unsafe fn install_linux_mmu(
     let fix_backing = tables + 49152;
     let shadow_ptr = tables.wrapping_add(SHADOW_OBJ_PAGE as u64 * 4096);
     let bounce = tables + (TABLE_PAGES as u64) * 4096;
+    let vm_pts = bounce + (BOUNCE_PAGES as u64) * 4096;
     BOUNCE_PTR.store(bounce as usize, Ordering::Relaxed);
     core::ptr::write_bytes(tables as *mut u8, 0, total_pages * 4096);
 
@@ -920,38 +1173,52 @@ pub unsafe fn install_linux_mmu(
         core::ptr::copy_nonoverlapping(old_pdpt as *const u8, pdpt as *mut u8, 4096);
     }
 
-    let va_offset = HIGH_VA.wrapping_add(ram_base);
+    let va_offset = LINEAR_ALIAS_BASE;
     LINUX_RAM_BASE.store(ram_base as usize, Ordering::Relaxed);
     LINUX_RAM_SIZE.store(ram_size, Ordering::Relaxed);
     FIX_DTB_PHYS.store(dtb_phys, Ordering::Relaxed);
-    let va_ram = va_offset.wrapping_add(ram_base);
-    let va_gic = va_offset.wrapping_add(0x0800_0000);
-    let va_uart = va_offset.wrapping_add(0x0900_0000);
+    // Guest image window: 0xffff80008000_0000.
+    let va_ram = HIGH_VA.wrapping_add(0x8000_0000);
+    // The linear alias maps physical 0..2 GiB into the unused modules range.
+    let va_gic = LINEAR_ALIAS_BASE.wrapping_add(0x0800_0000);
+    let va_uart = LINEAR_ALIAS_BASE.wrapping_add(0x0900_0000);
     let pml4_index = ((va_ram >> 39) & 0x1ff) as usize;
-    let pdpt_gic_index = ((va_gic >> 30) & 0x1ff) as usize;
     let pdpt_ram_index = ((va_ram >> 30) & 0x1ff) as usize;
     let pd_gic_index = ((va_gic >> 21) & 0x1ff) as usize;
     let pd_uart_index = ((va_uart >> 21) & 0x1ff) as usize;
-    let pd_ram_start = ((va_ram >> 21) & 0x1ff) as usize;
 
     init_device_bounce(bounce as *mut u8);
     let set = |table: u64, index: usize, value: u64| unsafe {
         core::ptr::write((table as *mut u64).add(index), value)
     };
     set(pml4, pml4_index, pdpt | 0x7);
-    set(pdpt, pdpt_gic_index, pd_gic | 0x7);
+    // pdpt[0..2] hold the linear alias (phys 0..2 GiB); pdpt[2] holds the
+    // guest image/vmalloc window. pdpt[3] stays empty so an access above the
+    // 1 GiB vmalloc window faults instead of silently aliasing RAM.
+    set(pdpt, 0, pd_gic | 0x7);
+    set(pdpt, 1, pd_ram_spill | 0x7);
     set(pdpt, pdpt_ram_index, pd_ram | 0x7);
-    set(pdpt, pdpt_ram_index + 1, pd_ram_spill | 0x7);
+    for i in 0..512usize {
+        set(pd_gic, i, host_huge_pte_word(i as u64 * TWO_MIB, 0));
+        set(
+            pd_ram_spill,
+            i,
+            host_huge_pte_word(0x4000_0000u64.wrapping_add(i as u64 * TWO_MIB), 0),
+        );
+    }
     set(pd_gic, pd_gic_index, pt_gic | 0x7);
     set(pd_gic, pd_uart_index, pt_uart | 0x7);
     // GICD 64 KiB and GICR 128 KiB in the same 2 MiB VA block.
     for i in 0..16 {
         set(pt_gic, i, bounce.wrapping_add(i as u64 * 4096) | 0x7);
     }
+    // GICR redistributor frames live at GICR_BASE (0x080a_0000), 0xa0000
+    // above GICD. Map them at their true offsets in the same 2 MiB PT.
+    let gicr_index = ((GICR_BASE - GICD_BASE) >> 12) as usize;
     for i in 0..32 {
         set(
             pt_gic,
-            40 + i,
+            gicr_index + i,
             bounce.wrapping_add(GICR_BLOCK_OFFSET as u64 + i as u64 * 4096) | 0x7,
         );
     }
@@ -1012,27 +1279,22 @@ pub unsafe fn install_linux_mmu(
     // tables must stay below POST_EBS_BASE; the bump arena grows upward and
     // overwrites fixed windows inside [0x30000000, 0x40000000). 16 x 2 MiB huge PTEs.
     {
-        const VM_LO: u64 = 0xffff_fdff_c000_0000;
-        const VM_HI: u64 = 0xffff_fdff_c200_0000;
-        // 0x3e000000 was also handed to the guest as its vmemmap page-table
-        // frame, so native struct-page reads hit the guest's own PTEs, and it
-        // sat inside the post-EBS JIT arena. Keep this backing below the arena.
-        const VM_BACK: u64 = 0x1e00_0000;
+        const VM_HI: u64 = HOST_VMEM_LO + HOST_VMEM_SIZE;
         // Page tables also have to sit below POST_EBS_BASE; the arena's
         // bump allocator reached the old 0x3ffe/0x3fff window during boot.
         const VM_PDPT: u64 = 0x2100_0000;
         const VM_PD: u64 = 0x2100_1000;
         core::ptr::write_bytes(VM_PDPT as *mut u8, 0, 4096);
         core::ptr::write_bytes(VM_PD as *mut u8, 0, 4096);
-        core::ptr::write_bytes(VM_BACK as *mut u8, 0, 0x200_0000);
-        set(pml4, ((VM_LO >> 39) & 0x1ff) as usize, VM_PDPT | 0x7);
-        set(VM_PDPT, ((VM_LO >> 30) & 0x1ff) as usize, VM_PD | 0x7);
-        for i in 0..16u64 {
-            set(VM_PD, i as usize, VM_BACK.wrapping_add(i * 0x20_0000) | 0x87);
+        core::ptr::write_bytes(HOST_VMEM_BACK as *mut u8, 0, HOST_VMEM_SIZE as usize);
+        set(pml4, ((HOST_VMEM_LO >> 39) & 0x1ff) as usize, VM_PDPT | 0x7);
+        set(VM_PDPT, ((HOST_VMEM_LO >> 30) & 0x1ff) as usize, VM_PD | 0x7);
+        for i in 0..(HOST_VMEM_SIZE / 0x20_0000) {
+            set(VM_PD, i as usize, HOST_VMEM_BACK.wrapping_add(i * 0x20_0000) | 0x87);
         }
-        crate::thunks::slog(b"VMALLOC-MAP lo=0x"); crate::thunks::slog_u64(VM_LO);
+        crate::thunks::slog(b"VMALLOC-MAP lo=0x"); crate::thunks::slog_u64(HOST_VMEM_LO);
         crate::thunks::slog(b" hi=0x"); crate::thunks::slog_u64(VM_HI);
-        crate::thunks::slog(b" pte=0x"); crate::thunks::slog_u64(VM_BACK | 0x87);
+        crate::thunks::slog(b" pte=0x"); crate::thunks::slog_u64(HOST_VMEM_BACK | 0x87);
         crate::thunks::slog(b"\n");
     }
     // The guest runs the idmap TTBR1-swap trampoline through its low 1:1
@@ -1123,32 +1385,40 @@ pub unsafe fn install_linux_mmu(
         crate::thunks::slog_u64(index as u64);
         crate::thunks::slog(b"\n");
     }
-    let ram_pages = (ram_size.max(0x0400_0000) as u64).div_ceil(TWO_MIB);
-    for i in 0..ram_pages {
-        let (table, index) = if i < 512 {
-            (pd_ram, pd_ram_start + i as usize)
-        } else {
-            (pd_ram_spill, (i - 512) as usize)
-        };
+    // Static guest image: 2 MiB leaves for every block wholly below
+    // 0xffff80008200_0000.
+    for i in 0..16usize {
         set(
-            table,
-            index,
-            host_huge_pte_word(ram_base.wrapping_add(i * TWO_MIB), 0),
+            pd_ram,
+            i,
+            host_huge_pte_word(ram_base.wrapping_add(i as u64 * TWO_MIB), 0),
         );
     }
-    // Low-half host window for ARM __va() aliases below RAM. The kernel can
-    // return 0xffff0000_... pointers whose canonical alias is HIGH_VA +
-    // ram_base + phys; map that whole 1 GiB low window with 2 MiB leaves.
+    // Block 16 contains the image tail (bss, init stack) plus the first vmap
+    // stacks. Map only through `_end` with 4 KiB PTEs; everything above it
+    // is resolved from the guest's stage-1 tables on demand.
     {
-        const VA_LOW: u64 = 0xffff_8000_4000_0000;
-        let pdpt_i = ((VA_LOW >> 30) & 0x1ff) as usize;
-        set(pdpt, pdpt_i, pd_low | 0x7);
-        for i in 0..512usize {
-            set(pd_low, i, host_huge_pte_word(i as u64 * TWO_MIB, 0));
+        const IMAGE_TAIL_BLOCK: usize = 16;
+        const IMAGE_TAIL_PTES: usize = 0x120;
+        let pt = vm_pts;
+        let phys0 = ram_base.wrapping_add(IMAGE_TAIL_BLOCK as u64 * TWO_MIB);
+        for j in 0..IMAGE_TAIL_PTES {
+            set(pt, j, host_pte_word(phys0.wrapping_add(j as u64 * 4096), 0));
         }
-        crate::thunks::slog(b"LOW-MAP va=0x"); crate::thunks::slog_u64(VA_LOW);
-        crate::thunks::slog(b"\n");
+        set(pd_ram, IMAGE_TAIL_BLOCK, pt | 0x7);
     }
+    // The rest of the first 1 GiB vmalloc window gets an empty PT per 2 MiB
+    // block. A native access fills the final PTE from the guest's stage-1
+    // mapping; the PML4/PDPT/PD entries never change at run time.
+    for i in 17..512usize {
+        let pt = vm_pts.wrapping_add((i as u64 - 16) * 4096);
+        set(pd_ram, i, pt | 0x7);
+    }
+    crate::thunks::slog(b"VMALLOC-PTS pd=0x");
+    crate::thunks::slog_u64(pd_ram);
+    crate::thunks::slog(b" vm_pts=0x");
+    crate::thunks::slog_u64(vm_pts);
+    crate::thunks::slog(b"\n");
     // Sparse usemap code also reads the same backing through the kernel's
     // vmemmap-style alias 0xffffffffef3ff000. Map that one 2 MiB block with
     // 4 KiB PTEs from the still-unused pdpt_low page.
@@ -1263,9 +1533,18 @@ impl UefiHost {
     pub fn clear_page_phys(&mut self, va: u64) -> Option<u64> {
         use stela_engine::machine::Host as _;
         let ram_base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
-        let alias = 0xffff_8000_0000_0000u64.wrapping_add(ram_base);
-        if va >= alias && va.wrapping_sub(alias) < 0x2000_0000 {
-            return Some(va.wrapping_sub(alias) & !0xfff);
+        let ram_size = LINUX_RAM_SIZE.load(Ordering::Relaxed) as u64;
+        if (0xffff_0000_0000_0000..0xffff_8000_0000_0000).contains(&va) {
+            let phys = va.wrapping_sub(0xffff_0000_0000_0000).wrapping_add(ram_base);
+            if phys >= ram_base && phys.wrapping_sub(ram_base) < ram_size {
+                return Some(phys & !0xfff);
+            }
+        }
+        if (LINEAR_ALIAS_BASE..HIGH_VA + 0x8000_0000).contains(&va) {
+            let phys = va.wrapping_sub(LINEAR_ALIAS_BASE);
+            if phys >= ram_base && phys.wrapping_sub(ram_base) < ram_size {
+                return Some(phys & !0xfff);
+            }
         }
         // Rebuilt kernel: clear_page() destinations are fixmap VAs whose
         // guest PTE lives in bm_pte. Read that PTE from guest RAM and use
@@ -1614,13 +1893,37 @@ impl Host for UefiHost {
     }
 
     fn guest_alias_phys(&self, va: u64) -> Option<u64> {
+        // The host page tables map the vmemmap window with 2 MiB leaves onto
+        // scratch below RAM. Native struct-page accesses reach those frames,
+        // so an exclusive the engine performs must not walk the guest's
+        // page tables to a different backing.
+        if (HOST_VMEM_LO..HOST_VMEM_LO + HOST_VMEM_SIZE).contains(&va) {
+            return Some(HOST_VMEM_BACK.wrapping_add(va - HOST_VMEM_LO));
+        }
         let base = LINUX_RAM_BASE.load(Ordering::Relaxed) as u64;
         let size = LINUX_RAM_SIZE.load(Ordering::Relaxed) as u64;
-        if base == 0 || size == 0 || va >> 32 != 0xffff_8000 {
+        if base == 0 || size == 0 {
             return None;
         }
-        let phys = va.wrapping_sub(0xffff_8000_0000_0000).wrapping_sub(base);
-        (phys >= base && phys - base < size).then_some(phys)
+        // The ARM linear map starts at PAGE_OFFSET (0xffff0000_...): its
+        // virtual address is `PAGE_OFFSET + phys - base`.
+        if (0xffff_0000_0000_0000..0xffff_8000_0000_0000).contains(&va) {
+            let phys = va.wrapping_sub(0xffff_0000_0000_0000).wrapping_add(base);
+            return (phys >= base && phys - base < size).then_some(phys);
+        }
+        // Host alias window for physical 0..2 GiB.
+        if (LINEAR_ALIAS_BASE..HIGH_VA + 0x8000_0000).contains(&va) {
+            let phys = va.wrapping_sub(LINEAR_ALIAS_BASE);
+            return (phys >= base && phys - base < size).then_some(phys);
+        }
+        // Static image pages. Everything past `_end` (vmalloc, vmap stacks)
+        // must go through the guest's own stage-1 tables, never a by-VA
+        // linear shortcut.
+        if (0xffff_8000_8000_0000..IMAGE_VA_END).contains(&va) {
+            let phys = va.wrapping_sub(0xffff_8000_4000_0000);
+            return (phys >= base && phys - base < size).then_some(phys);
+        }
+        None
     }
 
     fn log_exclusive_alias(&mut self, va: u64, phys: u64) {
@@ -2573,7 +2876,23 @@ impl Host for UefiHost {
                 crate::thunks::slog_u64(if readable(node_va) { rd64!(node_va) } else { 0 });
                 crate::thunks::slog(b"\n");
             }
-            let (cause, trap, error_code) = if fault.trap == 13 {
+            let (cause, trap, error_code) = if fault.trap == 14 {
+                // #PF the resolver did not claim. If the guest's own walk
+                // reports a translation fault, project it as a guest data
+                // abort (the vmalloc fault handler maps the page and retries).
+                match take_pf_guest_level() {
+                    Some(level) => (
+                        FaultCause::Guest(stela_engine::machine::mmu::Fault {
+                            kind: stela_engine::machine::mmu::FaultKind::Translation,
+                            level,
+                            second_stage: None,
+                        }),
+                        14u16,
+                        fault.error,
+                    ),
+                    None => (FaultCause::NonCanonical, 14u16, fault.error),
+                }
+            } else if fault.trap == 13 {
                 // #GP from an x86 non-canonical address: the guest touched
                 // 0xffff0000_... or another tag range this host cannot map.
                 (FaultCause::NonCanonical, 13u16, fault.error)
@@ -3275,19 +3594,32 @@ core::arch::global_asm!(
 .global phx_translation_helper
 phx_translation_helper:
     # RCX is the guest address; [rsp] points at the two descriptor bytes
-    # the caller placed after the call. Skip them on return.
-    add qword ptr [rsp], 2
+    # the caller placed after the call. The caller expects RAX to hold the
+    # host address and every other register (and the flags) to survive:
+    # RDX holds guest x2, so clobbering it corrupts the guest's pointer.
+    push r11
+    push rdx
+    pushfq
     mov rax, rcx
-    mov rdx, 0xffff000000000000
-    cmp rcx, rdx
+    mov r11, 0xffff000000000000
+    cmp rcx, r11
     jb 2f
-    mov rdx, 0xffff800000000000
-    cmp rcx, rdx
+    mov r11, 0xffff800000000000
+    cmp rcx, r11
     jae 2f
-    # ARM direct map: 0xffff0000_... plus the PAGE_OFFSET -> va_ram shift.
-    mov rdx, 0x0000800080000000
-    add rax, rdx
+    # ARM direct map: host alias = LINEAR_ALIAS_BASE + phys. The guest VA
+    # encodes phys - ram_base, so add (LINEAR_ALIAS_BASE - PAGE_OFFSET) plus
+    # ram_base. ram_base is 1 GiB-aligned and fixed for this boot.
+    mov r11, 0x0000800040000000
+    add rax, r11
 2:
+    # Skip the descriptor bytes without touching the saved flags.
+    mov r11, [rsp + 24]
+    lea r11, [r11 + 2]
+    mov [rsp + 24], r11
+    popfq
+    pop rdx
+    pop r11
     ret
 "#
 );
@@ -3394,29 +3726,66 @@ phx_gp_handler:
     jmp phx_fault_resume
 .global phx_pf_handler
 phx_pf_handler:
-    push rax
-    push rcx
-    push rdx
-    push r9
-    mov dx, 0x3f8
-    mov al, 0x50
-    out dx, al
-    mov rax, [rsp+40]
-    mov rcx, 16
-pf_hex:
-    rol rax, 4
-    mov r9, rax
-    and r9, 0xf
-    add r9b, 0x30
-    cmp r9b, 0x39
-    jbe pf_put
-    add r9b, 7
-pf_put:
-    mov al, r9b
-    out dx, al
-    loop pf_hex
-    cli
-    hlt
+    # #PF pushes an error code: same frame shape as #GP. Capture first, then
+    # ask the resolver whether the faulting vmalloc VA has a guest PTE now.
+    mov [rip + {fault} + {gprs} + 0], rax
+    mov [rip + {fault} + {gprs} + 8], rcx
+    mov [rip + {fault} + {gprs} + 16], rdx
+    mov [rip + {fault} + {gprs} + 24], rbx
+    mov [rip + {fault} + {gprs} + 40], rbp
+    mov [rip + {fault} + {gprs} + 48], rsi
+    mov [rip + {fault} + {gprs} + 56], rdi
+    mov [rip + {fault} + {gprs} + 64], r8
+    mov [rip + {fault} + {gprs} + 72], r9
+    mov [rip + {fault} + {gprs} + 80], r10
+    mov [rip + {fault} + {gprs} + 88], r11
+    mov [rip + {fault} + {gprs} + 96], r12
+    mov [rip + {fault} + {gprs} + 104], r13
+    mov [rip + {fault} + {gprs} + 112], r14
+    mov [rip + {fault} + {gprs} + 120], r15
+    lea rax, [rsp + 32]
+    mov [rip + {fault} + {gprs} + 32], rax
+    mov rax, [rsp + 8]
+    mov [rip + {fault} + {rip}], rax
+    mov rax, [rsp]
+    mov [rip + {fault} + {error}], rax
+    mov rax, cr2
+    mov [rip + {fault} + {cr2}], rax
+    mov qword ptr [rip + {fault} + {trap}], 14
+    # Resolve on a private, aligned stack; R15 (guest value already saved)
+    # carries the return frame across the call.
+    mov r15, rsp
+    # uefi's x86_64 ABI is Win64: the first argument is RCX and the callee
+    # may use 32 bytes of shadow space above the return address.
+    lea rsp, [rip + {pf_stack} + 16384 - 64]
+    mov rcx, cr2
+    call phx_pf_resolve
+    mov rsp, r15
+    test eax, eax
+    jz 1f
+    # Mapped: restore every guest register and retry the instruction.
+    mov rax, [rip + {fault} + {gprs} + 0]
+    mov rcx, [rip + {fault} + {gprs} + 8]
+    mov rdx, [rip + {fault} + {gprs} + 16]
+    mov rbx, [rip + {fault} + {gprs} + 24]
+    mov rbp, [rip + {fault} + {gprs} + 40]
+    mov rsi, [rip + {fault} + {gprs} + 48]
+    mov rdi, [rip + {fault} + {gprs} + 56]
+    mov r8, [rip + {fault} + {gprs} + 64]
+    mov r9, [rip + {fault} + {gprs} + 72]
+    mov r10, [rip + {fault} + {gprs} + 80]
+    mov r11, [rip + {fault} + {gprs} + 88]
+    mov r12, [rip + {fault} + {gprs} + 96]
+    mov r13, [rip + {fault} + {gprs} + 104]
+    mov r14, [rip + {fault} + {gprs} + 112]
+    mov r15, [rip + {fault} + {gprs} + 120]
+    # #PF pushed an error code ahead of the IRET frame; discard it.
+    add rsp, 8
+    iretq
+1:
+    mov qword ptr [rip + {fault} + {active}], 1
+    mov rsp, [rip + {resume_rsp}]
+    jmp phx_fault_resume
 .global phx_db_handler
 phx_db_handler:
     push rax
@@ -3489,7 +3858,12 @@ db_mem_put:
     cr2 = const core::mem::offset_of!(FaultRecord, cr2),
     active = const core::mem::offset_of!(FaultRecord, active),
     resume_rsp = sym FAULT_RESUME_RSP,
+    pf_stack = sym PF_STACK,
 );
+
+#[repr(align(16))]
+struct PfStack([u8; 16_384]);
+static mut PF_STACK: PfStack = PfStack([0; 16_384]);
 
 /// One-shot write watchpoint on the staged DTB. Leave the firmware IDT
 /// alone: its own #DB handler prints RIP/DR6 to serial for us.
