@@ -419,10 +419,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // count less the offset: a chip that answers through another view,
         // or a later read of the clock, leaves it to the exits.
         let value = if COUNT_MIRRORS.contains(&index) {
-            // The native TSC reader owns the count in this single-PE
-            // handoff. Open the mirror from the alias offset unconditionally;
-            // gating on the serialized read leaves it closed or stale.
-            Some(registers::count_alias_offset(&self.cpu))
+            let offset = registers::count_alias_offset(&self.cpu);
+            (read == self.clock.last().wrapping_sub(offset)).then_some(offset)
         } else {
             Some(read)
         };

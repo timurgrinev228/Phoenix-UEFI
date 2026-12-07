@@ -32,6 +32,12 @@ pub enum Placement {
     /// LA57: PML5 entries 0 and 511 hold the guest's two halves whole, and
     /// Stela's window is PML5 entry 64.
     FiveLevel,
+    /// Four-level paging with the guest's two native ranges as x86's own
+    /// canonical halves: `[0, 2^47)` and `[UPPER_HALF, 2^64)`. The guest's
+    /// ARM direct map `[0xffff_0000_..., UPPER_HALF)` and the 48-bit hole
+    /// above `2^47` are non-native; Stela's own window lives in the lower
+    /// half, so the upper half is the guest's alone.
+    SplitLowerWindow,
     /// Four-level paging: the guest's native ranges are `[0, 2^47)` and
     /// `[U, 2^64)` with `U = UPPER_HALF + slices * SLICE`; Stela's window
     /// starts at [`UPPER_HALF`], and the top slice below `U` is its guard.
@@ -73,6 +79,7 @@ impl Placement {
     pub const fn check(self) -> RangeCheck {
         match self {
             Self::FiveLevel => RangeCheck::FIVE_LEVEL,
+            Self::SplitLowerWindow => RangeCheck::SPLIT_LOWER_WINDOW,
             Self::FourLevel { slices } => RangeCheck::four_level(slices),
         }
     }
@@ -90,6 +97,7 @@ impl Placement {
     pub const fn native_upper(self) -> u64 {
         match self {
             Self::FiveLevel => 0u64.wrapping_sub(1 << RangeCheck::FIVE_LEVEL.shift),
+            Self::SplitLowerWindow => UPPER_HALF,
             Self::FourLevel { slices } => UPPER_HALF + slices as u64 * SLICE,
         }
     }
@@ -98,7 +106,7 @@ impl Placement {
     /// with LA57, whose guards are the PML5 entries beside the halves.
     pub const fn guard(self) -> Option<(u64, u64)> {
         match self {
-            Self::FiveLevel => None,
+            Self::FiveLevel | Self::SplitLowerWindow => None,
             Self::FourLevel { .. } => {
                 let upper = self.native_upper();
                 Some((upper - SLICE, upper - 1))

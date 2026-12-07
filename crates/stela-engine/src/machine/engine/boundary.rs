@@ -491,6 +491,13 @@ pub trait Host {
     fn tsc_counter(&self) -> Option<(u64, u64)> {
         None
     }
+    /// Counts a serialized clock slice accounts for each block it runs
+    /// ([`clock::TICKS_PER_BLOCK`]). A host whose counter runs far faster
+    /// than its blocks complete raises it, so a slice never holds the count
+    /// back: its guest sees the host's time rather than a slowed one.
+    fn serialized_ticks_per_block(&self) -> u64 {
+        clock::TICKS_PER_BLOCK
+    }
     /// TSC ticks this host's core has spent in compiled code
     /// ([`Self::execute`]) so far, counted with or without `--profile`: the
     /// heartbeat's share of each PE's time in guest code. A host that does
@@ -553,6 +560,16 @@ pub trait Host {
         _bytes: usize,
         _regions: &[(u32, step_timing::CodeRegion)],
     ) {
+    }
+    /// Under `--profile`, after a native run: the samples a host that
+    /// samples where native code runs took in native code since the last
+    /// call, oldest first, as many as `into` holds, and how many it wrote.
+    /// Each is what `ChainControl::block` held then (or
+    /// [`step_timing::NO_BLOCK`]) and the host cycles it stands for
+    /// ([`step_timing::pc_samples`]). The engine names the blocks at once,
+    /// while they are still in their slots; the default takes none.
+    fn profile_blocks(&mut self, _into: &mut [step_timing::BlockSample]) -> usize {
+        0
     }
     /// Interrupt the host at this counter value, or never.
     fn arm_timer(&mut self, deadline: Option<u64>);

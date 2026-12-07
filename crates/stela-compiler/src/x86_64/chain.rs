@@ -134,6 +134,23 @@ pub const DYNAMIC_EXIT_BYTES: usize = EXIT_POINT_BYTES + 5 + EXIT_RETURN_BYTES;
 pub const EXIT_POINT_BYTES: usize = MAX_PAD + PATCH_BYTES;
 /// [`crate::GuestState::exit_rsp`], from RDI.
 pub const EXIT_RSP_OFFSET: i32 = core::mem::offset_of!(crate::GuestState, exit_rsp) as i32;
+/// [`crate::GuestState::page_base`], from RDI: the page of the guest code
+/// native code runs, which position independent code adds its addresses'
+/// offsets to.
+pub const PAGE_BASE_OFFSET: i32 = core::mem::offset_of!(crate::GuestState, page_base) as i32;
+
+/// With aliases shared (`sharing`), the page of the target in `from` as the
+/// state's page base ([`crate::GuestState::page_base`]), through `scratch`:
+/// every transfer that enters a block of another page sets it, so code
+/// compiled position independent finds the page it runs at. It clobbers the
+/// flags, as every tail and probe may. Nothing without sharing.
+fn enter_page(asm: &mut crate::x86_64::asm::Asm, sharing: bool, from: Gpr, scratch: Gpr) {
+    if sharing {
+        asm.mov(Qword, scratch, from);
+        asm.alu_imm32(Alu::And, Qword, scratch, -(LINK_PAGE as i32));
+        asm.mov_store(Qword, Mem::base(Gpr::Rdi, PAGE_BASE_OFFSET), scratch);
+    }
+}
 /// Bytes of [`EXIT_RETURN`].
 pub const EXIT_RETURN_BYTES: usize = 8;
 /// Every return of native code to the engine: `mov rsp, [rdi + exit_rsp]`
@@ -1158,7 +1175,10 @@ pub const STAMP_COUNTS_BYTES: usize = 64;
 
 /// Entries of a PE's jump cache, in front of its stamp counts: targets its
 /// table probe entered, by guest PC, which a [`lookup_tail`] takes without
-/// a probe. Bits 2-9 of the PC pick the entry.
+/// a probe. Bits 2-11 of the PC pick the entry. With 256 a lookup site
+/// over 1024 targets (`transfer_path_costs`) missed 75% of its transfers
+/// into the table probe, 14.4 ns a transfer on an i7-12700KF; with 1024 it
+/// misses none, 8.8 ns, and 4096 gains nothing more. 64 KiB a PE.
 ///
 /// An entry holds across native runs, while the target's half has the
 /// context and ITLB drop epoch the entry names, as a stamp holds
@@ -1169,7 +1189,7 @@ pub const STAMP_COUNTS_BYTES: usize = 64;
 /// entry's last word again after it, taking the entry back when the word
 /// moved; the table's writer stores the entry, fences and then reads the
 /// caches, so one of the two sees the other.
-pub const JUMP_CACHE_ENTRIES: usize = 256;
+pub const JUMP_CACHE_ENTRIES: usize = 1024;
 /// Bytes of one jump cache entry, a cache line: the PC, the block's code,
 /// its index and the table entry's last word as the probe read it, whose
 /// low byte is the BTYPEs the block accepts ([`LookupEntry`]), then the
@@ -2079,6 +2099,16 @@ impl LookupTable {
     /// and a jump cache entry filled from it would go on entering the block
     /// and BTYPEs it named while the probes take the new entry's.
     pub fn insert(&mut self, slot: usize, entry: LookupEntry) {
+        self.insert_over(slot, entry, &|_| false);
+    }
+
+    /// [`Self::insert`], where an entry whose key `dead` names is a place
+    /// already free: no lookup reaches a context that left, so the
+    /// resident moves over a dead neighbour, and a dead resident is the one
+    /// out, before any live entry is put out at random. An ITLB of a busy
+    /// desktop evicted live pages while dead contexts' entries sat in their
+    /// sets (16% of its misses).
+    pub fn insert_over(&mut self, slot: usize, entry: LookupEntry, dead: &dyn Fn(u64) -> bool) {
         if self.grouping == Grouping::Pc {
             self.note_rekey(slot, &entry);
         }
@@ -2094,8 +2124,13 @@ impl LookupTable {
             self.put(neighbour(slot), LookupEntry::default());
         }
         if other_resident {
-            let keep_resident = if beside.key == 0 || older_beside {
+            // The entry's older self beside it goes before any choice: kept,
+            // it would come back (above). Then a dead neighbour is a free
+            // place, and a dead resident the one out.
+            let keep_resident = if beside.key == 0 || older_beside || dead(beside.key) {
                 true
+            } else if dead(resident.key) {
+                false
             } else {
                 self.victims ^= self.victims << 13;
                 self.victims ^= self.victims >> 7;
@@ -2752,6 +2787,91 @@ fn direct_exit_padded(target: GuestAddress, word: u32, pad: usize) -> [u8; DIREC
     bytes
 }
 
+/// Bytes in a position independent block's direct exit: a direct exit
+/// whose target is `mov rax, [rdi + page_base]` and `lea rax, [rax +
+/// offset]` ([`relative_target`]), its offset from the page the code runs
+/// at, in place of the MOVABS.
+pub const RELATIVE_EXIT_BYTES: usize = DIRECT_EXIT_BYTES + 4;
+/// Where a relative exit's LEA displacement lies, however it is padded.
+const RELATIVE_OFFSET: usize = EXIT_POINT_BYTES + 7 + 3;
+
+fn relative_exit_padded(offset: i32, word: u32, pad: usize) -> [u8; RELATIVE_EXIT_BYTES] {
+    let mut bytes = [0; RELATIVE_EXIT_BYTES];
+    bytes[..EXIT_POINT_BYTES].copy_from_slice(&exit_point(pad));
+    let mut code = Code::new();
+    relative_target(&mut code.asm(), offset);
+    let target = code.into_bytes();
+    debug_assert_eq!(target.len(), RELATIVE_OFFSET + 4 - EXIT_POINT_BYTES);
+    bytes[EXIT_POINT_BYTES..RELATIVE_OFFSET + 4].copy_from_slice(&target);
+    bytes[RELATIVE_OFFSET + 4..].copy_from_slice(&word_return(word));
+    bytes
+}
+
+/// The offset and encoded word of the relative exit `bytes` are, of any
+/// padding.
+fn relative_exit_of(bytes: &[u8]) -> Option<(i32, u32)> {
+    let offset = i32::from_le_bytes(
+        bytes
+            .get(RELATIVE_OFFSET..RELATIVE_OFFSET + 4)?
+            .try_into()
+            .ok()?,
+    );
+    let field = RELATIVE_OFFSET + 4 + 1;
+    let word = u32::from_le_bytes(bytes.get(field..field + 4)?.try_into().ok()?);
+    (0..=MAX_PAD)
+        .any(|pad| bytes == relative_exit_padded(offset, word, pad))
+        .then_some((offset, word))
+}
+
+/// The bytes of a direct exit in code whose addresses are relative to the
+/// page `home` ([`RELATIVE_EXIT_BYTES`]), or absolute without one.
+pub const fn exit_bytes(home: Option<u64>) -> usize {
+    match home {
+        Some(_) => RELATIVE_EXIT_BYTES,
+        None => DIRECT_EXIT_BYTES,
+    }
+}
+
+/// [`is_direct_exit`] in code whose addresses are relative to the page
+/// `home`, or absolute without one: a relative exit's offset is the
+/// target's from `home`.
+pub fn is_exit(
+    bytes: &[u8],
+    target: GuestAddress,
+    kind: impl Into<ExitWord>,
+    home: Option<u64>,
+) -> bool {
+    let Some(home) = home else {
+        return is_direct_exit(bytes, target, kind);
+    };
+    let word = kind.into().encoded();
+    i32::try_from(target.0.wrapping_sub(home) as i64).is_ok_and(|offset| {
+        (0..=MAX_PAD).any(|pad| bytes == relative_exit_padded(offset, word, pad))
+    })
+}
+
+/// Whether `bytes` are a relative direct exit of any offset, kind and
+/// padding.
+pub fn is_relative_exit_of_any_kind(bytes: &[u8]) -> bool {
+    relative_exit_of(bytes).is_some()
+}
+
+/// [`align_direct_exit`] of a relative exit ([`RELATIVE_EXIT_BYTES`]).
+pub fn align_relative_exit(code: &mut [u8], offset: usize, at: u64) -> bool {
+    let Some(bytes) = code.get_mut(offset..offset + RELATIVE_EXIT_BYTES) else {
+        return false;
+    };
+    let Some((target, word)) = relative_exit_of(bytes) else {
+        return false;
+    };
+    bytes.copy_from_slice(&relative_exit_padded(
+        target,
+        word,
+        patch_pad(at + offset as u64),
+    ));
+    true
+}
+
 /// A NOP of `pad` bytes, the unlinked patch point ([`RET_ROOM`]) and a NOP
 /// of the rest of [`MAX_PAD`]: the start of every exit.
 pub(crate) const fn exit_point(pad: usize) -> [u8; EXIT_POINT_BYTES] {
@@ -3319,7 +3439,17 @@ pub(crate) fn paired_call(
 /// discards the frames. A block retired meanwhile, by any PE, advances
 /// the epoch, which every frame of the run then fails, so a return never
 /// enters a retired block's continuation through its frame.
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 pub(crate) fn paired_return(asm: &mut crate::x86_64::asm::Asm, ran: u32) -> Option<()> {
+    paired_return_for(asm, ran, false)
+}
+
+/// [`paired_return`] for code whose aliases share translations
+/// (`sharing`): the continuation runs at the page of the frame's address,
+/// which the state's page base takes first ([`enter_page`]). A position
+/// independent block pairs only a call whose return address is in its
+/// own page (`x86_64::block::paired_exit`), so that page is the caller's.
+fn paired_return_for(asm: &mut crate::x86_64::asm::Asm, ran: u32, sharing: bool) -> Option<()> {
     let ran = i32::try_from(i64::from(ran) << ACCOUNT_LANE_BITS).ok()?;
     let frame = |word: FrameWord| Mem::base(Gpr::Rsp, word as i32);
     asm.alu_load(
@@ -3355,6 +3485,7 @@ pub(crate) fn paired_return(asm: &mut crate::x86_64::asm::Asm, ran: u32) -> Opti
         Mem::base(Rcx, PairCount::Matched.offset()),
         1,
     );
+    enter_page(asm, sharing, Rax, R8);
     // ret 40: into the continuation, the rest of the frame taken.
     asm.fixed(&[0xc2, (FRAME_BYTES - 8) as u8, 0]);
     for miss in misses {
@@ -3415,14 +3546,24 @@ pub const CELL_TAIL_BYTES: usize = 10 + 10 + TAIL_BYTES;
 /// and its indirect jump into the found block, are shared: the host's
 /// indirect predictor tells sites apart by the path into it.
 pub fn lookup_dispatcher(btype: u8) -> Option<Vec<u8>> {
-    dispatcher_with_policy(btype, Interruption::Quiet)
+    dispatcher_with(btype, Interruption::Quiet, false)
 }
+/// [`lookup_dispatcher`] for code whose aliases share translations
+/// (`sharing`): each probe that enters a block sets the state's page base
+/// to the target's page first ([`crate::GuestState::page_base`]).
+pub fn lookup_dispatcher_for(btype: u8, sharing: bool) -> Option<Vec<u8>> {
+    dispatcher_with(btype, Interruption::Quiet, sharing)
+}
+#[cfg(test)]
 fn dispatcher_with_policy(btype: u8, policy: Interruption) -> Option<Vec<u8>> {
+    dispatcher_with(btype, policy, false)
+}
+fn dispatcher_with(btype: u8, policy: Interruption, sharing: bool) -> Option<Vec<u8>> {
     if btype > 3 {
         return None;
     }
     let mut code = Code::new();
-    let (to_table, to_probe) = cell_probe(&mut code, policy, false, btype);
+    let (to_table, to_probe) = cell_probe(&mut code, policy, false, btype, sharing);
     let padding = CELL_PROBE_BYTES
         .checked_sub(code.len())
         .expect("the cell probe fits its bytes");
@@ -3478,7 +3619,7 @@ fn dispatcher_with_policy(btype: u8, policy: Interruption) -> Option<Vec<u8>> {
     fill_jump_cache(&mut asm);
     entered_btype(&mut asm, R8, btype);
     asm.mov_store(Qword, Mem::base(Rcx, BLOCK), R8);
-    found(&mut asm);
+    found(&mut asm, sharing);
     for miss in misses {
         asm.bind(miss);
     }
@@ -3492,7 +3633,7 @@ fn dispatcher_with_policy(btype: u8, policy: Interruption) -> Option<Vec<u8>> {
     for _ in 0..padding {
         code.asm().int3();
     }
-    let (to_table, to_probe) = cell_probe(&mut code, policy, true, btype);
+    let (to_table, to_probe) = cell_probe(&mut code, policy, true, btype, sharing);
     crate::x86_64::asm::resolve(&mut code, to_table, table);
     crate::x86_64::asm::resolve(&mut code, to_probe, PROBE_ENTRY);
     Some(code.into_bytes())
@@ -3522,6 +3663,7 @@ fn cell_probe(
     policy: Interruption,
     stamping: bool,
     btype: u8,
+    sharing: bool,
 ) -> (crate::x86_64::asm::Patch, crate::x86_64::asm::Patch) {
     let mut asm = code.asm();
     asm.place(Rcx, CONTROL);
@@ -3554,7 +3696,7 @@ fn cell_probe(
     if stamping {
         stamp(&mut asm);
     }
-    found(&mut asm);
+    found(&mut asm, sharing);
     for miss in misses {
         asm.bind(miss);
     }
@@ -3677,6 +3819,7 @@ pub fn stamped_tail(
         probe,
         0,
         Interruption::Quiet,
+        false,
     )
 }
 
@@ -3700,6 +3843,28 @@ pub fn stamped_branch_tail(
     probe: u64,
     btype: u8,
 ) -> Option<[u8; STAMPED_TAIL_BYTES]> {
+    stamped_branch_tail_for(
+        at, cell, number, target, word, ran, block, entry, probe, btype, false,
+    )
+}
+
+/// [`stamped_branch_tail`] for code whose aliases share translations
+/// (`sharing`): its hit sets the state's page base to the target's page
+/// before it enters the block ([`crate::GuestState::page_base`]).
+#[allow(clippy::too_many_arguments)]
+pub fn stamped_branch_tail_for(
+    at: u64,
+    cell: u64,
+    number: u32,
+    target: u64,
+    word: impl Into<ExitWord>,
+    ran: u32,
+    block: u32,
+    entry: u64,
+    probe: u64,
+    btype: u8,
+    sharing: bool,
+) -> Option<[u8; STAMPED_TAIL_BYTES]> {
     if btype > 3 {
         return None;
     }
@@ -3715,6 +3880,7 @@ pub fn stamped_branch_tail(
         probe,
         btype,
         Interruption::Quiet,
+        sharing,
     )
 }
 
@@ -3731,6 +3897,7 @@ fn stamped_with_policy(
     probe: u64,
     btype: u8,
     policy: Interruption,
+    sharing: bool,
 ) -> Option<[u8; STAMPED_TAIL_BYTES]> {
     if number as usize >= STAMPED_CELLS || ran >= 1 << (u32::BITS - ExitWord::RAN_SHIFT) {
         return None;
@@ -3764,6 +3931,10 @@ fn stamped_with_policy(
         let named = u64::from(block as u32) | u64::from(btype) << BLOCK_BTYPE_SHIFT;
         asm.mov_imm64(R9, named);
         asm.mov_store(Qword, Mem::base(Rcx, BLOCK), R9);
+    }
+    if sharing {
+        asm.mov_imm64(R9, target & !(LINK_PAGE - 1));
+        asm.mov_store(Qword, Mem::base(Gpr::Rdi, PAGE_BASE_OFFSET), R9);
     }
     let transfer = asm.jmp();
     let distance = relative(at + transfer.end() as u64, entry)?;
@@ -3896,7 +4067,9 @@ fn itlb_compare(
 
 /// A probe's transfer, counted: back to the tail that called it, whose
 /// `jmp r9` enters the block at R9.
-fn found(asm: &mut crate::x86_64::asm::Asm) {
+fn found(asm: &mut crate::x86_64::asm::Asm, sharing: bool) {
+    // The block is entered at the target's page ([`enter_page`]).
+    enter_page(asm, sharing, Rax, R11);
     asm.ret();
 }
 
@@ -3940,7 +4113,79 @@ pub fn lookup_tail(
     probe: u64,
     btype: u8,
 ) -> Option<[u8; LOOKUP_TAIL_BYTES]> {
-    lookup_tail_with_policy(at, word.into(), ran, probe, btype, Interruption::Quiet)
+    lookup_tail_with_policy(
+        at,
+        word.into(),
+        ran,
+        probe,
+        btype,
+        Interruption::Quiet,
+        false,
+    )
+}
+
+/// [`lookup_tail`] for code whose aliases share translations (`sharing`):
+/// its jump cache's hit sets the state's page base to the target's page
+/// before it enters the block, as the probes do
+/// ([`lookup_dispatcher_for`]).
+pub fn lookup_tail_for(
+    at: u64,
+    word: impl Into<ExitWord>,
+    ran: u32,
+    probe: u64,
+    btype: u8,
+    sharing: bool,
+) -> Option<[u8; LOOKUP_TAIL_BYTES]> {
+    lookup_tail_with_policy(
+        at,
+        word.into(),
+        ran,
+        probe,
+        btype,
+        Interruption::Quiet,
+        sharing,
+    )
+}
+
+/// The tail at host address `at` of a position independent block's direct
+/// exit out of its page, whose target lies `offset` bytes from the page the
+/// block runs at: the target in RAX from the state's page base
+/// ([`crate::GuestState::page_base`]), which the exit's patch point did not
+/// load, then a [`lookup_tail_for`] with sharing. One copy of the block
+/// serves every address its page is mapped at, so no target is built in: a
+/// cell's or a stamp's would be one address's. `None` as for a
+/// [`lookup_tail`].
+pub fn relative_lookup_tail(
+    at: u64,
+    offset: i32,
+    word: impl Into<ExitWord>,
+    ran: u32,
+    probe: u64,
+) -> Option<[u8; LOOKUP_TAIL_BYTES]> {
+    let mut code = Code::new();
+    relative_target(&mut code.asm(), offset);
+    lookup_tail_code(
+        &mut code,
+        at,
+        word.into(),
+        ran,
+        probe,
+        0,
+        Interruption::Quiet,
+        true,
+    )?;
+    let padding = LOOKUP_TAIL_BYTES.checked_sub(code.len())?;
+    for _ in 0..padding {
+        code.asm().int3();
+    }
+    code.try_into().ok()
+}
+
+/// `mov rax, [rdi + page_base]` and `lea rax, [rax + offset]`: the target
+/// `offset` bytes from the page the code runs at, leaving the flags.
+fn relative_target(asm: &mut crate::x86_64::asm::Asm, offset: i32) {
+    asm.mov_load(Qword, Rax, Mem::base_disp32(Gpr::Rdi, PAGE_BASE_OFFSET));
+    asm.lea(Qword, Rax, Mem::base_disp32(Rax, offset));
 }
 
 fn lookup_tail_with_policy(
@@ -3950,9 +4195,10 @@ fn lookup_tail_with_policy(
     probe: u64,
     btype: u8,
     policy: Interruption,
+    sharing: bool,
 ) -> Option<[u8; LOOKUP_TAIL_BYTES]> {
     let mut code = Code::new();
-    lookup_tail_code(&mut code, at, word, ran, probe, btype, policy)?;
+    lookup_tail_code(&mut code, at, word, ran, probe, btype, policy, sharing)?;
     let padding = LOOKUP_TAIL_BYTES.checked_sub(code.len())?;
     for _ in 0..padding {
         code.asm().int3();
@@ -3991,8 +4237,21 @@ pub fn paired_tail(
     ran: u32,
     probe: u64,
 ) -> Option<[u8; PAIRED_TAIL_BYTES]> {
+    paired_tail_for(at, word, ran, probe, false)
+}
+
+/// [`paired_tail`] for code whose aliases share translations (`sharing`):
+/// the frame's return and the lookup's hits set the state's page base
+/// ([`paired_return_for`], [`lookup_tail_for`]).
+pub fn paired_tail_for(
+    at: u64,
+    word: impl Into<ExitWord>,
+    ran: u32,
+    probe: u64,
+    sharing: bool,
+) -> Option<[u8; PAIRED_TAIL_BYTES]> {
     let mut code = Code::new();
-    paired_return(&mut code.asm(), ran)?;
+    paired_return_for(&mut code.asm(), ran, sharing)?;
     lookup_tail_code(
         &mut code,
         at,
@@ -4001,6 +4260,7 @@ pub fn paired_tail(
         probe,
         0,
         Interruption::Quiet,
+        sharing,
     )?;
     let padding = PAIRED_TAIL_BYTES.checked_sub(code.len())?;
     for _ in 0..padding {
@@ -4010,6 +4270,7 @@ pub fn paired_tail(
 }
 
 /// [`lookup_tail`]'s code, appended to `code`, which runs from `at`.
+#[allow(clippy::too_many_arguments)]
 fn lookup_tail_code(
     code: &mut Code,
     at: u64,
@@ -4018,6 +4279,7 @@ fn lookup_tail_code(
     probe: u64,
     btype: u8,
     policy: Interruption,
+    sharing: bool,
 ) -> Option<()> {
     if btype > 3 || ran >= 1 << (u32::BITS - ExitWord::RAN_SHIFT) {
         return None;
@@ -4056,6 +4318,7 @@ fn lookup_tail_code(
     asm.mov_load(Dword, R8, entry(JUMP_BLOCK));
     entered_btype(&mut asm, R8, btype);
     asm.mov_store(Qword, Mem::base(Rcx, BLOCK), R8);
+    enter_page(&mut asm, sharing, Rax, R11);
     asm.jmp_rm(entry(JUMP_CODE));
     for miss in misses {
         asm.bind(miss);
@@ -4436,6 +4699,39 @@ mod tests {
 
     fn itlb_salt(context: u64) -> u32 {
         super::itlb_salt(context, ITLB_MASK)
+    }
+
+    /// A full ITLB set gives up a dead context's entry, never a live one, to
+    /// a new page; with none dead it keeps its random choice.
+    #[test]
+    fn a_full_itlb_set_puts_out_a_dead_context_first() {
+        let mut itlb = LookupTable::itlb();
+        let set = |table: &LookupTable, pc: u64, context: u64| table.page_slot(pc, context) & !1;
+        // Three pages, two of context 1 and one of context 2, in one set.
+        let pages = || (0u64..1 << 20).map(|page| page << 14);
+        let a = pages().next().unwrap();
+        let wanted = set(&itlb, a, 1);
+        let b = pages().find(|&pc| set(&itlb, pc, 2) == wanted).unwrap();
+        let c = pages()
+            .find(|&pc| pc != a && set(&itlb, pc, 1) == wanted)
+            .unwrap();
+        let held = |table: &LookupTable, pc: u64, context: u64| {
+            let found = table.find(table.page_slot(pc, context), pc, context);
+            found.pc == pc && found.key == context
+        };
+        for (pc, context) in [(a, 1), (b, 2)] {
+            itlb.insert(
+                itlb.page_slot(pc, context),
+                LookupEntry::page(pc, context, 7),
+            );
+        }
+        assert!(held(&itlb, a, 1) && held(&itlb, b, 2));
+        // Context 2 left: its page gives way, whichever way it is in.
+        itlb.insert_over(itlb.page_slot(c, 1), LookupEntry::page(c, 1, 7), &|key| {
+            key == 2
+        });
+        assert!(held(&itlb, a, 1) && held(&itlb, c, 1));
+        assert!(!held(&itlb, b, 2));
     }
 
     /// Tables grow with the arena, in powers of two within their bounds
@@ -6118,6 +6414,8 @@ mod tests {
     mod predicted;
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     mod shared;
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    mod sharing;
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     mod stamped;
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]

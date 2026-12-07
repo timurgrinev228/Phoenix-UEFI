@@ -136,6 +136,10 @@ pub(super) struct FakeHost {
     /// What the next native blocks return, in order: unit tests do not
     /// run native code.
     pub(super) exits: Vec<NativeExit>,
+    /// What native blocks return in turn once [`Self::exits`] runs out,
+    /// over and over, for the run loop's timings; and the turns so far.
+    pub(super) cycle: Vec<NativeExit>,
+    turn: usize,
     /// A translation store, for the tests that give the host one.
     pub(super) store: Option<stored::tests::MemoryStore>,
     /// Pages whose fetch the host refuses, and its answers.
@@ -180,9 +184,13 @@ pub(super) struct FakeHost {
     pub(super) described: Vec<Described>,
     /// The idle marks of [`Host::profile_idle`], in order.
     pub(super) idle_marks: Vec<bool>,
+    /// The samples [`Host::profile_blocks`] gives next, oldest first.
+    pub(super) block_samples: Vec<step_timing::BlockSample>,
     /// Root sets a native TTBR0 switch loads, for the tests that give the
     /// host some ([`FakeSets`]).
     pub(super) sets: Option<Box<FakeSets>>,
+    /// Page-table descriptors read ([`Host::read_ram_descriptor`]).
+    pub(super) descriptor_reads: usize,
 }
 
 /// A host's root sets as `x86_64::table_switch` reads them, one per TTBR0
@@ -285,6 +293,13 @@ impl FakeSets {
 pub(super) type Described = (usize, usize, Vec<(u32, step_timing::CodeRegion)>);
 
 impl Host for FakeHost {
+    fn read_ram_descriptor(&mut self, physical: u64) -> Option<u64> {
+        self.descriptor_reads += 1;
+        let mut bytes = [0; 8];
+        self.read_ram(physical, &mut bytes)
+            .then(|| u64::from_le_bytes(bytes))
+    }
+
     fn memory_barrier(&mut self) {
         self.memory_barriers += 1;
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -417,6 +432,11 @@ impl Host for FakeHost {
         Some(entry)
     }
     unsafe fn execute(&mut self, _: NativeCode, state: &mut GuestState) -> NativeExit {
+        if self.exits.is_empty() && !self.cycle.is_empty() {
+            let exit = self.cycle[self.turn % self.cycle.len()];
+            self.turn = self.turn.wrapping_add(1);
+            return exit;
+        }
         assert!(!self.exits.is_empty(), "unit tests do not run native code");
         if let Some((control, chained, account)) = self.chained.take() {
             state.account = account.0;
@@ -520,6 +540,13 @@ impl Host for FakeHost {
     }
     fn profile_idle(&mut self, idle: bool) {
         self.idle_marks.push(idle);
+    }
+    fn profile_blocks(&mut self, into: &mut [step_timing::BlockSample]) -> usize {
+        let taken = into.len().min(self.block_samples.len());
+        for (into, sample) in into.iter_mut().zip(self.block_samples.drain(..taken)) {
+            *into = sample;
+        }
+        taken
     }
     fn counter(&mut self) -> u64 {
         self.counter_reads += 1;
@@ -728,6 +755,8 @@ pub(super) fn board_on<D: Devices>(
         live_patch_start: 0,
         chained: None,
         exits: Vec::new(),
+        cycle: Vec::new(),
+        turn: 0,
         store: None,
         refused: Vec::new(),
         fetch_checks: 0,
@@ -752,7 +781,9 @@ pub(super) fn board_on<D: Devices>(
         host_work_at: None,
         described: Vec::new(),
         idle_marks: Vec::new(),
+        block_samples: Vec::new(),
         sets: None,
+        descriptor_reads: 0,
     };
     let profile = CpuProfile {
         name: "test",
@@ -4300,11 +4331,12 @@ fn table_entries(machine: &Machine<FakeHost, NoDevices>) -> usize {
 
 /// RAM offsets of the page tables [`paged_space`] builds: two address
 /// spaces, each a level 1, level 2 and level 3 table.
-const SPACES_TABLES: [[u64; 3]; 2] = [[0xf000, 0xe000, 0xd000], [0xc000, 0xb000, 0xa000]];
+pub(super) const SPACES_TABLES: [[u64; 3]; 2] =
+    [[0xf000, 0xe000, 0xd000], [0xc000, 0xb000, 0xa000]];
 
 /// A level 3 descriptor of the 4 KiB page at `frame`, executable at EL1
 /// unless `pxn`.
-fn page_descriptor(frame: u64, pxn: bool) -> u64 {
+pub(super) fn page_descriptor(frame: u64, pxn: bool) -> u64 {
     const PXN: u64 = 1 << 53;
     frame | 1 << 10 | 3 << 8 | 0b11 | if pxn { PXN } else { 0 }
 }
@@ -4557,7 +4589,7 @@ fn a_translated_frame_gives_the_pages_the_itlb_holds_a_new_key() {
 /// its half, and the block table holds `pc` with that key. A cell probe
 /// translates the same way and holds a table entry
 /// (`chain::lookup_dispatcher`).
-fn dispatched(machine: &Machine<FakeHost, NoDevices>, pc: u64) -> bool {
+pub(super) fn dispatched(machine: &Machine<FakeHost, NoDevices>, pc: u64) -> bool {
     machine.current_key(pc).is_some_and(|key| {
         let entry = machine
             .code
@@ -4721,6 +4753,208 @@ fn a_tlbi_by_va_and_asid_leaves_the_entries_of_other_asids() {
     );
     tlbi(&mut machine);
     assert_eq!(held(&machine), [false, false]);
+}
+
+/// TLBI VAE1IS, VALE1IS, VAAE1IS, RVALE1IS and VMALLE1IS, of X0.
+pub(super) const TLBI_VAE1IS_X0: u32 = 0xd508_8320;
+pub(super) const TLBI_VALE1IS_X0: u32 = 0xd508_83a0;
+pub(super) const TLBI_VAAE1IS_X0: u32 = 0xd508_8360;
+pub(super) const TLBI_RVALE1IS_X0: u32 = 0xd508_82a0;
+pub(super) const TLBI_VMALLE1IS: u32 = 0xd508_831f;
+
+/// The ASID [`asid_code_pages`] names in TTBR0_EL1.
+pub(super) const CODE_ASID: u64 = 5;
+
+/// `pages` 4 KiB code pages from BASE, each mapping the frame at BASE, the
+/// first `global` of them global and the others of [`CODE_ASID`], which
+/// TTBR0_EL1 then names.
+pub(super) fn asid_code_pages<D: Devices>(
+    machine: &mut Machine<FakeHost, D>,
+    pages: usize,
+    global: usize,
+) {
+    const MSR_TTBR0_EL1_X0: u32 = 0xd518_2000;
+    const NG: u64 = 1 << 11;
+    paged_space(machine, 0, &vec![BASE; pages]);
+    let [l1, _, l3] = SPACES_TABLES[0];
+    for page in global..pages {
+        write_entry(
+            machine,
+            l3 + 8 * page as u64,
+            page_descriptor(BASE, false) | NG,
+        );
+    }
+    machine.cpu.state.x[0] = (BASE + l1) | CODE_ASID << 48;
+    machine.system_instruction(MSR_TTBR0_EL1_X0).unwrap();
+}
+
+/// Execute the TLBI `word` of the operand `x0`.
+pub(super) fn tlbi_x0<D: Devices>(machine: &mut Machine<FakeHost, D>, word: u32, x0: u64) {
+    machine.cpu.state.x[0] = x0;
+    machine.system_instruction(word).unwrap();
+}
+
+/// The operand of a TLBI by VA of the page at `va` for `asid`.
+pub(super) fn va_operand(asid: u64, va: u64) -> u64 {
+    asid << 48 | (va & ((1 << 56) - 1)) >> 12
+}
+
+/// The operand of a range TLBI of the four 4 KiB pages from `va` for
+/// `asid`: TG 4 KiB, SCALE 0, NUM 1, no level hint.
+fn four_pages_operand(asid: u64, va: u64) -> u64 {
+    va_operand(asid, va) | 1 << 46 | 1 << 39
+}
+
+/// Each TLBI by VA or range drops the ITLB entries of the pages it covers
+/// (Arm `TLBIMatch`) and no other: a global page's whatever the ASID the
+/// TLBI names, a page of an ASID only for that ASID or every ASID, by the
+/// last level or every level alike, as the ITLB holds leaves alone. A TLBI
+/// of everything drops them all. A page remapped behind a TLBI translates
+/// anew at its next fetch and runs its new frame.
+#[test]
+fn tlbis_by_va_drop_only_the_itlb_entries_they_cover() {
+    const RET: u32 = 0xd65f_03c0;
+    const MOVZ: u32 = 0xd280_0020; // movz x0, #1
+    const PAGES: u64 = 16;
+    let mut machine = machine(&[RET]);
+    asid_code_pages(&mut machine, PAGES as usize, 8);
+    let page = |n: u64| BASE + n * 0x1000;
+    let fetch_all = |machine: &mut Machine<FakeHost, NoDevices>| {
+        for n in 0..PAGES {
+            assert!(matches!(
+                machine.fetch_block(page(n), false),
+                Ok(Fetched::Block(_))
+            ));
+        }
+    };
+    let held = |machine: &Machine<FakeHost, NoDevices>| -> Vec<u64> {
+        (0..PAGES)
+            .filter(|&n| machine.current_key(page(n)).is_some())
+            .collect()
+    };
+    let other = CODE_ASID + 1;
+    let cases: [(u32, u64, &[u64]); 11] = [
+        // Another ASID's TLBI by VA reaches a global page, not a page of
+        // ASID 5; ASID 5's reaches its own.
+        (TLBI_VALE1IS_X0, va_operand(other, page(3)), &[3]),
+        (TLBI_VALE1IS_X0, va_operand(other, page(9)), &[]),
+        (TLBI_VAE1IS_X0, va_operand(CODE_ASID, page(10)), &[10]),
+        // Every ASID's.
+        (TLBI_VAAE1IS_X0, va_operand(0, page(11)), &[11]),
+        (TLBI_VAAE1IS_X0, va_operand(0, page(1)), &[1]),
+        // Four pages: the global ones for any ASID, ASID 5's for its own.
+        (
+            TLBI_RVALE1IS_X0,
+            four_pages_operand(other, page(4)),
+            &[4, 5, 6, 7],
+        ),
+        (TLBI_RVALE1IS_X0, four_pages_operand(other, page(12)), &[]),
+        (
+            TLBI_RVALE1IS_X0,
+            four_pages_operand(CODE_ASID, page(12)),
+            &[12, 13, 14, 15],
+        ),
+        (
+            TLBI_RVALE1IS_X0,
+            four_pages_operand(CODE_ASID, page(6)),
+            &[6, 7, 8, 9],
+        ),
+        // A page no fetch came from, beside the code and far from it.
+        (TLBI_VALE1IS_X0, va_operand(CODE_ASID, page(PAGES)), &[]),
+        (TLBI_VALE1IS_X0, va_operand(CODE_ASID, page(512)), &[]),
+    ];
+    for (word, operand, gone) in cases {
+        fetch_all(&mut machine);
+        assert_eq!(held(&machine), (0..PAGES).collect::<Vec<_>>());
+        let drops = machine.statistics.itlb_drops[1];
+        tlbi_x0(&mut machine, word, operand);
+        let kept: Vec<u64> = (0..PAGES).filter(|n| !gone.contains(n)).collect();
+        assert_eq!(held(&machine), kept, "{word:#x} {operand:#x}");
+        assert_eq!(machine.statistics.itlb_drops[1] - drops, gone.len() as u64);
+    }
+    fetch_all(&mut machine);
+    tlbi_x0(&mut machine, TLBI_VMALLE1IS, 0);
+    // Its contexts went: the ones the PE takes next hold no page.
+    let variant = machine.current_variant(false, false);
+    let contexts = machine.contexts(machine.cpu.pstate.el, variant);
+    machine.chain.set_contexts(contexts);
+    assert!(held(&machine).is_empty());
+    // Page 3 goes to the frame after BASE's, behind another ASID's TLBI by
+    // VA, which a global page's entry takes.
+    machine.host.ram[0x1000..0x1004].copy_from_slice(&MOVZ.to_le_bytes());
+    machine.host.ram[0x1004..0x1008].copy_from_slice(&RET.to_le_bytes());
+    fetch_all(&mut machine);
+    let [_, _, l3] = SPACES_TABLES[0];
+    write_entry(
+        &mut machine,
+        l3 + 3 * 8,
+        page_descriptor(BASE + 0x1000, false),
+    );
+    tlbi_x0(&mut machine, TLBI_VALE1IS_X0, va_operand(other, page(3)));
+    let Ok(Fetched::Block(block)) = machine.fetch_block(page(3), false) else {
+        panic!("a block");
+    };
+    assert_eq!(machine.code.blocks[block].physical, BASE + 0x1000);
+    assert_eq!(
+        chain::key_frame(target_key(&machine, page(3))),
+        (BASE + 0x1000) >> 12
+    );
+}
+
+/// Counter benchmark: a loop over code pages, global and of an ASID, with a
+/// TLBI VALE1IS of a page it does not run after every few: past the first
+/// round, every transfer finds its block through the ITLB as a dispatcher
+/// would, and no TLBI drops, fills or refills a page, or sends a fetch down
+/// the slow path. (`cargo test -p stela-engine --lib itlb_bench --
+/// --nocapture` prints the counts.)
+#[test]
+fn itlb_bench_a_tlbi_of_an_unrelated_page_leaves_a_loops_pages() {
+    const RET: u32 = 0xd65f_03c0;
+    const PAGES: u64 = 64;
+    const ROUNDS: u64 = 50;
+    let mut machine = machine(&[RET]);
+    asid_code_pages(&mut machine, PAGES as usize, PAGES as usize / 2);
+    let page = |n: u64| BASE + n * 0x1000;
+    let round = |machine: &mut Machine<FakeHost, NoDevices>| {
+        let mut exits = 0;
+        for n in 0..PAGES {
+            if !dispatched(machine, page(n)) {
+                exits += 1;
+                assert!(matches!(
+                    machine.fetch_block(page(n), false),
+                    Ok(Fetched::Block(_))
+                ));
+            }
+            if n % 8 == 7 {
+                // One page past the loop's, and one in another GiB.
+                let unrelated = [page(PAGES + n), page(n) + (1 << 30)][(n / 8 % 2) as usize];
+                tlbi_x0(machine, TLBI_VALE1IS_X0, va_operand(CODE_ASID, unrelated));
+            }
+        }
+        exits
+    };
+    let warm = round(&mut machine);
+    let counts = |machine: &Machine<FakeHost, NoDevices>| {
+        let statistics = &machine.statistics;
+        [
+            statistics.itlb[0],
+            statistics.itlb_sources[ItlbSource::Refilled as usize]
+                + statistics.itlb_sources[ItlbSource::LeafFills as usize],
+            statistics.fetch_paths[FetchPath::ItlbMiss as usize],
+            statistics.itlb_drops[1],
+        ]
+    };
+    let before = counts(&machine);
+    let exits: u64 = (0..ROUNDS).map(|_| round(&mut machine)).sum();
+    let after = counts(&machine);
+    let [fills, refills, misses, drops] = [0, 1, 2, 3].map(|n| after[n] - before[n]);
+    eprintln!(
+        "ITLB bench, one PE, {PAGES} pages x {ROUNDS} rounds, {} unrelated TLBI VALE1IS: \
+         warm-up exits {warm}; then exits {exits}, ITLB fills {fills}, refills {refills}, \
+         fetch itlb_miss {misses}, drop_tlbi {drops}",
+        ROUNDS * PAGES / 8
+    );
+    assert_eq!([exits, fills, refills, misses, drops], [0; 5]);
 }
 
 #[test]
@@ -7835,6 +8069,17 @@ fn guarded_exception_register_cells_open_on_the_bank() {
     );
 }
 
+/// The first stored cell a test's register takes: past the user thread
+/// pointers', which every board numbers first ([`USER_THREAD_POINTERS`]).
+const FIRST_STORED: usize = MIRRORED.len() + USER_THREAD_POINTERS.len();
+
+/// The stored reads of a board whose code read `encoding` alone.
+fn stored_after_user_pointers(encoding: Encoding) -> alloc::vec::Vec<Encoding> {
+    let mut reads = USER_THREAD_POINTERS.to_vec();
+    reads.push(encoding);
+    reads
+}
+
 /// A plain read of a register an exception writes opens a cell on its
 /// storage, through which native code sees each later value.
 #[test]
@@ -7851,9 +8096,9 @@ fn stored_reads_complete_natively_from_the_live_register() {
     machine.step().unwrap();
     assert_eq!(
         machine.stored_reads.to_vec(),
-        [Encoding::new(3, 0, 4, 0, 1)]
+        stored_after_user_pointers(Encoding::new(3, 0, 4, 0, 1))
     );
-    let index = MIRRORED.len();
+    let index = FIRST_STORED;
     let cell = cell_place(index);
     let thunk = register_read::stored_thunk(GuestAddress(base + 4), 8, cell);
     assert_eq!(machine.host.installed.last(), Some(&thunk.code));
@@ -7920,9 +8165,9 @@ fn apctl_reads_complete_natively_from_the_levels_word() {
     machine.step().unwrap();
     assert_eq!(
         machine.stored_reads.to_vec(),
-        [registers::encodings::APCTL_EL1]
+        stored_after_user_pointers(registers::encodings::APCTL_EL1)
     );
-    let index = MIRRORED.len();
+    let index = FIRST_STORED;
     let thunk = register_read::stored_thunk(GuestAddress(base + 4), 8, cell_place(index));
     assert_eq!(machine.host.installed.last(), Some(&thunk.code));
     for el in [2, 1] {
@@ -8148,11 +8393,14 @@ fn implementation_defined_values_complete_natively_after_the_engine_does() {
     assert_eq!((cell.readable, cell.value), (1, address));
     // A read completes from the same value.
     machine.step().unwrap();
-    assert_eq!(machine.stored_reads.to_vec(), [encoding]);
+    assert_eq!(
+        machine.stored_reads.to_vec(),
+        stored_after_user_pointers(encoding)
+    );
     machine.cpu.pc = base + 12;
     machine.system_instruction(MRS).unwrap();
     assert_eq!(machine.cpu.state.x[8], 0x77);
-    let cell = machine.mirrors[MIRRORED.len()];
+    let cell = machine.mirrors[FIRST_STORED];
     assert_eq!((cell.readable, cell.value), (1, address));
     // A register that takes only zero completes natively for XZR alone.
     machine.step().unwrap();
@@ -8359,11 +8607,14 @@ fn pstate_fields_complete_natively_after_the_engine_does() {
     let cell = machine.mirrors[stored_write_cell(0)];
     assert_eq!((cell.readable, cell.value), (1, address));
     machine.step().unwrap();
-    assert_eq!(machine.stored_reads.to_vec(), [PSTATE_FIELDS[0].0]);
+    assert_eq!(
+        machine.stored_reads.to_vec(),
+        stored_after_user_pointers(PSTATE_FIELDS[0].0)
+    );
     machine.cpu.pc = base + 12;
     machine.system_instruction(MRS).unwrap();
     assert_eq!(machine.cpu.state.x[2], DIT);
-    let cell = machine.mirrors[MIRRORED.len()];
+    let cell = machine.mirrors[FIRST_STORED];
     assert_eq!((cell.readable, cell.value), (1, address));
     // Native code sees PSTATE in the words and leaves what it wrote there.
     machine.cpu.pstate.ssbs = true;
@@ -10281,13 +10532,20 @@ mod pstate_features;
 mod recovery;
 mod reinstall_cost;
 mod retire_cost;
+mod run_overhead;
+mod share_aliases;
 mod shared_code;
 mod sharing;
 mod stage2_syndrome;
 mod table_base;
 mod tagged;
 mod thread_switch;
+mod tier1_golden;
+mod tier2_interactions;
 mod timer_native;
+mod tlbi_keep;
+mod tlbi_keep_cost;
+mod variant_memo;
 
 #[test]
 fn host_work_holds_the_shared_count_only_for_a_pe_stopped_in_the_kernel() {
@@ -10352,6 +10610,66 @@ fn whole_tlbi_benchmark() {
 /// The census of TLBIs of everything keeps the most frequent PCs, merges a
 /// PC it holds and orders them most first; a new PC takes the least
 /// frequent's place and count.
+/// A PE's own TLBIs of everything count by whether TTBR0_EL1 changed since
+/// its previous one, natively written or not, and only under step timing
+/// is one in [`WHOLE_TLBI_SAMPLE_EVERY`] sampled with its PC, X16, X30 and
+/// both TTBR0 values; mail's TLBIs of everything count in neither.
+#[test]
+fn whole_tlbis_count_the_address_space_switches_before_them() {
+    use mmu::tlbi::{Everywhere, Reach};
+    const RET: u32 = 0xd65f_03c0;
+    let mut machine = machine(&[RET]);
+    let all = |machine: &mut Machine<FakeHost, NoDevices>| {
+        machine.tlb_maintained(Reach::All, Everywhere::All, None)
+    };
+    let trigger = |machine: &Machine<FakeHost, NoDevices>| machine.statistics.whole_tlbi_trigger;
+    all(&mut machine);
+    all(&mut machine);
+    assert_eq!(trigger(&machine).switched, [2, 0]);
+    // TTBR0 as a native switch leaves it, the engine not told.
+    machine
+        .cpu
+        .registers
+        .set(SystemRegister::TTBR0_EL1, 0, 0x1234_0000);
+    all(&mut machine);
+    all(&mut machine);
+    assert_eq!(trigger(&machine).switched, [3, 1]);
+    assert_eq!(trigger(&machine).samples, [[0; 5]; WHOLE_TLBI_SAMPLES]);
+    // Mail's TLBI of everything is another PE's.
+    machine.applying_mail = true;
+    machine
+        .cpu
+        .registers
+        .set(SystemRegister::TTBR0_EL1, 0, 0x5678_0000);
+    all(&mut machine);
+    machine.applying_mail = false;
+    assert_eq!(trigger(&machine).switched, [3, 1]);
+    // Under step timing: the next one taken is the 5th, not sampled, until
+    // WHOLE_TLBI_SAMPLE_EVERY of them.
+    machine.set_step_timing(true);
+    machine.cpu.state.x[16] = 0x16;
+    machine.cpu.state.x[30] = 0x30;
+    let pc = machine.cpu.pc;
+    for _ in 4..WHOLE_TLBI_SAMPLE_EVERY + 1 {
+        all(&mut machine);
+    }
+    let seen = trigger(&machine);
+    assert_eq!(
+        seen.switched[0] + seen.switched[1],
+        WHOLE_TLBI_SAMPLE_EVERY + 1
+    );
+    assert_eq!(seen.samples[0], [pc, 0x16, 0x30, 0x5678_0000, 0x5678_0000]);
+    assert_eq!(seen.samples[1], [0; 5]);
+    // Merged over PEs: counts add, samples of both are kept.
+    let mut merged = seen;
+    merged.add(&seen);
+    assert_eq!(
+        merged.switched,
+        [seen.switched[0] * 2, seen.switched[1] * 2]
+    );
+    assert_eq!(merged.samples[..2], [seen.samples[0]; 2]);
+}
+
 #[test]
 fn whole_tlbi_sites_keep_the_most_frequent_pcs() {
     let mut sites = WholeTlbiSites::default();

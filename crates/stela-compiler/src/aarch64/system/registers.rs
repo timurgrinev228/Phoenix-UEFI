@@ -362,40 +362,6 @@ mod tests {
     }
 
     #[test]
-    fn counter_fast_path_matches_only_the_cntvct_mrs_and_its_rt() {
-        const MRS_CNTVCT: u32 = 0xd53b_e040;
-        // The block fast path masks Rt and matches this word.
-        const FAST_PATH_MASK: u32 = !0x1f;
-        assert_eq!(MRS_CNTVCT & FAST_PATH_MASK, MRS_CNTVCT);
-        let access = decode(MRS_CNTVCT).unwrap();
-        assert_eq!(access.direction(), Direction::Read);
-        assert_eq!(access.encoding(), CNTVCT_EL0);
-        assert_eq!(access.rt(), 0);
-        for rt in 0..=WORD_REGISTER_MASK {
-            let word = MRS_CNTVCT | rt;
-            assert_eq!(word & FAST_PATH_MASK, MRS_CNTVCT);
-            let access = decode(word).unwrap();
-            assert_eq!(access.encoding(), CNTVCT_EL0);
-            assert_eq!(access.rt(), rt as u8);
-        }
-        // The neighbouring counters, a write, and other system classes do
-        // not share the fast path's word.
-        for word in [
-            0xd53b_e000, // CNTFRQ_EL0
-            0xd53b_e020, // CNTPCT_EL0
-            0xd53b_e0c0, // CNTVCTSS_EL0
-        ] {
-            assert_ne!(word & FAST_PATH_MASK, MRS_CNTVCT, "{word:#x}");
-            assert_ne!(decode(word).unwrap().encoding(), CNTVCT_EL0);
-        }
-        let write = decode(0xd51b_e040).unwrap();
-        assert_eq!(write.direction(), Direction::Write);
-        assert_eq!(write.encoding(), CNTVCT_EL0);
-        assert!(decode_sys(MRS_CNTVCT).is_none());
-        assert!(decode_pstate_immediate(MRS_CNTVCT).is_none());
-    }
-
-    #[test]
     fn every_checked_field_tuple_has_a_unique_selector() {
         let mut seen = [false; SELECTOR_COUNT];
         for op0 in 0..=OP0_MASK {

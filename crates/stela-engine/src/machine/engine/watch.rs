@@ -352,6 +352,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
         let sctlr = self.cpu.regime_sctlr();
         let placement = self.host.placement();
         let in_guest_range = |address| placement.native(address);
+        let detail: alloc::vec::Vec<(u64, bool)> = accesses
+            .iter()
+            .map(|(access, _)| (access.address, in_guest_range(access.address)))
+            .collect();
+        let translated = self.block_variant(index).checks.translated;
         for (access, shape) in accesses {
             // An atomic access reads and writes: its fault is not a write
             // (Arm `NoFault`).
@@ -451,9 +456,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 };
             }
         }
-        Err(self.unsupported(RequirementKind::Native(
-            "a native address check failed where no access faults",
-        )))
+        Err(self.unsupported(RequirementKind::Native(alloc::format!(
+            "a native address check failed where no access faults: accesses={detail:?} translated={translated}"
+        ).leak())))
     }
 
     /// Run the instruction at `pc`, whose access to the tagged `address`

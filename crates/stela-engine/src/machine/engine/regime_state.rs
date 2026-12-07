@@ -218,6 +218,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// ID_AA64PFR0_EL1.CSV3 discloses FEAT_CSV3, the guest range check at
     /// every access (`identification::Speculation::faulting_data`).
     pub(super) fn memory_checks(&mut self) -> MemoryChecks {
+        if self.memory_checks.is_none() {
+            self.derived_version += 1;
+        }
         *self.memory_checks.get_or_insert_with(|| {
             let sctlr = self.cpu.regime_sctlr();
             let bit = if self.cpu.pstate.el == 0 { 4 } else { 3 };
@@ -247,6 +250,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
     }
 
     pub(super) fn native_system(&mut self) -> NativeSystem {
+        if self.native_system.is_none() {
+            self.derived_version += 1;
+        }
         *self.native_system.get_or_insert_with(|| NativeSystem {
             zero_block: system::native_zero_block(&self.cpu, &self.profile_missing),
             cache_clean: system::native_cache_clean(&self.cpu),
@@ -257,6 +263,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
             self_loops: self.self_loops,
             loop_counts: self.step_timing.is_some(),
             regions: self.regions,
+            // Tier 1: tier 2 compiles with its own (`Self::promote`).
+            traces: false,
         })
     }
 
@@ -350,10 +358,23 @@ impl<H: Host, D: Devices> Machine<H, D> {
 /// The [`MIRRORED`] registers whose MRS blocks complete inside themselves
 /// (`x86_64::mirrored_read`): those whose thunk reads the cell's value
 /// alone (`register_read::thunk`), with the kernel's thread pointer first.
-/// The guarded, count, counter and DAIF mirrors keep their thunks.
-fn inline_mirrored_reads() -> stela_compiler::x86_64::mirrored_read::Reads {
+/// The guarded, count, counter and DAIF mirrors keep their thunks. Then
+/// the user thread pointers, whose stored cells every board numbers first
+/// ([`USER_THREAD_POINTERS`]) and whose reads load the register's storage
+/// (`register_read::stored_thunk`): user space reads TPIDRRO_EL0 for every
+/// thread-local access (malloc, the Objective-C and Swift runtimes, errno,
+/// lock owners), each of which ended its block at the MRS.
+pub(super) fn inline_mirrored_reads() -> stela_compiler::x86_64::mirrored_read::Reads {
     use registers::encodings::{CURRENT_EL, MPIDR_EL1, TPIDR_EL1, TPIDR_GL2};
     use stela_compiler::x86_64::mirrored_read::{Read, Reads};
+    let stored = |index: usize| {
+        let cell = cell_place(MIRRORED.len() + index);
+        Some(Read {
+            word: read_word(USER_THREAD_POINTERS[index]),
+            cell: u32::try_from(cell.offset).expect("a cell offset"),
+            stored: true,
+        })
+    };
     let read = |encoding| {
         let index = MIRRORED
             .iter()
@@ -361,6 +382,7 @@ fn inline_mirrored_reads() -> stela_compiler::x86_64::mirrored_read::Reads {
             .expect("a mirrored register");
         debug_assert!(
             !GUARDED_MIRRORS.contains(&index)
+                && !COUNT_MIRRORS.contains(&index)
                 && !COUNTER_MIRRORS.contains(&index)
                 && index != DAIF_MIRROR
         );
@@ -369,6 +391,7 @@ fn inline_mirrored_reads() -> stela_compiler::x86_64::mirrored_read::Reads {
         Some(Read {
             word: read_word(encoding),
             cell: u32::try_from(cell.offset).expect("a cell offset"),
+            stored: false,
         })
     };
     Reads {
@@ -377,8 +400,8 @@ fn inline_mirrored_reads() -> stela_compiler::x86_64::mirrored_read::Reads {
             read(TPIDR_GL2),
             read(MPIDR_EL1),
             read(CURRENT_EL),
-            read(stela_compiler::aarch64::system::registers::CNTVCT_EL0),
-            read(CURRENT_EL),
+            stored(0),
+            stored(1),
         ],
     }
 }

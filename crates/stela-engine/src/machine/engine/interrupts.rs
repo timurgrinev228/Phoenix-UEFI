@@ -3,10 +3,6 @@
 
 use super::*;
 
-/// Last count returned by `Machine::now`, for boot diagnostics.
-pub(super) static LAST_NOW: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-
 /// More instructions than one native run retires: [`CHAIN_LIMIT`] chained
 /// blocks of at most [`block::MAX_BLOCK_INSTRUCTIONS`], each with a thunk
 /// that completes one more.
@@ -16,9 +12,7 @@ pub(super) const NATIVE_RUN_INSTRUCTIONS: u64 =
 impl<H: Host, D: Devices> Machine<H, D> {
     /// The system counter's count (`clock`).
     pub(super) fn now(&mut self) -> u64 {
-        let v = self.clock.read(|| self.host.counter());
-        LAST_NOW.store(v, core::sync::atomic::Ordering::Relaxed);
-        v
+        self.clock.read(|| self.host.counter())
     }
 
     pub(super) fn lines(&mut self) -> Lines {
@@ -398,7 +392,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 .timer_deadline()
                 .is_some_and(|deadline| now >= deadline)
             {
-                self.clock.timer_taken(now, self.cpu.retired);
+                // The timers' own deadline, before the gate held it.
+                let deadline = self.timers.flatten();
+                self.clock.timer_taken(now, self.cpu.retired, deadline);
             }
         }
         self.take(Exception {

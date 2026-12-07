@@ -3,16 +3,6 @@
 
 use super::*;
 
-/// Copy a chain tail into caller-owned scratch. Calling `to_vec()` here
-/// leaked a fresh allocation on every chained exit once the UEFI bump
-/// allocator had no `dealloc`.
-fn copy_tail<const N: usize>(tail: Option<[u8; N]>, dst: &mut [u8]) -> Option<usize> {
-    let tail = tail?;
-    let bytes = dst.get_mut(..tail.len())?;
-    bytes.copy_from_slice(&tail);
-    Some(tail.len())
-}
-
 /// Native runs between two promotion steps, each of which reads the cells
 /// the runs' cell probes named, at most one a run: a lock and a few
 /// lookups in 1024 runs.
@@ -35,76 +25,6 @@ const DIRECT_RUNS: u32 = 8;
 type Stepped = (Pstate, Option<(Lines, u64, usize)>, Option<Option<u64>>);
 
 impl<H: Host, D: Devices> Machine<H, D> {
-    /// Read-only snapshot of the guest clock and CNTVCT mirror cell.
-    pub fn debug_counter_state(&self) -> (u64, u64, u64, u64, u64, u64, u32, u64, u64, u64, u64, u64, u64) {
-        let (base, scale, last, write_host, write_scaled, write_value) = self.clock.debug_state();
-        let cell = &self.mirrors.cells()[COUNT_MIRRORS[0]];
-        (
-            base,
-            scale,
-            last,
-            cell.readable,
-            cell.value,
-            self.cpu.read(super::super::system::Register::CNTVCT_EL0),
-            super::clock::LAST_WRITER.load(core::sync::atomic::Ordering::Relaxed),
-            super::clock::LAST_HOST.load(core::sync::atomic::Ordering::Relaxed),
-            write_host,
-            write_scaled,
-            write_value,
-            self.clock.count_ptr(),
-            self.anchors()[stela_compiler::Anchor::Count],
-        )
-    }
-
-    /// Last four writes to `Count::last` for the boot diagnostic.
-    pub fn debug_write_ring(&self) -> [(u32, u64); 4] {
-        use core::sync::atomic::Ordering::Relaxed;
-        let mut out = [(0u32, 0u64); 4];
-        for (slot, entry) in out.iter_mut().enumerate() {
-            *entry = (
-                super::clock::WRITE_ID[slot].load(Relaxed),
-                super::clock::WRITE_VAL[slot].load(Relaxed),
-            );
-        }
-        out
-    }
-
-    /// Refresh the mirrored virtual-counter cells from the host clock so the
-    /// next `mrs cntvct_el0` a native block completes sees current time.
-    pub fn refresh_mirrors(&mut self) {
-        if !self.clock.reads_natively() {
-            if let Some(tsc) = self.host.tsc_counter() {
-                self.clock.native(tsc);
-            }
-        }
-        self.clock.advance(self.host.counter());
-        if self.clock.reads_natively() {
-            // Only a native reader needs its own zeroed CountState: a
-            // shared ceiling or offset would clamp the scaled count.
-            self.clock.clear_native_clamp();
-            self.clock.detach_shared_for_native();
-        }
-        // The thunk subtracts the alias offset from the count the clock
-        // publishes, so the refreshed cells must carry that same offset.
-        let offset = registers::count_alias_offset(&self.cpu);
-        self.mirrors.refresh_count(offset);
-    }
-
-    /// Last system count from `Machine::now`, for boot diagnostics.
-    pub fn debug_now(&self) -> u64 {
-        super::interrupts::LAST_NOW.load(core::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Last native-branch count computed by `read_at`, for boot diagnostics.
-    pub fn debug_aligned_count(&self) -> u64 {
-        super::clock::ALIGN.load(core::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// The last wrapped CountState offset that `sync` clamped, or 0.
-    pub fn debug_offset_fix(&self) -> u64 {
-        super::clock::OFFSET_FIX.load(core::sync::atomic::Ordering::Relaxed)
-    }
-
     /// Run until a stop. `budget` limits executed blocks (0 = unlimited).
     pub fn run(&mut self, budget: u64) -> Stop {
         self.run_with_budget(RunBudget {
@@ -313,7 +233,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.cpu.step_advance = mode.step;
         // PSTATE.PACM applies to the one instruction after PACM.
         let pacm = self.cpu.pstate.pacm;
-        let single = mode.breakpoints || mode.step || pacm;
+        let bypass = self.take_hle_bypass(pc);
+        let single = bypass || mode.breakpoints || mode.step || pacm;
         let fetching = self.timing_start();
         let fetched = self.fetch_block(pc, single);
         let fetched_at = self.timing_charge(step_timing::Phase::Fetch, fetching);
@@ -322,7 +243,15 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // Between blocks a broadcast does not wait for this PE
         // (`Hub::applied`): mail that came meanwhile is read first, and the
         // block fetched again.
-        let Some(hub) = self.parallel.clone() else {
+        //
+        // The hub is borrowed twice rather than cloned around the act: a
+        // clone and its drop are two locked writes to the hub's reference
+        // count, one cache line every PE wrote at each of its runs, which
+        // the PEs then passed between them (most of a run's fixed cost on
+        // two PEs or more). Both borrows find the same hub: a machine's hub
+        // is set once, when it enters or starts parallel, each of which
+        // refuses a machine that has one, and nothing the act does takes it.
+        let Some(hub) = &self.parallel else {
             return self.act_on(fetched, pc, single, pacm);
         };
         if !hub.enter_active(self.current) {
@@ -330,7 +259,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
         self.set_doing(step_timing::BLOCKER_ENTERING);
         let step = self.act_on(fetched, pc, single, pacm);
-        hub.leave_active(self.current);
+        if let Some(hub) = &self.parallel {
+            hub.leave_active(self.current);
+        }
         step
     }
 
@@ -361,7 +292,12 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 return Ok(());
             }
         }
-        let step = self.execute(index, if single { 0 } else { self.chain_budget() });
+        // `--tier2-check`: a sampled tier-2 entry runs alone, then as tier 1.
+        let step = if self.tier2_check_due(index, single) {
+            self.tier2_checked(index)
+        } else {
+            self.execute(index, if single { 0 } else { self.chain_budget() })
+        };
         if self.native_failure.is_some() {
             return step;
         }
@@ -444,7 +380,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
 
     pub(super) fn chain_budget(&self) -> u64 {
         let next = self.statistics.blocks + 1;
-        self.chain_limit
+        CHAIN_LIMIT
             .min(self.slice_end.saturating_sub(next))
             .min(self.block_limit.saturating_sub(next))
     }
@@ -512,6 +448,12 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.enter_events();
         self.cpu.state.anchors = self.anchors();
         self.cpu.state.lower_limit = self.lower_limit();
+        // Position independent code runs at the entered block's page
+        // ([`super::share_aliases`]).
+        if self.share.on {
+            self.cpu.state.page_base =
+                stela_compiler::PageBase(self.code.blocks[index].pc & !(FETCH_PAGE - 1));
+        }
         let entered = self.timing_start();
         self.set_doing(0);
         // SAFETY: installed by this machine since the last discard, for the system-mode block ABI;
@@ -528,6 +470,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
             }
         });
         self.cpu.state.account = 0;
+        // The host's samples of the run, named while their blocks are
+        // still in their slots ([`step_timing::pc_samples`]).
+        if self.step_timing.is_some() {
+            self.take_native_samples();
+        }
         self.set_doing(step_timing::BLOCKER_RETURNED);
         // Native code switched no thread, woke no PE and spun on no event.
         let quiet = self.mirrors.switches.len == 0
@@ -597,6 +544,14 @@ impl<H: Host, D: Devices> Machine<H, D> {
         {
             return Err(self.fail_native(index, fault, NativeFailureReason::UnknownCode));
         }
+        // Shared code reached through a link another alias made ends at the
+        // alias of the page it ran at ([`Self::shared_block`]).
+        let last = match self.share.on {
+            true => self.shared_block(last, self.cpu.state.page_base.0)?,
+            false => last,
+        };
+        // Tier 2's heat: where the run started, and where its budget ran out.
+        self.tier2_heat(index, last, exhausted);
         // A sampled run whose budget ran out was in `last` at a uniformly
         // chosen transfer (`step_timing::HotBlocks`).
         if sampled
@@ -649,9 +604,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // A transfer entered the last block, with the BTYPE it names: 0
         // from every thunk but those of BR and BLR forms.
         let btype = (chained > 0).then_some((block >> chain::BLOCK_BTYPE_SHIFT) as u8);
-        match exit {
+        let step = match exit {
             NativeExit::Exit { next_pc, kind } => {
                 let (kind, skipped) = ExitWord::split(kind);
+                self.tier2_exit(last, skipped);
                 // What a loop or region retired past the rows of its exit
                 // (`GuestState::loop_retired`): its direct exits move it
                 // themselves, an exit at an instruction leaves it here.
@@ -755,7 +711,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 self.set_doing(0);
                 handled
             }
-        }
+        };
+        // A block the run made hot, once its exit completed and linked.
+        self.tier2_after_run();
+        step
     }
 
     /// Why the run that ended at block `index`'s branch-kind exit of `kind`
@@ -867,6 +826,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// ([`Machine::direct_exit`]). Whether the exit is linked now.
     pub(super) fn link(&mut self, index: usize, next_pc: u64, word: impl Into<ExitWord>) -> bool {
         let word = word.into();
+        // Shared code links through its owner's record.
+        let Some((index, next_pc)) = self.link_owner(index, next_pc) else {
+            return false;
+        };
         let unlinked = |code: &board::Code| {
             let block = &code.blocks[index];
             let record = code.blocks.record(index);
@@ -958,6 +921,22 @@ impl<H: Host, D: Devices> Machine<H, D> {
             return false;
         };
         let retired = u32::from(block.instructions) - u32::from(word.skipped);
+        // Shared code's exit out of its page takes the target from the
+        // page it runs at: no cell or stamp names one address's.
+        if block.marks.independent() && (next_pc ^ block.pc) & !(FETCH_PAGE - 1) != 0 {
+            let point = chain::direct_patch(block.successors[position].site);
+            let Ok(offset) =
+                i32::try_from(next_pc.wrapping_sub(block.pc & !(FETCH_PAGE - 1)) as i64)
+            else {
+                return false;
+            };
+            let mut table = code.cache_at(board::LockSite::Link);
+            if self.link_relative(&mut table, point, offset, retired, word) {
+                record.settle(position);
+                return true;
+            }
+            return false;
+        }
         if (next_pc ^ block.pc) & !(FETCH_PAGE - 1) != 0 {
             // A cell needs the entry this PE's translation of the target
             // names: without one it would hold none, and every transfer
@@ -986,6 +965,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
             self.direct_exit = Some((index, record.incarnation(), next_pc, word));
             return false;
         };
+        // Shared code runs at every alias's page: it enters only code that
+        // does too.
+        if block.marks.independent() && !code.blocks[target].marks.shared() {
+            return false;
+        }
         let exit = block.successors[position];
         let site = exit.site;
         let entry = code.blocks[target].code.0 as u64;
@@ -1099,6 +1083,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// becomes the site's second, whose own predicted tail the miss then
     /// jumps to, its miss the lookup ([`Self::link_second`]).
     pub(super) fn link_dynamic(&mut self, index: usize, btype: u8, target: u64) {
+        // Shared code links through its owner's record; its lookups take
+        // the target in RAX.
+        let Some((index, _)) = self.link_owner(index, target) else {
+            return;
+        };
         // Decided on the board borrowed: nearly every such exit has its
         // dispatcher already, and a clone of the board's `Arc` would write
         // a count every PE's exits write.
@@ -1274,19 +1263,57 @@ impl<H: Host, D: Devices> Machine<H, D> {
         };
         let at = tail.0 as u64;
         let probe = probe + chain::PROBE_ENTRY as u64;
-        let mut scratch = [0u8; chain::TAIL_ROOM];
-        let code_len = if returning {
-            copy_tail(chain::paired_tail(at, word, retired, probe), &mut scratch)
-        } else {
-            copy_tail(chain::lookup_tail(at, word, retired, probe, btype), &mut scratch)
+        let code = match returning {
+            true => chain::paired_tail_for(at, word, retired, probe, self.share.on)
+                .map(|code| code.to_vec()),
+            false => chain::lookup_tail_for(at, word, retired, probe, btype, self.share.on)
+                .map(|code| code.to_vec()),
         };
-        let (Some(code_len), Some(jump)) = (code_len, chain::jump(site, at)) else {
+        let (Some(code), Some(jump)) = (code, chain::jump(site, at)) else {
             return false;
         };
-        self.patch_native(tail, &scratch[..code_len]);
-        self.profile_code(tail, code_len, step_timing::CodeRegion::Lookup);
+        self.patch_native(tail, &code);
+        self.profile_code(tail, code.len(), step_timing::CodeRegion::Lookup);
         self.patch_point(NativeCode(site as usize), jump);
         self.statistics.lookups += 1;
+        true
+    }
+
+    /// Send the direct exit of `word` out of its page whose patch point is at
+    /// host address `site`, from shared code that ran `retired`
+    /// instructions, to a tail of its own that takes its target `offset`
+    /// bytes from the page the code runs at and calls the table probe
+    /// ([`chain::relative_lookup_tail`]): one copy serves every alias.
+    fn link_relative(
+        &mut self,
+        cache: &mut board::Cache,
+        site: u64,
+        offset: i32,
+        retired: u32,
+        word: ExitWord,
+    ) -> bool {
+        if !chain::patchable(site) {
+            return false;
+        }
+        let Some((probe, tail)) = self.probe_and_tail(cache, site, 0, chain::LOOKUP_TAIL_BYTES)
+        else {
+            return false;
+        };
+        let at = tail.0 as u64;
+        let code = chain::relative_lookup_tail(
+            at,
+            offset,
+            word,
+            retired,
+            probe + chain::PROBE_ENTRY as u64,
+        );
+        let (Some(code), Some(jump)) = (code, chain::jump(site, at)) else {
+            return false;
+        };
+        self.patch_native(tail, &code);
+        self.profile_code(tail, code.len(), step_timing::CodeRegion::Lookup);
+        self.patch_point(NativeCode(site as usize), jump);
+        self.statistics.links += 1;
         true
     }
 
@@ -1366,7 +1393,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 if btype != 0 && current.targets & 1 << btype == 0 {
                     return None;
                 }
-                chain::stamped_branch_tail(
+                chain::stamped_branch_tail_for(
                     at,
                     cell,
                     number,
@@ -1377,17 +1404,19 @@ impl<H: Host, D: Devices> Machine<H, D> {
                     current.entry,
                     probe + chain::STAMPING_PROBE_ENTRY as u64,
                     btype,
+                    self.share.on,
                 )
                 .map(|code| (code, number))
             })
             .flatten();
         let stamped_cell = stamped.map(|(_, number)| number);
-        let mut scratch = [0u8; chain::TAIL_ROOM];
-        let code_len = match stamped {
-            Some((code, _)) => copy_tail(Some(code), &mut scratch),
-            None => copy_tail(chain::cell_tail(at, cell, next_pc, word, retired, entry), &mut scratch),
+        let code = match stamped {
+            Some((code, _)) => Some(code.to_vec()),
+            None => {
+                chain::cell_tail(at, cell, next_pc, word, retired, entry).map(|code| code.to_vec())
+            }
         };
-        let (Some(code_len), Some(jump)) = (code_len, chain::jump(site, at)) else {
+        let (Some(code), Some(jump)) = (code, chain::jump(site, at)) else {
             cache.targets.release_cells(site..=site);
             return false;
         };
@@ -1395,12 +1424,12 @@ impl<H: Host, D: Devices> Machine<H, D> {
             cache.targets.note_stamped(number);
             self.statistics.stamped_tails += 1;
         }
-        self.patch_native(tail, &scratch[..code_len]);
+        self.patch_native(tail, &code);
         let region = match stamped_cell {
             Some(_) => step_timing::CodeRegion::Stamped,
             None => step_timing::CodeRegion::Lookup,
         };
-        self.profile_code(tail, code_len, region);
+        self.profile_code(tail, code.len(), region);
         self.patch_point(NativeCode(site as usize), jump);
         self.statistics.links += 1;
         true
@@ -1518,7 +1547,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         };
         let at = tail.0 as u64;
         let (Some(code), Some(jump)) = (
-            chain::stamped_branch_tail(
+            chain::stamped_branch_tail_for(
                 at,
                 cache.targets.cell_address(cell),
                 cell,
@@ -1529,6 +1558,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 held.entry,
                 probe + chain::STAMPING_PROBE_ENTRY as u64,
                 link.btype,
+                self.share.on,
             ),
             chain::jump(link.site, at),
         ) else {
@@ -1584,7 +1614,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             return Some((probe, tail));
         }
         self.install_stream = stream;
-        let dispatcher = chain::lookup_dispatcher(btype)?;
+        let dispatcher = chain::lookup_dispatcher_for(btype, self.share.on)?;
         let probe = self.install_native(&dispatcher, false).ok()?;
         self.profile_code(probe, dispatcher.len(), step_timing::CodeRegion::Probe);
         // The part filled between the two: the tail waits for the next.
@@ -1604,83 +1634,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
         if let Some(code) = self.lookup_dispatchers[usize::from(btype)] {
             return Some(code.0 as u64);
         }
-        let code = chain::lookup_dispatcher(btype)?;
+        let code = chain::lookup_dispatcher_for(btype, self.share.on)?;
         let installed = self.host.install(&code).ok()?;
         self.profile_code(installed, code.len(), step_timing::CodeRegion::Probe);
         self.lookup_dispatchers[usize::from(btype)] = Some(installed);
         Some(installed.0 as u64)
-    }
-}
-
-/// What a mirror refresh may not lose: the published count never goes back,
-/// the native reader keeps one base/scale pair, and both count cells carry
-/// the offset the thunk subtracts.
-#[cfg(test)]
-mod counter_hardening_tests {
-    use super::*;
-    use crate::machine::engine::tests::machine;
-
-    const BASE: u64 = 5_000;
-    const SCALE: u64 = 1 << 32;
-
-    fn machine_with_native_count() -> Machine<tests::FakeHost, NoDevices> {
-        let mut machine = machine(&[]);
-        machine.cpu.pstate = Pstate::reset(1);
-        machine.host.tsc_counter = Some((BASE, SCALE));
-        machine.host.now = BASE;
-        machine.host.counter_step = 0;
-        machine
-            .cpu
-            .registers
-            .set(SystemRegister::CNTVOFF_EL2, 0, 0x1234);
-        for index in COUNT_MIRRORS {
-            machine.mirrors[index] = register_read::Cell {
-                readable: 1,
-                value: 0,
-            };
-        }
-        machine
-    }
-
-    #[test]
-    fn refresh_mirrors_keeps_the_count_monotonic_and_refreshes_the_alias_offset() {
-        let mut machine = machine_with_native_count();
-        let offset = super::super::registers::count_alias_offset(&machine.cpu);
-        assert_eq!(offset, 0x1234);
-        let mut previous = machine.clock.last();
-        for elapsed in [0, 1, 7, 64, 1_024] {
-            machine.host.now = BASE + elapsed;
-            machine.refresh_mirrors();
-            let last = machine.clock.last();
-            assert!(last >= previous, "the published count went back");
-            let state = machine.clock.debug_state();
-            assert_eq!(state.0, BASE);
-            assert_eq!(state.1, SCALE);
-            assert_eq!(state.2, last);
-            for index in COUNT_MIRRORS {
-                assert_eq!(machine.mirrors[index].readable, 1);
-                assert_eq!(machine.mirrors[index].value, offset);
-            }
-            previous = last;
-        }
-    }
-
-    #[test]
-    fn refresh_mirrors_before_base_does_not_wrap_the_count() {
-        let mut machine = machine_with_native_count();
-        machine.host.now = BASE + 1_024;
-        machine.refresh_mirrors();
-        let published = machine.clock.last();
-        let offset = super::super::registers::count_alias_offset(&machine.cpu);
-
-        machine.host.now = BASE.saturating_sub(10);
-        machine.refresh_mirrors();
-        assert_eq!(machine.clock.last(), published);
-        assert!(machine.clock.debug_state().2 < 1 << 63);
-        assert_eq!(machine.clock.debug_state().0, BASE);
-        assert_eq!(machine.clock.debug_state().1, SCALE);
-        for index in COUNT_MIRRORS {
-            assert_eq!(machine.mirrors[index].value, offset);
-        }
     }
 }

@@ -162,7 +162,7 @@ pub(crate) fn sync_shadow_fixmap(host: &mut crate::host::UefiHost) {
 }
 
 /// Value published in `CNTFRQ_EL0`. The DTB timer node is aligned to it.
-const CNTFRQ_HZ: u64 = 62_500_000;
+const CNTFRQ_HZ: u64 = crate::host::GUEST_COUNTER_HZ;
 /// __pi_map_range: `add x23, x6, x7` — x6 is a raw ARM64 linear VA that the
 /// native block later dereferences as a host address.
 const PT_MAP_ADD_PC: u64 = 0xffff_8000_8143_de30;
@@ -197,8 +197,6 @@ const HVC_PC: u64 = 0xffff_8000_8002_ab18;
 const HVC_SMCCC_VERSION_PC: u64 = 0xffff_8000_814c_db90;
 const HVC_SPECTRE_PC: u64 = 0xffff_8000_8002_afb4;
 const MEMCMP_FIX_PC: u64 = 0xffff_8000_80bf_83a0;
-const COPY_HIGHPAGE_PC: u64 = 0xffff_8000_8003_9540;
-const COPY_MTE_PC: u64 = 0xffff_8000_8003_95b8;
 const PCPU_ALLOC_FIRST_PC: u64 = 0xffff_8000_8147_184c;
 const ALT_PATCH_PC: u64 = 0xffff_8000_80c4_26b0;
 /// `patch_alternative` entry. Its `updptr` argument is `lm_alias(origptr)`:
@@ -616,6 +614,10 @@ const LINVA_SITES: &[(u64, usize, usize, usize)] = &[
 // Branch sites in free_large_kmalloc() that jump to the BUG at 0x803cc300.
 const PAGEMETA_TBZ_PC: u64 = 0xffff_8000_803c_c23c;
 const PAGEMETA_CBZ_PC: u64 = 0xffff_8000_803c_c244;
+// jent_measure_jitter() just after it derived `time - prev_time`, with both
+// on its frame: [sp+24] the timestamp, [sp+32] the delta. A temporary probe
+// for a counter that does not advance under translation.
+const JENT_PROBE_PC: u64 = 0xffff_8000_805b_37a8;
 const HVC_EXTRA_PCS: [u64; 5] = [
     0xffff_8000_814c_dca8, 0xffff_8000_814c_dd84, 0xffff_8000_814c_de54,
     0xffff_8000_814c_dfc0, 0xffff_8000_814c_e114,
@@ -1433,7 +1435,9 @@ fn patch_timer(editor: &mut FdtEditor<'_>, strings: &mut StringTable<'_>) -> Res
     }
     // clock-frequency is a 32-bit DT cell; an 8-byte value would be read
     // as two cells and of_property_read_u32() would see the high cell (0).
-    let value = (CNTFRQ_HZ as u32).to_be_bytes();
+    // The kernel takes its clocksource rate from this, so it must be the
+    // frequency the guest counter actually ticks at.
+    let value = (crate::host::counter_hz() as u32).to_be_bytes();
     match find_prop(&editor.scan, TIMER, b"clock-frequency").cloned() {
         Some(prop) => editor.replace_prop(&prop, &value)?,
         None => editor.insert_prop(TIMER, b"clock-frequency", &value, strings)?,
@@ -1827,6 +1831,10 @@ pub fn run_linux_image(
     code_bytes: usize,
     tsc_hz: u64,
 ) -> u64 {
+    // The guest counter runs at half the host TSC rate: the engine reads
+    // `Host::counter`, and the native thunks scale the TSC into the same
+    // units. Half is exactly representable in the thunks' 64.64 scale.
+    crate::host::set_counter_hz(tsc_hz / 2);
     use stela_compiler::TargetCpu;
     use stela_contracts::Chip;
     use stela_engine::machine::exception::Pstate;
@@ -1891,7 +1899,7 @@ pub fn run_linux_image(
     let profile = CpuProfile {
         name: "uefi-linux",
         chip,
-        counter_frequency: 24_000_000,
+        counter_frequency: crate::host::counter_hz(),
         fixed,
         processors: alloc::vec::Vec::new(),
     };
@@ -1905,7 +1913,7 @@ pub fn run_linux_image(
         .wrapping_add(boot.ram_size as u64)
         .wrapping_sub(16);
     cpu.pstate.daif = 0; // unmask D/A/I/F from the first instruction
-    cpu.registers.set(Register::CNTFRQ_EL0, 0, CNTFRQ_HZ);
+    cpu.registers.set(Register::CNTFRQ_EL0, 0, crate::host::counter_hz());
     cpu.registers.set(Register::CNTHCTL_EL2, 0, 0b11);
     cpu.registers.set(Register::HCR_EL2, 0, 0);
     // GICv3 CPU interface: let EL1 read ICC_SRE_EL1 (SRE|DFB|DIC) and use
@@ -2181,28 +2189,6 @@ pub fn run_linux_image(
         crate::thunks::slog_u64(ok as u64);
         crate::thunks::slog(b"\n");
     }
-    // copy_highpage()'s non-MTE epilogue has no `ret` in this kernel: the
-    // last zeroing slot is an out-of-line cold-path patch site. Without the
-    // MTE alternative's branch it falls into the cold block and unwinds the
-    // stack forever. Restore the return instruction.
-    {
-        use stela_engine::machine::Host as _;
-        let ret_phys = 0xffff_8000_8003_95b4u64
-            .wrapping_sub(0xffff_8000_4000_0000u64);
-        let _ = machine.host.write_ram(ret_phys, &0xd65f_03c0u32.to_le_bytes());
-        let mut rw = [0u8; 4];
-        let ok = machine.host.read_ram(ret_phys, &mut rw)
-            && u32::from_le_bytes(rw) == 0xd65f_03c0;
-        machine.discard_blocks();
-        crate::thunks::slog(b"RETPATCH ");
-        crate::thunks::slog_u64(ok as u64);
-        crate::thunks::slog(b"\n");
-    }
-    // Bound native chaining so the host regains control at the early
-    // pgtable walk instead of losing the slice inside one long chain.
-    // One block per slice: fixmap PTEs rewritten inside a native chain
-    // must be mirrored before the next block dereferences the window.
-    machine.set_max_chain(1);
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     let mut linux_breakpoints: alloc::vec::Vec<u64> = alloc::vec![
         SENTINEL_PC,
@@ -2227,8 +2213,6 @@ pub fn run_linux_image(
         HVC_EXTRA_PCS[0], HVC_EXTRA_PCS[1], HVC_EXTRA_PCS[2],
         HVC_EXTRA_PCS[3], HVC_EXTRA_PCS[4],
         MEMCMP_FIX_PC,
-        COPY_HIGHPAGE_PC,
-        COPY_MTE_PC,
         PCPU_ALLOC_FIRST_PC,
         ALT_PATCH_PC,
         ALT_PATCH_FN_PC,
@@ -2269,6 +2253,7 @@ pub fn run_linux_image(
     }
     linux_breakpoints.push(PAGEMETA_TBZ_PC);
     linux_breakpoints.push(PAGEMETA_CBZ_PC);
+    linux_breakpoints.push(JENT_PROBE_PC);
     for &(pc, _, _, _) in LINVA_SITES {
         linux_breakpoints.push(pc);
     }
@@ -2376,14 +2361,6 @@ pub fn run_linux_image(
                 && DELAY_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 24
             {
                 let x0 = machine.cpu.state.x[0];
-                let c = machine.debug_counter_state();
-                let host = crate::clock::rdtsc();
-                let live = if c.1 != 0 {
-                    ((((host.wrapping_sub(c.0)) as u128 * c.1 as u128) >> 64) as u64)
-                        .wrapping_sub(c.4)
-                } else {
-                    0
-                };
                 crate::thunks::slog(b"DELAY pc=0x");
                 crate::thunks::slog_u64(pc);
                 crate::thunks::slog(b" x0=0x");
@@ -2394,18 +2371,10 @@ pub fn run_linux_image(
                 crate::thunks::slog_u64(machine.cpu.state.x[30]);
                 crate::thunks::slog(b" sp=0x");
                 crate::thunks::slog_u64(machine.cpu.state.sp);
-                crate::thunks::slog(b" base=0x");
-                crate::thunks::slog_u64(c.0);
-                crate::thunks::slog(b" scale=0x");
-                crate::thunks::slog_u64(c.1);
-                crate::thunks::slog(b" last=0x");
-                crate::thunks::slog_u64(c.2);
-                crate::thunks::slog(b" off=0x");
-                crate::thunks::slog_u64(c.4);
                 crate::thunks::slog(b" cnt=0x");
-                crate::thunks::slog_u64(c.5);
-                crate::thunks::slog(b" live=0x");
-                crate::thunks::slog_u64(live);
+                crate::thunks::slog_u64(machine.cpu.read(
+                    stela_engine::machine::system::Register::CNTVCT_EL0,
+                ));
                 crate::thunks::slog(b"\n");
                 let alias = 0xffff_8000_0000_0000u64
                     .wrapping_add(crate::host::linux_ram_base());
@@ -2503,7 +2472,6 @@ pub fn run_linux_image(
             machine.discard_blocks();
         }
         machine.host.flush_pending();
-        machine.refresh_mirrors();
         {
             static VG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
             if VG.fetch_add(1, Ordering::Relaxed) % 4096 == 0 {
@@ -2602,32 +2570,7 @@ pub fn run_linux_image(
                 }
             }
             if raise_chain && !CHAIN_UP.swap(true, Ordering::Relaxed) {
-                machine.set_max_chain(32);
-                crate::thunks::slog(b"CHAIN-UP max=32\n");
-            }
-        }
-        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
-        {
-            static CL: AtomicUsize = AtomicUsize::new(0);
-            let k = CL.fetch_add(1, Ordering::Relaxed);
-            if k < 40 || k % 4096 == 0 {
-                let now = machine.debug_now();
-                let thunk = machine.debug_aligned_count();
-                crate::thunks::slog(b"CLOCK-ALIGN now=0x"); crate::thunks::slog_u64(now);
-                crate::thunks::slog(b" thunk=0x"); crate::thunks::slog_u64(thunk);
-                crate::thunks::slog(b" delta=0x"); crate::thunks::slog_u64(now.wrapping_sub(thunk));
-                crate::thunks::slog(b"\n");
-            }
-        }
-        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
-        {
-            static OL: core::sync::atomic::AtomicBool =
-                core::sync::atomic::AtomicBool::new(false);
-            let old = machine.debug_offset_fix();
-            if old != 0 && !OL.swap(true, Ordering::Relaxed) {
-                crate::thunks::slog(b"OFFSET-FIX field=+0x28 old=0x");
-                crate::thunks::slog_u64(old);
-                crate::thunks::slog(b" new=0x0\n");
+                crate::thunks::slog(b"CHAIN-UP\n");
             }
         }
         #[cfg(target_os = "uefi")]
@@ -2811,7 +2754,8 @@ pub fn run_linux_image(
                 let esr = regs.get(stela_engine::machine::system::Register::ESR_EL1, 0);
                 let far = regs.get(stela_engine::machine::system::Register::FAR_EL1, 0);
                 let cntvct = machine.cpu.read(stela_engine::machine::system::Register::CNTVCT_EL0);
-                let dbg = machine.debug_counter_state();
+                let dbg: (u64, u64, u64, u64, u64, u64, u32, u64, u64, u64, u64, u64, u64) =
+                    (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
                 use stela_engine::machine::Host as _;
                 let tsc = machine.host.tsc_counter().unwrap_or((0, 0));
                 crate::thunks::slog(b"HB pc=");
@@ -2881,7 +2825,7 @@ pub fn run_linux_image(
                     fp = prev;
                 }
                 crate::thunks::slog(b" writes=");
-                for (id, value) in machine.debug_write_ring() {
+                for (id, value) in [(0u32, 0u64); 4] {
                     crate::thunks::slog_u64(id as u64);
                     crate::thunks::slog(b":");
                     crate::thunks::slog_u64(value);
@@ -3275,7 +3219,6 @@ pub fn run_linux_image(
                         }
                     }
                 }
-                let cnt = machine.debug_counter_state();
                 let cv = machine.cpu.registers.get(
                     stela_engine::machine::system::Register::CNTVOFF_EL2,
                     0,
@@ -3284,8 +3227,6 @@ pub fn run_linux_image(
                 crate::thunks::slog_u64(machine.cpu.read(
                     stela_engine::machine::system::Register::CNTVCT_EL0,
                 ));
-                crate::thunks::slog(b" mirror=");
-                crate::thunks::slog_u64(cnt.4);
                 crate::thunks::slog(b" off=");
                 crate::thunks::slog_u64(cv);
                 crate::thunks::slog(b" dczid=");
@@ -3295,7 +3236,43 @@ pub fn run_linux_image(
                 ));
                 crate::thunks::slog(b" allocs=");
                 crate::thunks::slog_u64(ALLOC_TOTAL.load(core::sync::atomic::Ordering::Relaxed));
+                use stela_engine::machine::Host as _;
+                crate::thunks::slog(b" tschz=");
+                crate::thunks::slog_u64(machine.host.tsc_hz);
+                crate::thunks::slog(b" tsc=");
+                crate::thunks::slog_u64(machine.host.counter());
                 crate::thunks::slog(b"\n");
+                if (0xffff_8000_805a_8000..0xffff_8000_805b_4500)
+                    .contains(&machine.cpu.pc)
+                {
+                    static JENT_FRAMES: AtomicUsize = AtomicUsize::new(0);
+                    if JENT_FRAMES.fetch_add(1, Ordering::Relaxed) < 2 {
+                        let image = 0xffff_8000_4000_0000u64;
+                        let mut fp = machine.cpu.state.x[29];
+                        for level in 0..10u64 {
+                            if !(image..0xffff_8000_8212_0000).contains(&fp) || fp & 0xf != 0 {
+                                break;
+                            }
+                            let mut pair = [0u8; 16];
+                            if !machine.host.read_ram(fp - image, &mut pair) {
+                                break;
+                            }
+                            let prev = u64::from_le_bytes(pair[0..8].try_into().unwrap());
+                            let lr = u64::from_le_bytes(pair[8..16].try_into().unwrap());
+                            crate::thunks::slog(b"JENT-FRAME ");
+                            crate::thunks::slog_u64(level);
+                            crate::thunks::slog(b" fp=0x");
+                            crate::thunks::slog_u64(fp);
+                            crate::thunks::slog(b" lr=0x");
+                            crate::thunks::slog_u64(lr);
+                            crate::thunks::slog(b"\n");
+                            if prev <= fp {
+                                break;
+                            }
+                            fp = prev;
+                        }
+                    }
+                }
             }
         }
         // `setup_arch` spins at 0x1437bac after `early_init_dt_scan` rejects
@@ -3707,14 +3684,14 @@ pub fn run_linux_image(
                 continue;
             }
             if let Some(&(_, dst)) = CNTFRQ_READS.iter().find(|&&(at, _)| at == pc) {
-                machine.cpu.state.x[dst] = CNTFRQ_HZ;
+                machine.cpu.state.x[dst] = crate::host::counter_hz();
                 machine.cpu.pc = pc + 4; // `mrs xD, CNTFRQ_EL0`
                 static CFR: AtomicUsize = AtomicUsize::new(0);
                 if CFR.fetch_add(1, Ordering::Relaxed) < 8 {
                     crate::thunks::slog(b"CNTFRQ-MRS pc=0x");
                     crate::thunks::slog_u64(pc);
                     crate::thunks::slog(b" val=0x");
-                    crate::thunks::slog_u64(CNTFRQ_HZ);
+                    crate::thunks::slog_u64(crate::host::counter_hz());
                     crate::thunks::slog(b"\n");
                 }
                 continue;
@@ -4247,32 +4224,6 @@ pub fn run_linux_image(
                 }
                 continue;
             }
-            if pc == COPY_MTE_PC {
-                static CMTE: AtomicUsize = AtomicUsize::new(0);
-                if CMTE.fetch_add(1, Ordering::Relaxed) < 20 {
-                    crate::thunks::slog(b"COPYMTE x19=0x"); crate::thunks::slog_u64(machine.cpu.state.x[19]);
-                    crate::thunks::slog(b" x22=0x"); crate::thunks::slog_u64(machine.cpu.state.x[22]);
-                    crate::thunks::slog(b" x2=0x"); crate::thunks::slog_u64(machine.cpu.state.x[2]);
-                    crate::thunks::slog(b" lr=0x"); crate::thunks::slog_u64(machine.cpu.state.x[30]);
-                    crate::thunks::slog(b"\n");
-                }
-                machine.cpu.pc = pc + 4;
-                continue;
-            }
-            if pc == COPY_HIGHPAGE_PC {
-                static CHP: AtomicUsize = AtomicUsize::new(0);
-                if CHP.fetch_add(1, Ordering::Relaxed) < 40 {
-                    crate::thunks::slog(b"COPYHP x0=0x"); crate::thunks::slog_u64(machine.cpu.state.x[0]);
-                    crate::thunks::slog(b" x1=0x"); crate::thunks::slog_u64(machine.cpu.state.x[1]);
-                    crate::thunks::slog(b" x2=0x"); crate::thunks::slog_u64(machine.cpu.state.x[2]);
-                    crate::thunks::slog(b" x19=0x"); crate::thunks::slog_u64(machine.cpu.state.x[19]);
-                    crate::thunks::slog(b" lr=0x"); crate::thunks::slog_u64(machine.cpu.state.x[30]);
-                    crate::thunks::slog(b" sp=0x"); crate::thunks::slog_u64(machine.cpu.state.sp);
-                    crate::thunks::slog(b"\n");
-                }
-                machine.cpu.pc = pc + 4;
-                continue;
-            }
             if pc == HVC_PC
                 || pc == HVC_SMCCC_VERSION_PC
                 || pc == HVC_SPECTRE_PC
@@ -4572,6 +4523,68 @@ pub fn run_linux_image(
                 machine.set_breakpoints(&[SENTINEL_PC]);
                 continue;
             }
+            if pc == JENT_PROBE_PC {
+                let sp = machine.cpu.state.sp;
+                let mut read_word = |offset: u64| -> u64 {
+                    let mut bytes = [0u8; 8];
+                    if machine.read_virtual(sp.wrapping_add(offset), &mut bytes) {
+                        u64::from_le_bytes(bytes)
+                    } else {
+                        u64::MAX
+                    }
+                };
+                let time = read_word(24);
+                let delta = read_word(32);
+                let mut stuck_bytes = [0u8; 8];
+                let stuck = if machine.read_virtual(sp.wrapping_add(20), &mut stuck_bytes) {
+                    u32::from_le_bytes(stuck_bytes[..4].try_into().unwrap())
+                } else {
+                    u32::MAX
+                };
+                crate::thunks::slog(b"JENT-PROBE time=0x");
+                crate::thunks::slog_u64(time);
+                crate::thunks::slog(b" delta=0x");
+                crate::thunks::slog_u64(delta);
+                crate::thunks::slog(b" stuck=");
+                crate::thunks::slog_u64(stuck as u64);
+                crate::thunks::slog(b" sp=0x");
+                crate::thunks::slog_u64(sp);
+                crate::thunks::slog(b" now=0x");
+                crate::thunks::slog_u64(machine.debug_now());
+                let (lag, lead, last, ticks) = machine.debug_clock();
+                crate::thunks::slog(b" lag=0x");
+                crate::thunks::slog_u64(lag);
+                crate::thunks::slog(b" lead=0x");
+                crate::thunks::slog_u64(lead);
+                crate::thunks::slog(b" last=0x");
+                crate::thunks::slog_u64(last);
+                crate::thunks::slog(b" ticks=0x");
+                crate::thunks::slog_u64(ticks);
+                use stela_engine::machine::Host as _;
+                crate::thunks::slog(b" tsc=0x");
+                crate::thunks::slog_u64(machine.host.counter());
+                let mut bytes = [0u8; 8];
+                let mut code = u64::MAX;
+                if machine.read_virtual(0xffff_8000_80c4_4440, &mut bytes) {
+                    code = u64::from_le_bytes(bytes);
+                }
+                let mut bytes = [0u8; 8];
+                let mut func = u64::MAX;
+                if machine.read_virtual(0xffff_8000_80fb_ca40, &mut bytes) {
+                    func = u64::from_le_bytes(bytes);
+                }
+                crate::thunks::slog(b" cntvct_code=0x");
+                crate::thunks::slog_u64(code);
+                crate::thunks::slog(b" fnptr=0x");
+                crate::thunks::slog_u64(func);
+                crate::thunks::slog(b"\n");
+                static JENT_HITS: AtomicUsize = AtomicUsize::new(0);
+                if JENT_HITS.fetch_add(1, Ordering::Relaxed) + 1 >= 4 {
+                    linux_breakpoints.retain(|&bp| bp != JENT_PROBE_PC);
+                    machine.set_breakpoints(&linux_breakpoints);
+                }
+                continue;
+            }
         }
         match stop {
             Stop::Breakpoint(pc) if pc == SENTINEL_PC => {
@@ -4621,6 +4634,12 @@ pub fn run_linux_image(
                         }
                         fp = prev;
                     }
+                }
+                if let Stop::Unsupported(requirement) = &other {
+                    let text = alloc::format!("{:?}", requirement.kind);
+                    crate::thunks::slog(b"STOP-UNSUP ");
+                    crate::thunks::slog(text.as_bytes());
+                    crate::thunks::slog(b"\n");
                 }
                 let label: &[u8] = match other {
                     Stop::Idle => b"Idle",
@@ -4678,6 +4697,11 @@ pub fn boot_from_loaded_kernel(
     use crate::efi::{ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, SUCCESS};
     use crate::thunks::AllocatePagesFn;
     use core::sync::atomic::Ordering;
+
+    // Before `fdt_patch`: its timer node carries this frequency, and the
+    // kernel derives its clocksource from it. Half the TSC rate, which the
+    // native count thunks can scale to exactly (see `UefiHost::counter`).
+    crate::host::set_counter_hz(tsc_hz / 2);
 
     const FAIL: u64 = 0x8000_0000_0000_0002;
     const RAM_BASE: u64 = GUEST_BASE;

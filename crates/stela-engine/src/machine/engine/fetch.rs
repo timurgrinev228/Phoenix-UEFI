@@ -156,31 +156,45 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.next()
     }
 
-    /// The number of the context a fetch in `half` runs in now: the EL with
-    /// the guarded level, the variant and the half's translation inputs
-    /// ([`contexts::Key`]). ITLB entries name it.
+    /// [`Self::numbered_context`] of `variant`, numbered here.
+    #[cfg(test)]
     pub(super) fn context(&mut self, el: u8, variant: Variant, half: usize) -> u64 {
+        let id = self.variant_id(variant);
+        self.numbered_context(el, variant, id, half)
+    }
+
+    /// The number of the context a fetch in `half` runs in now: the EL with
+    /// the guarded level, the variant (`variant`, numbered `id`) and the
+    /// half's translation inputs ([`contexts::Key`]). ITLB entries name it.
+    /// The recent contexts compare variants by their numbers.
+    fn numbered_context(&mut self, el: u8, variant: Variant, id: VariantId, half: usize) -> u64 {
         let epoch = self.fetch_epoch(half);
         if let Some(recent) = self.recent[half]
             .iter()
             .flatten()
-            .find(|recent| (recent.el, recent.variant, recent.epoch) == (el, variant, epoch))
+            .find(|recent| recent.el == el && recent.variant == id && recent.epoch == epoch)
         {
             return recent.number;
         }
         let (controls, hcr) = self.half_inputs(half, el);
         let frame = self.context_frame(controls, hcr);
         let key = context_key(&controls, frame, el, variant);
+        // A context kept across a TLBI of everything is verified before its
+        // number is given to anything (`tlbi_keep.rs`); one that cannot be
+        // goes, and the key's context is made anew.
         let number = match self.spaces[half].find(&key) {
             Some(number) => number,
-            None => self.make_context(half, key, &controls),
+            None => match self.spaces[half].kept(&key) {
+                Some(kept) if self.verify_kept(half, el, variant, kept) => kept,
+                _ => self.make_context(half, key, id, &controls),
+            },
         };
         self.salt_clock += 1;
         self.salt_uses[(number % chain::LOOKUP_SALTS as u64) as usize] = self.salt_clock;
         self.recent[half].rotate_right(1);
         self.recent[half][0] = Some(Recent {
             el,
-            variant,
+            variant: id,
             // A frame's table may have filled and forgotten every context.
             epoch: self.fetch_epoch(half),
             number,
@@ -189,8 +203,14 @@ impl<H: Host, D: Devices> Machine<H, D> {
     }
 
     /// A new context of `half` for `key`, whose inputs are `controls`.
-    fn make_context(&mut self, half: usize, key: contexts::Key, controls: &mmu::Controls) -> u64 {
-        let salt = self.context_salt(half, key.variant, key.ttbr0);
+    fn make_context(
+        &mut self,
+        half: usize,
+        key: contexts::Key,
+        id: VariantId,
+        controls: &mmu::Controls,
+    ) -> u64 {
+        let salt = self.context_salt(half, id, key.ttbr0);
         let made = self.next_context;
         self.next_context += 1;
         let (number, evicted) =
@@ -234,8 +254,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// took it since, so that its ITLB entries take the places of a
     /// forgotten context's; else the least recently used, so that the
     /// address spaces that ran last keep slots apart.
-    fn context_salt(&mut self, half: usize, variant: Variant, table: u64) -> u64 {
-        let id = u64::from(self.variant_id(variant).0);
+    fn context_salt(&mut self, half: usize, variant: VariantId, table: u64) -> u64 {
+        let id = u64::from(variant.0);
         let owner = table ^ (half as u64) ^ id << 6;
         let salt = self.salt_owners.iter().position(|known| *known == owner);
         salt.unwrap_or_else(|| {
@@ -272,9 +292,20 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// generation, so that neither names a context the other's frame
     /// forgot.
     pub(super) fn contexts(&mut self, el: u8, variant: Variant) -> [u64; 2] {
+        let id = self.variant_id(variant);
+        self.numbered_contexts(el, variant, id)
+    }
+
+    /// [`Self::contexts`] of `variant`, numbered `id`.
+    pub(super) fn numbered_contexts(
+        &mut self,
+        el: u8,
+        variant: Variant,
+        id: VariantId,
+    ) -> [u64; 2] {
         loop {
             let generation = self.translation_generation;
-            let contexts = [0, 1].map(|half| self.context(el, variant, half));
+            let contexts = [0, 1].map(|half| self.numbered_context(el, variant, id, half));
             if self.translation_generation == generation {
                 return contexts;
             }
@@ -386,8 +417,24 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
         let requester = self.cpu.requester();
         let controls = self.cpu.controls(self.cpu.regime());
-        let mut tables = RamTables(&mut self.host);
-        match mmu::translate(&controls, pc, Access::Execute, requester, &mut tables) {
+        // With `--tlbi-keep on` the walk's reads are kept with its cache
+        // entry, for the ITLB entries it fills (`tlbi_keep.rs`).
+        let mut reads = None;
+        let outcome = if self.tlbi_keep.on {
+            let mut tables = tlbi_keep::RecordingTables::new(&mut self.host);
+            let outcome = mmu::translate(&controls, pc, Access::Execute, requester, &mut tables);
+            reads = Some(tables.reads);
+            outcome
+        } else {
+            mmu::translate(
+                &controls,
+                pc,
+                Access::Execute,
+                requester,
+                &mut RamTables(&mut self.host),
+            )
+        };
+        match outcome {
             Translated::Mapped(_) if !self.host.fetch_permitted(pc) => {
                 let fault =
                     mmu::Fault::stage1(mmu::FaultKind::Permission, HOST_REFUSED_FETCH_LEVEL);
@@ -407,7 +454,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 }
                 self.fetched_through(half, pc, translation.size, translation.global);
                 let physical = translation.physical & !(FETCH_PAGE - 1);
-                self.fetch[slot] = Some(FetchEntry {
+                let entry = FetchEntry {
                     page,
                     physical,
                     guarded: translation.guarded,
@@ -415,7 +462,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
                     size: translation.size,
                     el,
                     epoch: self.fetch_epoch(half),
-                });
+                };
+                self.fetch[slot] = Some(entry);
+                if let Some(reads) = reads {
+                    self.note_fetch_walk(slot, entry, &reads, &translation, controls.ttbr0);
+                }
                 Ok(translation.physical)
             }
             Translated::Fault(fault)
@@ -464,14 +515,38 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// ([`Self::refill_pages`]). The walker makes no descriptor updates (no
     /// FEAT_HAFDBS), so the walk has no effect on memory. A global lower
     /// page that widens what the PE may hold is left to its fetch, which
-    /// walks again.
-    pub(super) fn quiet_fetch_physical(&mut self, pc: u64) -> Option<QuietFetch> {
-        let requester = self.cpu.requester();
-        let controls = self.cpu.controls(self.cpu.regime());
-        let mut tables = RamTables(&mut self.host);
-        let Translated::Mapped(translation) =
-            mmu::translate(&controls, pc, Access::Execute, requester, &mut tables)
-        else {
+    /// walks again. `walk` is the batch's: the controls and requester the
+    /// fetch runs under, read once, and the table the batch's last walk
+    /// read, where this one starts when it holds `pc` ([`mmu::WalkMemo`]).
+    pub(super) fn quiet_fetch_physical(
+        &mut self,
+        pc: u64,
+        walk: &mut QuietWalk,
+    ) -> Option<QuietFetch> {
+        // With `--tlbi-keep on` an entry needs the walk's every read, which a
+        // walk from the memo's table leaves out: it walks in full.
+        let mut reads = None;
+        let outcome = if self.tlbi_keep.on {
+            let mut tables = tlbi_keep::RecordingTables::new(&mut self.host);
+            let outcome = mmu::translate(
+                &walk.controls,
+                pc,
+                Access::Execute,
+                walk.requester,
+                &mut tables,
+            );
+            reads = Some(tables.reads);
+            outcome
+        } else {
+            walk.memo.translate(
+                &walk.controls,
+                pc,
+                Access::Execute,
+                walk.requester,
+                &mut RamTables(&mut self.host),
+            )
+        };
+        let Translated::Mapped(translation) = outcome else {
             return None;
         };
         if !self.host.fetch_permitted(pc) {
@@ -487,6 +562,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             guarded: translation.guarded,
             global: translation.global,
             size: translation.size,
+            record: reads.and_then(|reads| reads.record(pc, &translation, walk.controls.ttbr0)),
         })
     }
 

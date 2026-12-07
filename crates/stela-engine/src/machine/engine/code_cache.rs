@@ -283,37 +283,52 @@ impl<H: Host, D: Devices> Machine<H, D> {
     }
 
     /// [`Self::forget_spaces`] for a caller that advances the generation.
-    fn forget_contexts(&mut self, halves: core::ops::RangeInclusive<usize>, cause: usize) {
+    pub(super) fn forget_contexts(
+        &mut self,
+        halves: core::ops::RangeInclusive<usize>,
+        cause: usize,
+    ) {
         // Native switches name contexts by number.
         self.mirrors.table_switch.forget();
         let upper_stays = !halves.contains(&1);
         for half in halves {
             self.refill_after(half);
             self.statistics.lookup_forgets[cause] += 1;
+            self.forget_kept_records(half);
             self.spaces[half].clear();
             self.recent[half] = [None; RECENT];
             // The upper half's live contexts may hold lower-half global
             // pages (`itlb_context`), which TLBIs by VA must still reach
             // through what the lower half's fetches recorded.
             let keep_filter = half == 0 && upper_stays && self.spaces[1].len() != 0;
-            // Bits are inserted with a fetched size and only cleared here.
-            if !keep_filter && core::mem::take(&mut self.fetched_sizes[half]) != 0 {
-                let filter = &mut self.fetched_leaves[half];
-                match &mut self.fetched_words[half] {
-                    Some(words) => {
-                        for word in words.drain(..) {
-                            filter[word as usize] = 0;
-                        }
-                    }
-                    words @ None => {
-                        filter.fill(0);
-                        *words = Some(Vec::new());
-                    }
-                }
+            if !keep_filter {
+                self.clear_fetched_leaves(half);
             }
             self.private_fetches[half] = false;
             if half == 0 {
                 self.lower_globals = NO_GLOBALS;
+            }
+        }
+    }
+
+    /// Clear `half`'s filter of the leaves its fetches translated through
+    /// ([`Self::fetched_through`]): a TLBI by VA then reaches none of its
+    /// lookup entries until a fetch, or a kept entry's verification
+    /// (`tlbi_keep.rs`), records one again.
+    pub(super) fn clear_fetched_leaves(&mut self, half: usize) {
+        // Bits are inserted with a fetched size and only cleared here.
+        if core::mem::take(&mut self.fetched_sizes[half]) != 0 {
+            let filter = &mut self.fetched_leaves[half];
+            match &mut self.fetched_words[half] {
+                Some(words) => {
+                    for word in words.drain(..) {
+                        filter[word as usize] = 0;
+                    }
+                }
+                words @ None => {
+                    filter.fill(0);
+                    *words = Some(Vec::new());
+                }
             }
         }
     }
@@ -584,7 +599,12 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 let started = self.whole_tlbi_clock();
                 let live =
                     !self.fill_log.is_empty() || self.spaces.iter().any(|spaces| spaces.len() != 0);
-                self.forget_spaces(0..=1, 1);
+                if self.tlbi_keep.on {
+                    // `--tlbi-keep on`: kept, and verified before any use.
+                    self.keep_spaces();
+                } else {
+                    self.forget_spaces(0..=1, 1);
+                }
                 if !self.applying_mail {
                     whole = Some((started, live));
                 }
@@ -605,11 +625,35 @@ impl<H: Host, D: Devices> Machine<H, D> {
         if let Some((started, live)) = whole {
             let done = self.whole_tlbi_clock();
             self.statistics.whole_tlbi_sites.add(self.cpu.pc, 1);
+            self.note_whole_tlbi_trigger();
             let times = &mut self.statistics.whole_tlbi_times;
             times[0] += u64::from(live);
             times[1] += forgot.wrapping_sub(started);
             times[2] += done.wrapping_sub(forgot);
         }
+    }
+
+    /// What came before this PE's own TLBI of everything: whether TTBR0_EL1
+    /// changed since its previous one and, under step timing, one in
+    /// [`WHOLE_TLBI_SAMPLE_EVERY`] sampled ([`WholeTlbiTrigger`]). Reads
+    /// registers only.
+    fn note_whole_tlbi_trigger(&mut self) {
+        let ttbr0 = self.cpu.read(SystemRegister::TTBR0_EL1);
+        let switched = self.whole_tlbis != 0 && ttbr0 != self.whole_tlbi_ttbr0;
+        let sample = (self.step_timing.is_some()
+            && self.whole_tlbis.is_multiple_of(WHOLE_TLBI_SAMPLE_EVERY))
+        .then(|| {
+            [
+                self.cpu.pc,
+                self.cpu.state.x[16],
+                self.cpu.state.x[30],
+                self.whole_tlbi_ttbr0,
+                ttbr0,
+            ]
+        });
+        self.statistics.whole_tlbi_trigger.note(switched, sample);
+        self.whole_tlbi_ttbr0 = ttbr0;
+        self.whole_tlbis += 1;
     }
 
     /// The counter, for the times of a TLBI of everything, while step
@@ -638,6 +682,27 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// space mapping the frame shares: a later fetch compiles the page
     /// again. Their code stays installed until its part is reclaimed.
     pub(super) fn invalidate_code_page(&mut self, physical: u64) {
+        self.invalidate_single_code_page(physical);
+        // An HLE composite installed inside a 16 KiB guest leaf may cross one
+        // 4 KiB fetch boundary; retire any HLE block on the preceding 4 KiB
+        // subpage of the same 16 KiB granule.
+        if self.hle_enabled() && (physical & (16 * 1024 - 1)) >= FETCH_PAGE {
+            let prev = (physical & !(FETCH_PAGE - 1)) - FETCH_PAGE;
+            let has_hle = {
+                let code = Arc::clone(&self.code);
+                let cache = code.page_at(prev, board::LockSite::Invalidate);
+                cache
+                    .index
+                    .page(prev)
+                    .any(|slot| code.blocks.get(slot).is_some_and(|b| b.hle.is_some()))
+            };
+            if has_hle {
+                self.invalidate_single_code_page(prev);
+            }
+        }
+    }
+
+    fn invalidate_single_code_page(&mut self, physical: u64) {
         let frame = frame_number(physical);
         let code = Arc::clone(&self.code);
         let mut cache = code.page_at(physical, board::LockSite::Invalidate);
@@ -1024,23 +1089,6 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
     }
 
-    /// Whether the ring took the block of `pc`, `physical` and `variant`
-    /// away within its tenure age ([`churn::Churn::promotes`]), as
-    /// [`Self::stream_for`] finds, without counting a promotion.
-    pub(super) fn ring_took(&mut self, pc: u64, physical: u64, variant: super::Variant) -> bool {
-        let id = self.variant_id(variant);
-        let Some(arena) = &self.code.arena else {
-            return false;
-        };
-        let ring = &arena.ring;
-        ring.young_parts != 0
-            && self.code.ghosts.promotes(
-                churn::identity(pc, physical, id.0),
-                ring.generation(),
-                ring.parts,
-            )
-    }
-
     /// The ring's current generation and parts, or zeros without a ring.
     fn ring_position(&self) -> (u32, u32) {
         self.code
@@ -1079,6 +1127,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
         let shared = cache
             .index
             .sharing(blocks, block.pc, block.physical, block.variant);
+        // Its page runs at two addresses: its compiles keep their forms
+        // ([`super::rebase`]).
+        if shared == Some(true) {
+            self.code.rebases.note_shared(block.physical);
+        }
         let identity = churn::identity(block.pc, block.physical, block.variant.0);
         let (generation, parts) = self.ring_position();
         self.code.ghosts.installed(
@@ -1129,12 +1182,8 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.take_slot()
     }
 
-    /// Take away the code of the ring's `part`, which this
-    /// PE moved the ring past ([`board::Advance::Retire`]): its blocks go
-    /// as in a reclaim, and its probes, in steps the board's installs take
-    /// ([`Self::retire_steps`]); the part is reused once the last step is
-    /// done and every PE passed the grace taken after.
-    fn retire_part(&mut self, part: u32, cause: churn::Gone) {
+    /// Queue the retirement of the ring's `part` without taking a step yet.
+    fn queue_retirement(&mut self, part: u32, cause: churn::Gone) {
         let code = Arc::clone(&self.code);
         let range = code
             .arena
@@ -1155,7 +1204,15 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
         *held = Some(job);
         code.retire_pending.store(true, Ordering::Release);
-        drop(held);
+    }
+
+    /// Take away the code of the ring's `part`, which this
+    /// PE moved the ring past ([`board::Advance::Retire`]): its blocks go
+    /// as in a reclaim, and its probes, in steps the board's installs take
+    /// ([`Self::retire_steps`]); the part is reused once the last step is
+    /// done and every PE passed the grace taken after.
+    fn retire_part(&mut self, part: u32, cause: churn::Gone) {
+        self.queue_retirement(part, cause);
         self.retire_steps(self.retire_budget());
     }
 
@@ -1183,9 +1240,16 @@ impl<H: Host, D: Devices> Machine<H, D> {
             }
         }
         let job = held.take().expect("a retirement that ended");
+        let refill = job.cause == churn::Gone::Ring;
         code.retire_pending.store(false, Ordering::Release);
         drop(held);
         self.finish_retirement(job);
+        if refill
+            && let Some(arena) = &code.arena
+            && let Some((next, _)) = arena.ring.start_retirement()
+        {
+            self.queue_retirement(next, churn::Gone::Ring);
+        }
         self.install_causes.evict_ticks += self.host.counter().wrapping_sub(started);
     }
 

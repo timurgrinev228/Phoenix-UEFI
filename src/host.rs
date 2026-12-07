@@ -120,6 +120,31 @@ unsafe extern "sysv64" {
 
 static CON: AtomicUsize = AtomicUsize::new(0);
 
+/// Frequency of the guest's virtual counter (`CNTFRQ_EL0`), and so of every
+/// native `mrs cntvct_el0`, which scales the host TSC into these ticks.
+/// Tests and the EFI guest use this default; the Linux chain sets it to half
+/// the measured TSC rate (`set_counter_hz`), which keeps native and engine
+/// count reads in the same units and above the host's timing noise.
+pub const GUEST_COUNTER_HZ: u64 = 62_500_000;
+
+/// The counter frequency this boot uses; [`GUEST_COUNTER_HZ`] until set.
+static COUNTER_HZ: AtomicU64 = AtomicU64::new(GUEST_COUNTER_HZ);
+
+/// Set the guest counter to `hz` ticks a second. The engine's count reads are
+/// half-TSC ticks, so the Linux chain picks half the measured TSC rate; a
+/// value that does not fit `CNTFRQ_EL0`'s or the DT cell's 32 bits is
+/// ignored.
+pub fn set_counter_hz(hz: u64) {
+    if (1_000_000..=u32::MAX as u64).contains(&hz) {
+        COUNTER_HZ.store(hz, Ordering::Relaxed);
+    }
+}
+
+/// The guest counter's frequency, as [`set_counter_hz`] last set it.
+pub fn counter_hz() -> u64 {
+    COUNTER_HZ.load(Ordering::Relaxed)
+}
+
 pub fn set_con(con: &Con) { CON.store(con.0 as usize, Ordering::Relaxed); }
 
 #[cfg(feature = "linux-boot")]
@@ -1862,12 +1887,34 @@ impl Host for UefiHost {
         true
     }
 
-    fn counter(&mut self) -> u64 { rdtsc() }
+    fn counter(&mut self) -> u64 {
+        // The guest counter runs at half the TSC rate: 1.0 is 1 << 64 in the
+        // 64.64 scale native count thunks use, and a saturated scale of
+        // u64::MAX is minus one, so native reads would fall and clamp. Half
+        // is exactly representable (1 << 63), and this reader then agrees
+        // with those thunks.
+        rdtsc() >> 1
+    }
 
     fn tsc_counter(&self) -> Option<(u64, u64)> {
         if self.tsc_hz == 0 { return None; }
-        let scaled = ((1_000_000u128 << 64) / self.tsc_hz as u128) as u64;
-        Some((rdtsc(), scaled))
+        // The base is 0, never this call's TSC: [`Host::counter`] is the raw
+        // TSC, and a base that moved with each compiled block would reset
+        // the count below `Count::last`, which clamps every native read to a
+        // value that then stands still. The guest counter ticks at half the
+        // TSC rate (the Linux chain sets it), a scale of exactly 1 << 63,
+        // which a native read applies without the saturation 1.0 needs.
+        let scaled = ((crate::host::counter_hz() as u128) << 64) / self.tsc_hz as u128;
+        Some((0, scaled.min(1u128 << 63) as u64))
+    }
+
+    fn serialized_ticks_per_block(&self) -> u64 {
+        // A translated block takes far longer than one TSC tick, so the
+        // default one-tick-per-block bound would leave every serialized
+        // slice in lag and freeze the guest counter. A high bound keeps the
+        // guest's count on the host's real time, which Linux's entropy
+        // collection and timers need.
+        1 << 20
     }
 
     fn clock(&self) -> HostClock {
@@ -1884,7 +1931,7 @@ impl Host for UefiHost {
     fn set_regime(&mut self, _regime: &Regime) {}
     fn invalidate_translations(&mut self) {}
 
-    fn placement(&self) -> Placement { Placement::FiveLevel }
+    fn placement(&self) -> Placement { Placement::SplitLowerWindow }
 
     fn translation_helper(&self) -> Option<u64> {
         let slot = &TRANSLATION_HELPER_SLOT as *const AtomicU64 as u64;
@@ -3351,7 +3398,7 @@ impl Host for UefiHost {
                 self.log_pool_stage1(cpu, page);
                 self.discover_fixmap(cpu);
                 self.sync_fixmap();
-                let resumed = cpu.host_resume_exception(resume).is_ok();
+                let resumed = cpu.exception_return(resume).is_ok();
                 static BRK_TRACE: AtomicUsize = AtomicUsize::new(0);
                 if BRK_TRACE.fetch_add(1, Ordering::Relaxed) < 40 {
                     crate::thunks::slog(b"BRK-RESUME fault=0x");
@@ -3878,6 +3925,28 @@ pub unsafe fn clear_dtb_watch() {
     core::arch::asm!("xor rax, rax; mov dr7, rax", options(nostack));
 }
 
+/// EDK II's protocol-list walker dereferences a NULL list link and takes a
+/// #PF at -16 once a translated guest fires its first firmware event. Add a
+/// NULL check to that one comparison; leave the rest untouched. Called from
+/// the UEFI entry point before any firmware service can walk the list, and
+/// again (idempotently) with the JIT's fault IDT.
+pub unsafe fn patch_firmware_null_link() {
+    unsafe {
+        let patch: [u8; 8] = [0x48, 0x85, 0xf6, 0x74, 0x2d, 0x90, 0x90, 0x90];
+        let mut cr0: u64;
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+        let saved = cr0;
+        cr0 &= !(1u64 << 16); // CR0.WP: allow writing the firmware code page
+        core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
+        core::ptr::copy_nonoverlapping(
+            patch.as_ptr(),
+            0x7fb8_8944usize as *mut u8,
+            patch.len(),
+        );
+        core::arch::asm!("mov cr0, {}", in(reg) saved, options(nomem, nostack));
+    }
+}
+
 pub unsafe fn install_fault_idt() {
     unsafe {
         core::arch::asm!("sidt [rdi]", in("rdi") core::ptr::addr_of_mut!(OLD_IDT), options(nostack));
@@ -3907,21 +3976,7 @@ pub unsafe fn install_fault_idt() {
             base: IDT.as_ptr() as u64,
         };
         core::arch::asm!("lidt [rdi]", in("rdi") &idtr as *const Idtr, options(nostack));
-        // EDK II's protocol-list walker dereferences a NULL list link and
-        // takes a #PF at -16 once the guest is far enough to fire an event.
-        // Add a NULL check to that one comparison; leave the rest untouched.
-        let patch: [u8; 8] = [0x48, 0x85, 0xf6, 0x74, 0x2d, 0x90, 0x90, 0x90];
-        let mut cr0: u64;
-        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
-        let saved = cr0;
-        cr0 &= !(1u64 << 16); // CR0.WP: allow writing the firmware code page
-        core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
-        core::ptr::copy_nonoverlapping(
-            patch.as_ptr(),
-            0x7fb8_8944usize as *mut u8,
-            patch.len(),
-        );
-        core::arch::asm!("mov cr0, {}", in(reg) saved, options(nomem, nostack));
+        crate::host::patch_firmware_null_link();
         crate::thunks::slog(b"FAULT-IDT base=0x");
         crate::thunks::slog_u64(IDT.as_ptr() as u64);
         for vector in [6usize, 13, 14] {

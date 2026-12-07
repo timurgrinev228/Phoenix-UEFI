@@ -337,6 +337,13 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     let st = unsafe { &*system_table };
     let con = Con(st.con_out);
     con.puts(b"\x0b");
+    // The firmware protocol-list walker has a latent NULL dereference that a
+    // translated guest's first event can reach. Patch it before any service
+    // walks the list.
+    #[cfg(target_os = "uefi")]
+    unsafe {
+        host::patch_firmware_null_link();
+    }
     con.puts(b"PHOENIX UEFI -> AARCH64 LOADER (draft)\r\n");
     con.puts(b"IMAGE efi_main=0x");
     con.hex(efi_main as usize as u64, 16);

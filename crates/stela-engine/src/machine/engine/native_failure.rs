@@ -153,6 +153,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
         use stela_compiler::block::{
             FaultRecovery, HostFaultSnapshot, RecoverySiteKind, RetirementPhase,
         };
+        if let Some(step) = self.hle_fault(index, &fault, chained_retired, chained_btype) {
+            return step;
+        }
         // Source maps locate diagnostics; only a checked exact
         // operand/check site can authorize architectural fault projection.
         let Some(block) = self.code.blocks.get(index) else {
@@ -177,10 +180,18 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // store let go is not read at a fault: the entry's bytes in guest
         // memory compile its rows again.
         let record = key.and_then(|key| self.stored_record(physical, &key));
+        // Nor is a record that no longer holds the entry: once the pack is
+        // retired, a lookup gives only the pieces of a record still in
+        // memory (`Store::stored`), so the bytes compile the rows then too.
+        let held = record.as_deref().is_some_and(|record| {
+            self.code
+                .blocks
+                .recovery()
+                .get(&index)
+                .is_some_and(|owner| owner.stored_in(record))
+        });
         let mut memory = alloc::vec::Vec::new();
-        if record.is_none()
-            && let Some(bytes) = input_bytes
-        {
+        if !held && let Some(bytes) = input_bytes {
             memory.resize(bytes, 0);
             if !self.host.read_ram(physical, &mut memory) {
                 memory.clear();
@@ -422,20 +433,30 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// `variant` for a block of the fetch page holding `physical`: in the
     /// translated variant when the page needs it, through the host's
     /// translation helper.
-    pub(super) fn page_variant(&self, mut variant: Variant, physical: u64) -> Variant {
+    pub(super) fn page_variant(&self, variant: Variant, physical: u64) -> Variant {
+        self.page_variant_of(variant, physical).0
+    }
+
+    /// [`Self::page_variant`], and whether the page's sets touched
+    /// `variant` at all: when not, it is `variant` itself.
+    pub(super) fn page_variant_of(&self, mut variant: Variant, physical: u64) -> (Variant, bool) {
+        let mut touched = false;
         if self.page_translated(physical)
             && let Some(helper) = self.host.translation_helper()
         {
             variant.translated = true;
             variant.checks = variant.checks.with_translation(helper);
+            touched = true;
         }
         if self.page_tagged(physical) {
             variant.checks = variant.checks.with_top_byte(self.regime_top_byte());
+            touched = true;
         }
         if variant.checks.range.one_sided && self.code.two_sided.contains(physical) {
             variant.checks.range = variant.checks.range.one_sided(false);
+            touched = true;
         }
-        variant
+        (variant, touched)
     }
 
     /// An EL0 access of the fetch page holding `physical`, by a block of

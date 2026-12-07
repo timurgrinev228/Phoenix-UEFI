@@ -60,6 +60,16 @@ pub(super) const MRS_READ: u32 = 1 << 21;
 /// an exit, over 100,000 a second on each PE running them.
 pub(super) const STORED_CELLS: usize = 256;
 
+/// The user thread pointers, which every board's stored cells number first
+/// (`numbering::Numbering`), before any code is installed: their cells then
+/// lie at the same place in every boot, so the blocks that read them inside
+/// themselves (`regime_state::inline_mirrored_reads`) translate alike, and
+/// none of a boot's other registers takes their place.
+pub(super) const USER_THREAD_POINTERS: [Encoding; 2] = [
+    registers::encodings::TPIDRRO_EL0,
+    registers::encodings::TPIDR_EL0,
+];
+
 /// The cells of the [`MIRRORED`] registers, in its order, and the
 /// [`STORED_CELLS`]: native code reads those of the PE's EL and GXF state,
 /// the bank of `banks` that `state` names. A read's value and plainness
@@ -647,14 +657,6 @@ impl Mirrors {
         }
     }
 
-    /// Refresh the two count-mirror cells with the offset the native thunk
-    /// subtracts from the host count, without rebasing the clock.
-    pub(super) fn refresh_count(&mut self, offset: u64) {
-        for index in COUNT_MIRRORS {
-            self.update(index, offset);
-        }
-    }
-
     /// IC IVAU of `address` completed: its page's lines need no other.
     pub(super) fn open_code_page(&mut self, address: u64) {
         self[CODE_PAGE] = register_read::Cell {
@@ -749,8 +751,14 @@ pub(super) fn reads_storage(register: SystemRegister) -> bool {
 
 /// Whether MRS of `encoding` can have a stored cell of its own storage: not
 /// the ID space, whose reads are few, nor the IMPLEMENTATION DEFINED one,
-/// which Apple's state answers.
+/// which Apple's state answers, nor the ECV self-synchronized counts, which
+/// advance every read and so cannot be held in a cell.
 pub(super) fn storable(encoding: Encoding) -> bool {
+    const CNTPCTSS_EL0: Encoding = Encoding::new(3, 3, 14, 0, 5);
+    const CNTVCTSS_EL0: Encoding = Encoding::new(3, 3, 14, 0, 6);
+    if encoding == CNTPCTSS_EL0 || encoding == CNTVCTSS_EL0 {
+        return false;
+    }
     !(encoding.op0() == 3 && matches!(encoding.crn(), 0 | 11 | 15))
 }
 

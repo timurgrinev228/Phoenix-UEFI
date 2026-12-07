@@ -42,13 +42,17 @@ fn exit_point(asm: &mut Asm) {
 /// where they lie in it: each exit's patch point and link slot, and the
 /// dynamic exit ending its terminal, if it has one. Code installs at
 /// 8-byte aligned addresses, so an offset's alignment is its address's.
+/// `home` is a position independent block's page, whose exits are relative
+/// ones.
 pub(crate) fn align_exits(
     code: &mut [u8],
     exits: &[super::chain::DirectExit],
     linked: Option<u64>,
+    home: Option<u64>,
 ) {
     use super::chain::{
         DYNAMIC_EXIT_BYTES, align_direct_exit, align_dynamic_exit, align_link_slot,
+        align_relative_exit,
     };
     let mut terminal = super::chain::without_failures(code).len();
     for exit in exits {
@@ -56,7 +60,10 @@ pub(crate) fn align_exits(
         if slot != 0 {
             align_link_slot(code, exit.offset - slot, slot, 0);
         }
-        align_direct_exit(code, exit.offset, 0);
+        match home {
+            Some(_) => align_relative_exit(code, exit.offset, 0),
+            None => align_direct_exit(code, exit.offset, 0),
+        };
         terminal = terminal.min(exit.offset - slot);
     }
     if let Some(offset) = terminal.checked_sub(DYNAMIC_EXIT_BYTES) {
@@ -70,7 +77,9 @@ pub(crate) fn direct_exit(code: &mut Code, target: GuestAddress, kind: ExitKind)
 
 /// The exit of `word` to `target`, after its empty link slot in code whose
 /// exits keep one: the patch point, then what only the unlinked path runs,
-/// `movabs rax,target`, `mov edx,word` and the return.
+/// `movabs rax,target`, `mov edx,word` and the return. Position independent
+/// code loads the target from the page it runs at instead
+/// (`chain::RELATIVE_EXIT_BYTES`).
 pub(super) fn direct_exit_with(asm: &mut Asm, target: GuestAddress, word: impl Into<ExitWord>) {
     let word = word.into();
     let slot = super::chain::link_slot(asm.linked_block(), target, word.kind);
@@ -130,6 +139,7 @@ pub(crate) fn emit_ordinary_for_target(
             frame_loop: None,
             self_loop: None,
             region: false,
+            position_independent: false,
         },
         super::MemoryChecks::DEFAULT,
         super::NativeSystem::NONE,
@@ -156,6 +166,7 @@ pub(crate) fn emit_frame_loop(
             frame_loop: Some(entry),
             self_loop: None,
             region: false,
+            position_independent: false,
         },
         super::MemoryChecks::DEFAULT,
         super::NativeSystem::NONE,
@@ -199,6 +210,7 @@ pub(crate) fn emit_for_target(
             frame_loop: None,
             self_loop: None,
             region: false,
+            position_independent: false,
         },
         checks,
         super::NativeSystem::NONE,
@@ -278,6 +290,7 @@ pub(crate) fn emit_system_mode_looped(
                 false => SelfLoop::admit(instructions, terminal, native),
             },
             region,
+            position_independent: false,
         },
         super::MemoryChecks {
             guest_range: true,
@@ -285,6 +298,47 @@ pub(crate) fn emit_system_mode_looped(
         },
         native,
     )
+}
+
+/// [`emit_system_mode_looped`] of a block, not a region, that holds each
+/// guest address as its offset from the block's 4 KiB page added to the
+/// page the code runs at (`GuestState::page_base`): one copy of the code
+/// serves every address its page is mapped at, where a block at each
+/// address holds its own addresses (or a stored one has them relocated).
+/// Its source map, rows and exits name the addresses of the block's own
+/// PCs, as for any block. `None` when an address lies too far from the
+/// page for a 32-bit offset, or code the block appended holds one apart:
+/// then only [`emit_system_mode_looped`] compiles it.
+pub(crate) fn emit_system_mode_position_independent(
+    instructions: &[Instruction],
+    terminal: Option<&(GuestAddress, Terminator)>,
+    fallthrough: GuestAddress,
+    target: crate::TargetCpu,
+    checks: super::MemoryChecks,
+    native: super::NativeSystem,
+) -> Option<(NativeBlock, Vec<crate::block::FaultRecovery>, Shape)> {
+    let (block, rows, shape) = emit_selected(
+        instructions,
+        terminal,
+        fallthrough,
+        target,
+        RegionPolicy {
+            optimize: false,
+            fault_table: true,
+            pinned: true,
+            frame_loop: None,
+            self_loop: SelfLoop::admit(instructions, terminal, native),
+            region: false,
+            position_independent: true,
+        },
+        super::MemoryChecks {
+            guest_range: true,
+            ..checks
+        },
+        native,
+    );
+    // Code emitted position independent has no fields to relocate.
+    block.relocations.is_none().then_some((block, rows, shape))
 }
 
 /// A system-mode block whose conditional terminal branches back to its own
@@ -484,6 +538,9 @@ struct RegionPolicy {
     /// The instructions are a region's: its branches into itself jump
     /// there ([`edges`]).
     region: bool,
+    /// Emit its guest addresses relative to the page it runs at
+    /// ([`super::asm::Code::set_position_independent`]).
+    position_independent: bool,
 }
 
 /// The final address of a flagless ADD that overwrites its adjacent ADR(P).
@@ -529,6 +586,7 @@ fn emit_selected(
         frame_loop,
         self_loop,
         region,
+        position_independent,
     } = regions;
     let region = region.then(|| edges::Region::plan(instructions, terminal));
     let mut fault_recovery = vec![];
@@ -546,6 +604,14 @@ fn emit_selected(
             .or(terminal.map(|(pc, _)| *pc))
     {
         code.set_linked_block(first.0);
+    }
+    if position_independent
+        && let Some(first) = instructions
+            .first()
+            .map(|first| first.pc)
+            .or(terminal.map(|(pc, _)| *pc))
+    {
+        code.set_position_independent(first.0 & !0xfff);
     }
     code.set_constant_time(target.data_independent_timing());
     let frame_loop = frame_loop.map(|entry| super::region::FrameLoop::begin(code, entry));
@@ -722,7 +788,6 @@ fn emit_selected(
     let mut pointer_paths = vec![];
     // And those of the mirrored reads (`mirrored_read`).
     let mut mirrored_paths = vec![];
-    let mut counter_paths = vec![];
     // And those of the AMX moves (`amx_transfer`).
     let mut amx_paths = vec![];
     // A self-loop's jumps to its exits from both copies of its body, its
@@ -777,6 +842,9 @@ fn emit_selected(
         next_pinned_span = usize::MAX;
         loop_run = true;
     }
+    // The vector use of the instruction after the one being emitted, which
+    // is the next one emitted unless a group takes it.
+    let mut next_class: Option<(usize, VectorUse)> = None;
     for copy in 0..if self_loop.is_some() { 2_usize } else { 1 } {
         if copy == 0
             && self_loop.is_some()
@@ -837,12 +905,17 @@ fn emit_selected(
                         vector_use(&instructions[at].operation, target)
                     }
                 };
-                let class = class_at(cursor);
+                let class = match next_class.take() {
+                    Some((at, class)) if at == cursor => class,
+                    _ => class_at(cursor),
+                };
                 // Where the next instruction stores or forgets the homes
                 // anyway, results go straight to the state.
-                let next_keeps = cursor + 1 < instructions.len()
-                    && !landing[cursor + 1]
-                    && matches!(class_at(cursor + 1), VectorUse::Keep | VectorUse::Access);
+                let next_keeps = cursor + 1 < instructions.len() && !landing[cursor + 1] && {
+                    let next = class_at(cursor + 1);
+                    next_class = Some((cursor + 1, next));
+                    matches!(next, VectorUse::Keep | VectorUse::Access)
+                };
                 code.set_vector_write_through(!next_keeps);
                 match class {
                     VectorUse::Keep | VectorUse::Access => code.set_vector_cache(true),
@@ -1406,22 +1479,6 @@ fn emit_selected(
                 cursor += 1;
                 continue;
             }
-            if let Operation::CounterRead { word } = instruction.operation {
-                let cell = native
-                    .mirrored
-                    .cell(word)
-                    .expect("blocks hold counter reads only given their cells");
-                counter_paths.push(super::mirrored_read::emit_count(
-                    code,
-                    word,
-                    instruction.pc,
-                    cell,
-                ));
-                bases.after(instruction, None);
-                emitted_alone = true;
-                cursor += 1;
-                continue;
-            }
             if let Operation::MirroredRead { word } = instruction.operation {
                 let cell = native
                     .mirrored
@@ -1691,7 +1748,6 @@ fn emit_selected(
     // Before the terminal, whose direct exits end the code.
     if !pointer_paths.is_empty()
         || !mirrored_paths.is_empty()
-        || !counter_paths.is_empty()
         || !amx_paths.is_empty()
         || !flag_exits.is_empty()
     {
@@ -1713,9 +1769,6 @@ fn emit_selected(
             }
         }
         for path in mirrored_paths {
-            super::mirrored_read::place(code, path);
-        }
-        for path in counter_paths {
             super::mirrored_read::place(code, path);
         }
         for path in amx_paths {
@@ -1906,6 +1959,7 @@ fn emit_selected(
                     fallthrough,
                     linked,
                     block.source_map.len(),
+                    None,
                 );
                 debug_assert!(exits.iter().all(|exit| exit.offset >= at));
             }
@@ -2614,18 +2668,31 @@ fn side_exit(skipped: usize) -> ExitWord {
     }
 }
 
+/// Whether a block ending in `terminal` may compile position independent:
+/// the engine completes a System or PAC terminal natively through a thunk
+/// that names its own address, which one copy at many addresses cannot.
+pub(crate) fn relocatable_terminal(terminal: Option<&(GuestAddress, Terminator)>) -> bool {
+    !matches!(
+        terminal.map(|(_, terminal)| terminal),
+        Some(Terminator::System(_) | Terminator::PointerAuthentication(_))
+    )
+}
+
 /// The direct exits to static successors that [`emit_terminal`] ended
 /// `native`'s code with, the target's last, after a conditional branch's
 /// fallthrough, and the side exits of the branches in `instructions`, in
-/// their order, that follow them.
+/// their order, that follow them. `home` is a position independent block's
+/// page, whose exits are relative ones.
 pub(crate) fn successor_exits(
     native: &NativeBlock,
     instructions: &[Instruction],
     terminal: Option<&(GuestAddress, Terminator)>,
     fallthrough: GuestAddress,
     linked: Option<u64>,
+    home: Option<u64>,
 ) -> Vec<super::chain::DirectExit> {
-    use super::chain::{DIRECT_EXIT_BYTES, DirectExit, link_slot};
+    use super::chain::{DirectExit, link_slot};
+    let exit_bytes = super::chain::exit_bytes(home);
     let branches: Vec<_> = instructions
         .iter()
         .enumerate()
@@ -2634,7 +2701,7 @@ pub(crate) fn successor_exits(
     let slot = |target| link_slot(linked, target, ExitKind::Direct);
     let side_bytes: usize = branches
         .iter()
-        .map(|(_, target)| slot(*target) + DIRECT_EXIT_BYTES)
+        .map(|(_, target)| slot(*target) + exit_bytes)
         .sum();
     // Check failures end the code, after every exit's RET.
     let mut end = super::chain::without_failures(&native.x86_64_code).len() - side_bytes;
@@ -2644,6 +2711,7 @@ pub(crate) fn successor_exits(
         fallthrough,
         linked,
         native.source_map.len(),
+        home,
     );
     for (run, target) in branches {
         let word = side_exit(native.source_map.len() - run);
@@ -2654,7 +2722,7 @@ pub(crate) fn successor_exits(
             kind: word.kind,
             skipped: word.skipped,
         });
-        end = offset + DIRECT_EXIT_BYTES;
+        end = offset + exit_bytes;
     }
     exits
 }
@@ -2667,8 +2735,10 @@ fn terminal_exits(
     fallthrough: GuestAddress,
     linked: Option<u64>,
     ran: usize,
+    home: Option<u64>,
 ) -> Vec<super::chain::DirectExit> {
-    use super::chain::{DIRECT_EXIT_BYTES, DirectExit, is_direct_exit, link_slot};
+    use super::chain::{DirectExit, is_exit, link_slot};
+    let exit_bytes = super::chain::exit_bytes(home);
     let paired = linked.is_some()
         && match terminal.map(|(_, terminal)| terminal) {
             Some(Terminator::DirectCall(_))
@@ -2684,19 +2754,24 @@ fn terminal_exits(
             _ => false,
         };
     if !paired {
-        return terminal_exits_before(code, terminal, fallthrough, linked);
+        return terminal_exits_before(code, terminal, fallthrough, linked, home);
     }
     let word = continuation_word(ran);
-    let Some(offset) = code.len().checked_sub(DIRECT_EXIT_BYTES) else {
+    let Some(offset) = code.len().checked_sub(exit_bytes) else {
         return vec![];
     };
-    if !is_direct_exit(&code[offset..], fallthrough, word) {
-        return vec![];
+    if !is_exit(&code[offset..], fallthrough, word, home) {
+        // A position independent call whose return lies in another page
+        // pairs no frame (`paired_exit`): its exit ends the code.
+        return match home {
+            Some(_) => terminal_exits_before(code, terminal, fallthrough, linked, home),
+            None => vec![],
+        };
     }
     let Some(before) = offset.checked_sub(link_slot(linked, fallthrough, word.kind)) else {
         return vec![];
     };
-    let mut exits = terminal_exits_before(&code[..before], terminal, fallthrough, linked);
+    let mut exits = terminal_exits_before(&code[..before], terminal, fallthrough, linked, home);
     exits.push(DirectExit {
         offset,
         target: fallthrough,
@@ -2712,8 +2787,10 @@ fn terminal_exits_before(
     terminal: Option<&(GuestAddress, Terminator)>,
     fallthrough: GuestAddress,
     linked: Option<u64>,
+    home: Option<u64>,
 ) -> Vec<super::chain::DirectExit> {
-    use super::chain::{DIRECT_EXIT_BYTES, DirectExit, is_direct_exit, link_slot};
+    use super::chain::{DirectExit, is_exit, link_slot};
+    let exit_bytes = super::chain::exit_bytes(home);
     let (target, kind, conditional) = match terminal.map(|(_, terminal)| terminal) {
         None => (fallthrough, ExitKind::Fallthrough, false),
         Some(Terminator::DirectCall(target)) => (*target, ExitKind::Call, false),
@@ -2735,9 +2812,9 @@ fn terminal_exits_before(
         Some(_) => return vec![],
     };
     // The target's exit ends the code, after a conditional's fallthrough's.
-    let last = code.len().checked_sub(DIRECT_EXIT_BYTES);
+    let last = code.len().checked_sub(exit_bytes);
     let before =
-        last.and_then(|last| last.checked_sub(link_slot(linked, target, kind) + DIRECT_EXIT_BYTES));
+        last.and_then(|last| last.checked_sub(link_slot(linked, target, kind) + exit_bytes));
     let candidates = [
         conditional
             .then_some(before)
@@ -2750,14 +2827,12 @@ fn terminal_exits_before(
         .flatten()
         .filter_map(|(offset, target, kind)| {
             // An always-true condition emits no fallthrough exit.
-            is_direct_exit(&code[offset..offset + DIRECT_EXIT_BYTES], target, kind).then_some(
-                DirectExit {
-                    offset,
-                    target,
-                    kind,
-                    skipped: 0,
-                },
-            )
+            is_exit(&code[offset..offset + exit_bytes], target, kind, home).then_some(DirectExit {
+                offset,
+                target,
+                kind,
+                skipped: 0,
+            })
         })
         .collect()
 }
@@ -2930,7 +3005,13 @@ fn paired_exit(
     exit: impl FnOnce(&mut Asm),
 ) {
     let mut asm = code.asm();
-    if asm.linked_block().is_none() {
+    // A position independent block's frame names its return address by the
+    // page it runs at, which a paired return takes from that address
+    // (`chain::paired_tail_for`): only a return to its own page pairs.
+    let elsewhere = asm
+        .independent_page()
+        .is_some_and(|page| return_address.0 & !0xfff != page);
+    if asm.linked_block().is_none() || elsewhere {
         exit(&mut asm);
         return;
     }

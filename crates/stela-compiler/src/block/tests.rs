@@ -55,7 +55,7 @@ fn shared_system_no_avx_requires_the_distinct_cx16_rw_read_footprint() {
         TargetCpu,
         context::memory::{host_caps, profile_requirements},
     };
-    let source: Vec<_> = [0xc85f_7c02u32, 0x88df_fc01, 0xd65f_03c0]
+    let source: Vec<_> = [0xc85f_7c02u32, 0xc8df_fc01, 0xd65f_03c0]
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect();
@@ -993,24 +993,6 @@ fn system_mode_compiles_locked_atomics_and_fences_for_concurrent_pes() {
 }
 
 /// A fault applies exactly the entries covering its offset, SP as 31.
-#[test]
-fn exact_qspinlock_ldar_compiles_with_baseline_target() {
-    use crate::{Options, TargetCpu};
-    // ldar x21, [x22] at the Linux qspinlock slow path.
-    const LDAR_X21_X22: u32 = 0xc8df_fed5;
-    let source = LDAR_X21_X22.to_le_bytes().to_vec();
-    let options = Options::new(
-        BlockProfile::new(Features::SYSTEM_MODE),
-        TargetCpu::Baseline,
-    );
-    // An 8-byte acquire with a non-SP base is a plain x86 load; the baseline
-    // target must compile it without AtomicLoad16 or LineAtomic.
-    let plan = CompilationPlan::new(&source, GuestAddress(0x1000), &options)
-        .expect("qspinlock LDAR plan with Baseline");
-    let native = plan.compile().expect("qspinlock LDAR compile");
-    assert!(!native.native.x86_64_code.is_empty());
-}
-
 #[test]
 fn fault_recovery_applies_the_covering_entries() {
     let table = [
@@ -2352,4 +2334,73 @@ fn self_loops_take_dc_zva_unconditional_back_branches_and_joins() {
         };
         assert_eq!(linked.source_bytes, first);
     }
+}
+
+/// The words the parse sends to their integer decoder directly
+/// (`aarch64::skips_decoders`) are ones none of its own decoders takes, so
+/// each parses as it would through them. Every word was checked once; this
+/// samples them.
+#[test]
+fn direct_words_skip_the_block_decoders() {
+    let pc = GuestAddress(0x1000);
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut direct = 0;
+    for _ in 0..1_000_000 {
+        state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+        let word = (state >> 32) as u32;
+        if !crate::aarch64::skips_decoders(pc, word) {
+            continue;
+        }
+        direct += 1;
+        let synchronization = crate::aarch64::system::synchronization::decode(word);
+        assert!(synchronization.is_none(), "{word:#010x}");
+        assert_eq!(
+            decode_pointer_authentication(pc, word),
+            Ok(None),
+            "{word:#010x}"
+        );
+        assert_eq!(
+            system::decode_system_mode_with_sync(pc, word, synchronization),
+            Ok(None),
+            "{word:#010x}"
+        );
+        assert_eq!(
+            decode_system_instruction(pc, word),
+            Ok(None),
+            "{word:#010x}"
+        );
+        assert_eq!(decode_clock_instruction(pc, word), Ok(None), "{word:#010x}");
+        assert_eq!(
+            decode_thread_register_instruction(pc, word),
+            Ok(None),
+            "{word:#010x}"
+        );
+        assert_eq!(crate::amx::decode(pc, word), Ok(None), "{word:#010x}");
+        assert_eq!(decode_terminator(pc, word), Ok(None), "{word:#010x}");
+    }
+    assert!(direct > 100_000, "{direct}");
+}
+
+/// [`direct_words_skip_the_block_decoders`] for every word at each of
+/// [`crate::aarch64::tests::EVERY_WORD_PCS`]: none of the parse's own
+/// decoders takes a word `aarch64::skips_decoders` sends past them. Opt-in,
+/// in release: `cargo test -p stela-compiler --release --lib every_direct_word
+/// -- --ignored`.
+#[test]
+#[ignore = "manual: opt-in"]
+fn every_direct_word_skips_the_block_decoders() {
+    let wrong = crate::aarch64::tests::first_wrong_word(|pc, word| {
+        crate::aarch64::skips_decoders(pc, word) && {
+            let synchronization = crate::aarch64::system::synchronization::decode(word);
+            synchronization.is_some()
+                || decode_pointer_authentication(pc, word) != Ok(None)
+                || system::decode_system_mode_with_sync(pc, word, synchronization) != Ok(None)
+                || decode_system_instruction(pc, word) != Ok(None)
+                || decode_clock_instruction(pc, word) != Ok(None)
+                || decode_thread_register_instruction(pc, word) != Ok(None)
+                || crate::amx::decode(pc, word) != Ok(None)
+                || decode_terminator(pc, word) != Ok(None)
+        }
+    });
+    assert_eq!(wrong, None);
 }

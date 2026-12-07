@@ -1285,15 +1285,6 @@ impl Cpu {
 
     /// ERET, ERETAA or ERETAB from EL1 or EL2 to `target`, the current ELR
     /// after any authentication (Arm `AArch64_ExceptionReturn`). An illegal
-    /// Resume the PE as if ERET returned to `elr`, restoring the saved
-    /// exception state, clearing the monitor and refreshing CTRR caches.
-    pub fn host_resume_exception(&mut self, elr: u64) -> Result<(), stela_compiler::context::memory::MemoryStatus> {
-        self.registers.set(Register::ELR_EL1, 0, elr);
-        let result = self.exception_return(elr);
-        self.note_ctrr_locks();
-        result
-    }
-
     /// return sets PSTATE.IL instead of changing EL; after one to AArch32 the
     /// ARBITRARY PC bits 63:32 and 1:0 read 0. EL0 ERET is UNDEFINED and must
     /// not reach here.

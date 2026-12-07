@@ -248,12 +248,15 @@ fn context_word(regime: mmu::Regime, asid: u16) -> u32 {
 }
 
 /// The lower half's addresses a PE may hold global translations of, only
-/// ever widened. A TLBI by ASID removes those too, so it is not private
-/// ([`tlbi::Private`]) there.
+/// ever widened, and the smallest leaf it took one through. A TLBI by ASID
+/// removes those too, so it is not private ([`tlbi::Private`]) there.
 #[derive(Debug)]
 pub struct GlobalSpan {
     first: AtomicU64,
     last: AtomicU64,
+    /// The smallest leaf taken in, as its bytes less one: `u64::MAX` before
+    /// any. Only ever narrowed.
+    leaf: AtomicU64,
 }
 
 impl GlobalSpan {
@@ -261,13 +264,20 @@ impl GlobalSpan {
         Self {
             first: AtomicU64::new(u64::MAX),
             last: AtomicU64::new(0),
+            leaf: AtomicU64::new(u64::MAX),
         }
     }
 
-    /// Take in `first..=last` before using a translation there. When that
-    /// widens the span, a broadcast may have passed the PE by while it
-    /// walked, so it walks again: the caller's walk could predate the TLBI.
+    /// Take in the leaf `first..=last` ([`mmu::shadow::leaf`]) before using
+    /// a translation there. When that widens the span, a broadcast may have
+    /// passed the PE by while it walked, so it walks again: the caller's walk
+    /// could predate the TLBI.
     pub fn widen(&self, first: u64, last: u64) -> bool {
+        // Read first: past the first leaf, the smallest one rarely changes.
+        let leaf = last.wrapping_sub(first);
+        if self.leaf.load(Ordering::Relaxed) > leaf {
+            self.leaf.fetch_min(leaf, Ordering::SeqCst);
+        }
         let lower = self.first.fetch_min(first, Ordering::SeqCst);
         let upper = self.last.fetch_max(last, Ordering::SeqCst);
         first < lower || last > upper
@@ -276,6 +286,68 @@ impl GlobalSpan {
     fn overlaps(&self, first: u64, last: u64) -> bool {
         self.first.load(Ordering::SeqCst) <= last && self.last.load(Ordering::SeqCst) >= first
     }
+
+    /// The span and its smallest leaf as they are now, `None` while the PE
+    /// took no lower-half global translation: what a mailbox merges around
+    /// ([`Mail::keep`]). A hint only: a merge removes at least what its
+    /// scopes remove, wherever it lies, so a span widened or a leaf taken
+    /// since changes no TLBI's effect.
+    fn now(&self) -> Option<Globals> {
+        let (first, last) = (
+            self.first.load(Ordering::Relaxed),
+            self.last.load(Ordering::Relaxed),
+        );
+        let leaf = self.leaf.load(Ordering::Relaxed).saturating_add(1);
+        (first <= last).then_some(Globals { first, last, leaf })
+    }
+}
+
+/// A PE's lower-half global span as [`GlobalSpan::now`] reads it: its first
+/// and last addresses, and the bytes of the smallest leaf it took in, which
+/// every global entry it holds there is at least and is aligned to.
+#[derive(Debug, Clone, Copy)]
+struct Globals {
+    first: u64,
+    last: u64,
+    leaf: u64,
+}
+
+/// Whether the range a merge of the spans `held` and `new` makes takes in,
+/// besides the granules they touch, an address of `globals`, the lower-half
+/// span a PE may hold global translations of ([`Globals`]): the granules
+/// between two spans of one ASID, which neither TLBI reaches, are all the
+/// merged range adds, and at a global page's address it removes that page's
+/// entry in every address space (Arm `TLBIMatch`: an entry with nG 0 matches
+/// any ASID). The shared cache's pages lie between a process's own (its
+/// image and stacks below, its heaps above), so such a merge drops each PE's
+/// whole shared region.
+///
+/// The granule is the PE's smallest global leaf. A TLBI by VA removes the
+/// whole leaf at its address, so a global leaf the merged range reaches and
+/// neither TLBI does lies between the two spans and, being at least that
+/// size and aligned to it, between the granules they touch. A fixed 16 KiB
+/// granule missed a 4 KiB global page between the TLBIs of the pages on its
+/// two sides (0x2000, between 0x1000 and 0x3000); a fixed 4 KiB one would
+/// count TLBIs of neighbouring 16 KiB pages, as macOS maps them, as a
+/// bridge where they add no entry.
+fn bridges(globals: Option<Globals>, held: (u64, u64), new: (u64, u64)) -> bool {
+    let Some(Globals { first, last, leaf }) = globals else {
+        return false;
+    };
+    // Leaves are powers of two of at least 4 KiB (`mmu::shadow::leaf`);
+    // rounding down keeps the granule no larger than the leaf.
+    let granule = 1u64 << leaf.max(0x1000).ilog2();
+    let (low, high) = if held.0 <= new.0 {
+        (held, new)
+    } else {
+        (new, held)
+    };
+    let (after, before) = (low.1 | (granule - 1), high.0 & !(granule - 1));
+    // Spans in the same granule or the next add nothing between them.
+    if after.saturating_add(1) >= before {
+        return false;
+    }
+    first < before && last > after
 }
 
 /// Maintenance one PE broadcasts to the others.
@@ -340,10 +412,20 @@ impl Mail {
     /// past [`MAIL_TLB_SCOPES`], it merges into
     /// the one of the last [`MAIL_NEAR`] that makes the narrowest range,
     /// and one that merges with none of them makes a whole invalidation.
+    ///
+    /// A full mailbox's scopes merge at any distance, but none across the
+    /// PE's lower-half global pages (`globals`, its [`GlobalSpan`] now)
+    /// while another merge does not ([`bridges`]): a process's TLBIs below
+    /// and above the shared cache, merged, would remove the PE's every
+    /// shared-cache entry, which a TLBI with an ASID reaches at its own VAs
+    /// alone. Such a scope merges into the narrowest of all kept scopes that
+    /// bridges nothing, and only where none does into the narrowest of the
+    /// last [`MAIL_NEAR`] as before.
+    ///
     /// Every kept scope removes at least what the TLBIs it stands for
     /// remove, and TLB invalidations commute: the PE applies all its mail
     /// before it translates again.
-    fn keep(&mut self, maintenance: Maintenance) {
+    fn keep(&mut self, maintenance: Maintenance, globals: Option<Globals>) {
         let held = |kind: fn(&Maintenance) -> bool, list: &[Maintenance]| {
             list.iter().filter(|posted| kind(posted)).count()
         };
@@ -373,28 +455,53 @@ impl Mail {
                 let scopes = |posted: &Maintenance| matches!(posted, Maintenance::Tlb(_));
                 let full = held(scopes, &self.maintenance) >= MAIL_TLB_SCOPES;
                 let gap = if full { u64::MAX } else { MAIL_MERGE_GAP };
-                // The narrowest merge with one of the last kept scopes.
-                let nearest = self
-                    .maintenance
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .filter_map(|(at, posted)| match posted {
-                        Maintenance::Tlb(held) => Some((at, *held)),
-                        _ => None,
+                // The merges with kept scopes from the most recent on, past
+                // the first `skip`, each with whether it bridges `globals`.
+                let kept = &self.maintenance;
+                let merges = move |skip: usize| {
+                    kept.iter()
+                        .enumerate()
+                        .rev()
+                        .filter_map(|(at, posted)| match posted {
+                            Maintenance::Tlb(held) => Some((at, *held)),
+                            _ => None,
+                        })
+                        .skip(skip)
+                        .filter_map(move |(at, held)| Some((at, held, held.merged(scope, gap)?)))
+                        // Until the mailbox is full a merge keeps an ASID
+                        // either scope named: one of every ASID would drop
+                        // those VAs in every process's lookup contexts,
+                        // which share the shared cache's addresses.
+                        .filter(move |(_, held, merged)| {
+                            full || merged.named_asid().is_some()
+                                || held.named_asid().is_none() && scope.named_asid().is_none()
+                        })
+                        .map(move |(at, held, merged)| {
+                            let bridging = match (held.span(), scope.span()) {
+                                (Some(held), Some(new)) if full => bridges(globals, held, new),
+                                _ => false,
+                            };
+                            (at, merged, bridging)
+                        })
+                };
+                let width = |merged: &tlbi::Scope| merged.span().map(|(first, last)| last - first);
+                let narrowest = |merges: &mut dyn Iterator<Item = (usize, tlbi::Scope, bool)>,
+                                 bridging: bool| {
+                    merges
+                        .filter(|&(_, _, bridges)| bridging || !bridges)
+                        .min_by_key(|(_, merged, _)| width(merged))
+                        .map(|(at, merged, _)| (at, merged))
+                };
+                // The narrowest merge with one of the last kept scopes that
+                // bridges nothing (until full, none does); when full, with
+                // an older one, and then the narrowest with one of the last.
+                let nearest = narrowest(&mut merges(0).take(MAIL_NEAR), false).or_else(|| {
+                    full.then(|| {
+                        narrowest(&mut merges(MAIL_NEAR), false)
+                            .or_else(|| narrowest(&mut merges(0).take(MAIL_NEAR), true))
                     })
-                    .take(MAIL_NEAR)
-                    .filter_map(|(at, held)| Some((at, held, held.merged(scope, gap)?)))
-                    // Until the mailbox is full a merge keeps an ASID either
-                    // scope named: one of every ASID would drop those VAs in
-                    // every process's lookup contexts, which share the
-                    // shared cache's addresses.
-                    .filter(|(_, held, merged)| {
-                        full || merged.named_asid().is_some()
-                            || held.named_asid().is_none() && scope.named_asid().is_none()
-                    })
-                    .map(|(at, _, merged)| (at, merged))
-                    .min_by_key(|(_, merged)| merged.span().map(|(first, last)| last - first));
+                    .flatten()
+                });
                 if let Some((at, merged)) = nearest {
                     self.maintenance[at] = Maintenance::Tlb(merged);
                     self.merged += 1;
@@ -602,6 +709,11 @@ pub struct Counts {
     /// Why its TTBR0 changes took the engine path
     /// ([`super::Statistics::switch_misses`]).
     pub switch_misses: [u64; super::table_switches::miss::REASONS],
+    /// Its guest context changes ([`super::Statistics::prediction_isolations`],
+    /// which counts native TTBR0 switches too where the host isolates
+    /// predictions) and its native TTBR0 switches
+    /// ([`super::Statistics::native_table_switches`]).
+    pub contexts: [u64; 2],
     /// Why its runs ended at branch-kind exits, in kind order
     /// ([`super::Statistics::branch_misses`]).
     pub branch_misses: [[u64; super::reports::BRANCH_REASONS]; super::reports::BRANCH_KINDS],
@@ -611,6 +723,14 @@ pub struct Counts {
     pub whole_tlbi_sites: super::WholeTlbiSites,
     /// ([`super::Statistics::whole_tlbi_times`]).
     pub whole_tlbi_times: [u64; 3],
+    /// ([`super::Statistics::whole_tlbi_trigger`]).
+    pub whole_tlbi_trigger: super::WholeTlbiTrigger,
+    /// ([`super::Statistics::tlbi_keep`]).
+    pub tlbi_keep: super::TlbiKeepCounts,
+    /// ([`super::Statistics::share_aliases`]).
+    pub share_aliases: super::ShareAliasCounts,
+    /// What tier 2 did ([`super::Statistics::tier2`]).
+    pub tier2: super::tier2::Tier2Counts,
     /// Its stamped transfers ([`chain::StampCount`]'s order), the exits it
     /// gave a stamped tail, how many exits had one when it last looked, then
     /// the PAC branch exits it gave a predicted tail and its probe
@@ -638,6 +758,9 @@ pub struct Counts {
     pub levels: step_timing::Levels,
     /// Its installs and evictions ([`super::InstallCauses`]).
     pub installs: super::InstallCauses,
+    /// Its AMX moves and register operations, these by form under step
+    /// timing ([`super::Machine::amx_counts`]).
+    pub amx: super::AmxCounts,
 }
 
 /// The cluster state its powered PEs share.
@@ -691,6 +814,9 @@ pub struct Hub {
     /// Every PE's hot-block samples since the home machine last took them
     /// ([`Hub::add_hot_samples`]).
     hot: Mutex<step_timing::HotBlocks>,
+    /// Every PE's host samples of native code by block since the home
+    /// machine last took them ([`Hub::add_pc_samples`]).
+    pc: Mutex<step_timing::PcSamples>,
 }
 
 /// Which physical fetch pages any PE may have compiled from, as a filter:
@@ -793,6 +919,7 @@ impl Hub {
             source_observations: AtomicBool::new(false),
             installs: super::install_census::Live::default(),
             hot: Mutex::new(step_timing::HotBlocks::default()),
+            pc: Mutex::new(step_timing::PcSamples::default()),
             board: super::board::Board::new(pes),
             code: Mutex::new(None),
         })
@@ -840,6 +967,25 @@ impl Hub {
     /// last call ([`SharedClock::take_stalled`]).
     pub fn clock_stalled(&self) -> u64 {
         self.clock.take_stalled()
+    }
+
+    /// Since the last call, the timer interrupts every PE took, those a
+    /// busy PE's gate held past their deadline, the counts it held them in
+    /// all and the longest hold ([`SharedClock::take_timer_gates`]).
+    pub fn clock_timer_gates(&self) -> [u64; 4] {
+        self.clock.take_timer_gates()
+    }
+
+    /// The latest a busy PE's timer interrupt comes, in microseconds
+    /// ([`SharedClock::set_timer_delay`]).
+    pub fn clock_timer_delay(&self) -> u64 {
+        self.clock.timer_delay_micros()
+    }
+
+    /// Hold every PE's timer interrupts while busy at most `micros` after
+    /// its last one ([`SharedClock::set_timer_delay`]).
+    pub fn set_timer_delay(&self, micros: u64) {
+        self.clock.set_timer_delay(micros);
     }
 
     /// Host counts of those a lease held while a kernel spin was old,
@@ -1216,11 +1362,12 @@ impl Hub {
         for pe in self.others(from) {
             let inbox = &self.inboxes[pe];
             let mut serial = 0;
+            let globals = inbox.lower_globals.now();
             self.leave(pe, |mail| {
                 mail.serial += 1;
                 serial = mail.serial;
                 for &maintenance in maintenance {
-                    mail.keep(maintenance);
+                    mail.keep(maintenance, globals);
                 }
             });
             inbox.posted.store(serial, Ordering::Release);
@@ -1414,6 +1561,17 @@ impl Hub {
     /// Every PE's hot-block samples added since the last call.
     pub fn take_hot_samples(&self) -> step_timing::HotBlocks {
         core::mem::take(&mut *self.hot.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Add the samples by block `take` puts in the board's table
+    /// (`Machine::take_pc_samples`), for the home machine's reports.
+    pub fn add_pc_samples(&self, take: impl FnOnce(&mut step_timing::PcSamples)) {
+        take(&mut self.pc.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// Every PE's samples by block added since the last call.
+    pub fn take_pc_samples(&self) -> step_timing::PcSamples {
+        core::mem::take(&mut *self.pc.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// PE `pe`'s System exits added since the last call.
@@ -2725,6 +2883,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
             itlb_sources: statistics.itlb_sources,
             whole_tlbi_sites: statistics.whole_tlbi_sites,
             whole_tlbi_times: statistics.whole_tlbi_times,
+            whole_tlbi_trigger: statistics.whole_tlbi_trigger,
+            tlbi_keep: statistics.tlbi_keep,
+            share_aliases: statistics.share_aliases,
+            tier2: statistics.tier2,
             transitions: [
                 statistics.native_transitions[stela_compiler::x86_64::transition::GUARDED_ENTER],
                 statistics.engine_transitions[stela_compiler::x86_64::transition::GUARDED_ENTER],
@@ -2737,6 +2899,10 @@ impl<H: Host, D: Devices> Machine<H, D> {
             ],
             transition_misses: statistics.transition_misses,
             switch_misses: statistics.switch_misses,
+            contexts: [
+                statistics.prediction_isolations,
+                statistics.native_table_switches,
+            ],
             branch_misses: statistics.branch_misses,
             stamped: {
                 let mut stamped = [0; chain::STAMP_COUNTS + 11];
@@ -2774,6 +2940,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 .as_ref()
                 .map_or_else(Default::default, |timing| timing.levels),
             installs: self.install_causes(),
+            amx: self.amx_counts(),
         }
     }
 

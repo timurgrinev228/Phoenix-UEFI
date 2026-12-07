@@ -195,8 +195,15 @@ const REPORT_PARTS: u64 = 50;
 pub(super) const TIMER_WORK: u64 = 1 << 18;
 
 /// The latest a busy PE's timer interrupt comes: one in this many parts of
-/// a second after the previous one, about a scheduler quantum.
+/// a second after the previous one, about a scheduler quantum, unless the
+/// boot sets another delay ([`SharedClock::set_timer_delay`]). It binds a PE
+/// slower than [`TIMER_WORK`] in that time, 26 MIPS at 10 ms; a faster one's
+/// timers wait only its share of work, 2.6 ms at 100 MIPS. A shorter delay
+/// would bring a slow PE's timers closer to their deadlines and spend more
+/// of its time on them, which is what the gate keeps from starving it.
 pub(super) const TIMER_DELAY_HZ: u64 = 100;
+/// [`TIMER_DELAY_HZ`]⁻¹ in microseconds.
+pub(super) const TIMER_DELAY_MICROS: u64 = 1_000_000 / TIMER_DELAY_HZ;
 
 /// No ceiling, or no stop.
 const UNBOUNDED: u64 = u64::MAX;
@@ -230,6 +237,13 @@ pub struct SharedClock {
     /// latest a busy PE's timer interrupt comes.
     stall: AtomicU64,
     timer_delay: AtomicU64,
+    /// That delay in microseconds, and the count's frequency once seeded.
+    timer_delay_micros: AtomicU64,
+    frequency: AtomicU64,
+    /// Since the last [`Self::take_timer_gates`]: the timer interrupts its
+    /// PEs took, those the gate held past their deadline, the counts it
+    /// held them in all, and the longest hold.
+    timer_gates: TimerGates,
     /// [`SPIN_MILLIS`] and [`LEASE_MILLIS`] in counts.
     spin_limit: AtomicU64,
     lease: AtomicU64,
@@ -262,6 +276,12 @@ pub struct SharedClock {
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct Summary(AtomicU64);
+
+/// [`SharedClock::timer_gates`], on a cache line of its own: taken, held,
+/// held counts, longest hold.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct TimerGates([AtomicU64; 4]);
 
 /// What one read of a [`SharedClock`] saw: its offset, its lag, the host
 /// count its slew steps from, and the host's counter then.
@@ -330,6 +350,9 @@ impl SharedClock {
                 .collect(),
             stall: AtomicU64::new(0),
             timer_delay: AtomicU64::new(0),
+            timer_delay_micros: AtomicU64::new(TIMER_DELAY_MICROS),
+            frequency: AtomicU64::new(0),
+            timer_gates: TimerGates::default(),
             spin_limit: AtomicU64::new(0),
             lease: AtomicU64::new(0),
             stalled: AtomicU64::new(0),
@@ -639,8 +662,8 @@ impl SharedClock {
         self.next_scan.0.store(0, Ordering::Relaxed);
         self.stall
             .store(frequency * STALL_MILLIS / 1000, Ordering::Relaxed);
-        self.timer_delay
-            .store(frequency / TIMER_DELAY_HZ, Ordering::Relaxed);
+        self.frequency.store(frequency, Ordering::Relaxed);
+        self.store_timer_delay();
         self.spin_limit
             .store(frequency * SPIN_MILLIS / 1000, Ordering::Relaxed);
         self.lease
@@ -715,6 +738,49 @@ impl SharedClock {
     /// since the last call.
     pub fn take_leased(&self) -> u64 {
         self.leased.swap(0, Ordering::Relaxed)
+    }
+
+    /// Hold a busy PE's timer interrupts at most `micros` after its last
+    /// one (`--timer-delay-us`), in place of [`TIMER_DELAY_HZ`]⁻¹, from each
+    /// PE's next timer interrupt on.
+    pub fn set_timer_delay(&self, micros: u64) {
+        self.timer_delay_micros.store(micros, Ordering::Relaxed);
+        self.store_timer_delay();
+    }
+
+    /// The latest a busy PE's timer interrupt comes, in microseconds.
+    pub fn timer_delay_micros(&self) -> u64 {
+        self.timer_delay_micros.load(Ordering::Relaxed)
+    }
+
+    /// The delay in counts, once the frequency is known.
+    fn store_timer_delay(&self) {
+        let frequency = u128::from(self.frequency.load(Ordering::Relaxed));
+        let micros = u128::from(self.timer_delay_micros());
+        self.timer_delay
+            .store((frequency * micros / 1_000_000) as u64, Ordering::Relaxed);
+    }
+
+    /// A PE took a timer interrupt the gate held `held` counts past its
+    /// deadline, 0 for none.
+    fn note_timer(&self, held: u64) {
+        let [taken, holds, counts, longest] = &self.timer_gates.0;
+        taken.fetch_add(1, Ordering::Relaxed);
+        if held != 0 {
+            holds.fetch_add(1, Ordering::Relaxed);
+            counts.fetch_add(held, Ordering::Relaxed);
+            longest.fetch_max(held, Ordering::Relaxed);
+        }
+    }
+
+    /// Since the last call: the timer interrupts every PE took, those the
+    /// gate held past their deadline, the counts it held them in all, and
+    /// the longest hold.
+    pub fn take_timer_gates(&self) -> [u64; 4] {
+        self.timer_gates
+            .0
+            .each_ref()
+            .map(|count| count.swap(0, Ordering::Relaxed))
     }
 
     /// The counts in a millisecond, once seeded.
@@ -892,36 +958,6 @@ struct TimerGate {
     waited: bool,
 }
 
-/// Who last wrote `Count::last`, for the UEFI boot diagnostic.
-pub(super) static LAST_HOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub(super) static WRITE_IDX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-pub(super) static WRITE_ID: [core::sync::atomic::AtomicU32; 4] = [
-    core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
-    core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0),
-];
-pub(super) static WRITE_VAL: [core::sync::atomic::AtomicU64; 4] = [
-    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-    core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0),
-];
-fn tag_write(id: u32, value: u64) {
-    let slot = WRITE_IDX.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 4;
-    WRITE_ID[slot].store(id, core::sync::atomic::Ordering::Relaxed);
-    WRITE_VAL[slot].store(value, core::sync::atomic::Ordering::Relaxed);
-}
-pub(super) static LAST_WRITE_HOST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub(super) static LAST_WRITE_SCALED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub(super) static LAST_WRITE_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub(super) static LAST_WRITE_VALUE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-pub(super) static LAST_WRITER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-
-/// Last native-branch count from `read_at`, for boot diagnostics.
-pub(super) static ALIGN: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-
-/// Last wrapped CountState offset replaced by a saturating one, for boot diag.
-pub(super) static OFFSET_FIX: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-
 #[derive(Debug)]
 pub(super) struct Clock {
     /// Host counts the guest is behind.
@@ -934,9 +970,8 @@ pub(super) struct Clock {
     /// This reader's last count, which no later read precedes, and its
     /// TSC scale (`register_read::count_thunk`).
     count: Count,
-    /// The count published by the native reader, independent of any
-    /// serialized/shared clock state.
-    last_published: u64,
+    /// How many counts a block of a serialized slice accounts for.
+    ticks_per_block: u64,
     /// The running slice, when a serialized PE runs: its host start, start
     /// block count and the PEs sharing the round.
     slice: Option<Slice>,
@@ -952,7 +987,7 @@ impl Default for Clock {
             lead: 0,
             own,
             count: Count::default(),
-            last_published: 0,
+            ticks_per_block: TICKS_PER_BLOCK,
             slice: None,
             shared: None,
         }
@@ -996,15 +1031,6 @@ impl Clock {
 
     /// The count now.
     pub(super) fn read(&mut self, mut counter: impl Counter) -> u64 {
-        if self.count.per_tsc != 0 {
-            // A native TSC-backed publication owns the count in this
-            // single-PE handoff. The serialized shared clock would overwrite
-            // the scaled value with a stale offset, which then clamps the
-            // guest's inline count read and freezes its delay loop.
-            let count = self.read_at(counter());
-            self.last_published = count;
-            return count;
-        }
         let count = match &mut self.shared {
             Some(attachment) => {
                 let (count, seen) = attachment.clock.read(&mut counter);
@@ -1013,7 +1039,7 @@ impl Clock {
             }
             None => return self.read_at(counter()),
         };
-        self.count.last = count.max(self.count.last); tag_write(5, self.count.last);
+        self.count.last = count.max(self.count.last);
         self.count.last
     }
 
@@ -1029,32 +1055,10 @@ impl Clock {
 
     /// The serialized count at host counter value `host`.
     fn read_at(&mut self, host: u64) -> u64 {
-        if self.count.per_tsc != 0 {
-            // A host sample before `base` is no reason to wrap into a
-            // huge, negative-looking count: treat it as time before the
-            // rebase and let `last` hold. A rebase resets both counts in
-            // `native()`, so no stale clamp needs a heuristic here.
-            let scaled = ((host.saturating_sub(self.count.base) as u128
-                * self.count.per_tsc as u128) >> 64) as u64;
-            // The published count is a floor too: clearing the reader's
-            // clamp before a run must not let a later read go back.
-            let offset = self.own.offset.load(core::sync::atomic::Ordering::Relaxed);
-            let count = scaled.saturating_add(offset);
-            ALIGN.store(count, core::sync::atomic::Ordering::Relaxed);
-            self.count.last = count.max(self.count.last); tag_write(7, self.count.last);
-            LAST_WRITE_HOST.store(host, core::sync::atomic::Ordering::Relaxed);
-            LAST_WRITE_SCALED.store(scaled, core::sync::atomic::Ordering::Relaxed);
-            LAST_WRITE_BASE.store(self.count.base, core::sync::atomic::Ordering::Relaxed);
-            LAST_WRITE_VALUE.store(self.count.last, core::sync::atomic::Ordering::Relaxed);
-            LAST_HOST.store(host, core::sync::atomic::Ordering::Relaxed);
-            LAST_WRITER.store(1, core::sync::atomic::Ordering::Relaxed);
-            return count;
-        }
         self.count.last = host
             .saturating_add(self.lead)
             .saturating_sub(self.lag)
             .max(self.count.last);
-        tag_write(8, self.count.last);
         self.count.last
     }
 
@@ -1096,8 +1100,7 @@ impl Clock {
             // an earlier slice may still hold `count` above host minus lag.
             let adjusted = host.saturating_add(self.lead).saturating_sub(self.lag);
             self.lead += deadline - adjusted;
-            self.count.last = deadline; tag_write(9, deadline);
-            LAST_WRITER.store(3, core::sync::atomic::Ordering::Relaxed);
+            self.count.last = deadline;
             self.sync();
         }
     }
@@ -1134,7 +1137,7 @@ impl Clock {
         };
         let allowed = blocks
             .saturating_sub(slice.blocks)
-            .saturating_mul(TICKS_PER_BLOCK)
+            .saturating_mul(self.ticks_per_block)
             / slice.share;
         let elapsed = host
             .saturating_sub(slice.host)
@@ -1443,12 +1446,16 @@ impl Clock {
     /// instructions retired. Attached and busy since the last one, its
     /// timers next signal once it has had the time to retire
     /// [`TIMER_WORK`] more at the rate it ran since, and no later than the
-    /// timer delay; one that waited meanwhile had time to spare.
-    pub(super) fn timer_taken(&mut self, count: u64, retired: u64) {
+    /// timer delay; one that waited meanwhile had time to spare. The shared
+    /// clock counts the interrupt, and how long the gate held it past its
+    /// timers' `deadline` ([`SharedClock::take_timer_gates`]).
+    pub(super) fn timer_taken(&mut self, count: u64, retired: u64, deadline: Option<u64>) {
         let Some(attachment) = &mut self.shared else {
             return;
         };
         let gate = &mut attachment.timers;
+        let held = deadline.map_or(0, |deadline| gate.until.saturating_sub(deadline));
+        attachment.clock.note_timer(held);
         let delay = attachment.clock.timer_delay.load(Ordering::Relaxed);
         let spacing = match gate.taken {
             Some((then, before)) if !gate.waited => {
@@ -1465,85 +1472,29 @@ impl Clock {
         };
     }
 
-    /// Advance the last published guest count from a host counter sample,
-    /// without rebasing the native reader. Neither publication goes back,
-    /// even when `host` precedes `base` or the shared count held earlier.
-    pub(super) fn advance(&mut self, host: u64) {
-        let scaled = (self.count.per_tsc != 0).then(|| {
-            ((host.saturating_sub(self.count.base) as u128 * self.count.per_tsc as u128) >> 64)
-                as u64
-        });
-        let value = scaled.map_or_else(|| self.read_at(host), |scaled| scaled);
-        let published = value.max(self.last_published);
-        self.count.last = published.max(self.count.last);
-        self.last_published = published;
-        tag_write(10, published);
-        LAST_WRITER.store(2, core::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Use this PE's own zeroed CountState for the native reader instead of
-    /// a shared one whose ceiling/offset can clamp the TSC count to garbage.
-    pub(super) fn detach_shared_for_native(&mut self) {
-        self.shared = None;
-        self.own.offset.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.own.ceiling.store(UNBOUNDED, core::sync::atomic::Ordering::Relaxed);
-        self.publish_state();
-    }
-
-    /// Clear the native reader's clamp before a run: a previous native
-    /// `read_count` may have written a stale value into it. This does not
-    /// lower the published count that [`Self::last`] reports.
-    pub(super) fn clear_native_clamp(&mut self) {
-        self.count.last = 0;
-    }
-
-    /// Address of this reader's `Count`, for the boot diagnostic.
-    pub(super) fn count_ptr(&self) -> u64 {
-        &self.count as *const _ as u64
-    }
-
-    /// Native reader state: base, per-TSC scale, last published count (as
-    /// [`Self::last`] reports it), and the last write's host/scaled/value.
-    pub(super) fn debug_state(&self) -> (u64, u64, u64, u64, u64, u64) {
-        use core::sync::atomic::Ordering::Relaxed;
-        (
-            self.count.base,
-            self.count.per_tsc,
-            self.last(),
-            LAST_WRITE_HOST.load(Relaxed),
-            LAST_WRITE_SCALED.load(Relaxed),
-            LAST_WRITE_VALUE.load(Relaxed),
-        )
-    }
-
     /// The last count read.
     pub(super) fn last(&self) -> u64 {
-        if self.count.per_tsc != 0 {
-            self.last_published
-        } else {
-            self.count.last
-        }
+        self.count.last
     }
 
     /// Native count reads at the host counter `((tsc - base) * per_tsc) >>
     /// 64` ([`super::Host::tsc_counter`]): where they find this reader.
-    /// The base and scale are published as one pair; with no scale there is
-    /// no base either. A rebase forgets both the reader's clamp and the
-    /// count published under the old base.
     pub(super) fn native(&mut self, (base, per_tsc): (u64, u64)) {
-        use core::sync::atomic::Ordering::Relaxed;
-        self.count.base = if per_tsc == 0 { 0 } else { base };
+        self.count.base = base;
         self.count.per_tsc = per_tsc;
-        self.count.last = 0;
-        self.last_published = 0;
-        tag_write(11, 0);
-        LAST_WRITE_HOST.store(base, Relaxed);
-        LAST_WRITE_SCALED.store(0, Relaxed);
-        LAST_WRITE_BASE.store(self.count.base, Relaxed);
-        LAST_WRITE_VALUE.store(0, Relaxed);
-        LAST_HOST.store(base, Relaxed);
-        LAST_WRITER.store(4, Relaxed);
         self.publish_state();
+    }
+
+    /// Charge a serialized slice `ticks` counts for each block it runs, a
+    /// host-facing override of [`TICKS_PER_BLOCK`] ([`super::Host::
+    /// serialized_ticks_per_block`]).
+    pub(super) fn set_ticks_per_block(&mut self, ticks: u64) {
+        self.ticks_per_block = ticks.max(1);
+    }
+
+    #[cfg(target_os = "uefi")]
+    pub(super) fn debug_parts(&self) -> (u64, u64, u64, u64) {
+        (self.lag, self.lead, self.count.last, self.ticks_per_block)
     }
 
     /// Whether native count reads find the host counter's scale here
@@ -1566,103 +1517,11 @@ impl Clock {
     }
 
     fn sync(&mut self) {
-        let old = self.own.offset.load(Ordering::Relaxed);
-        let value = self.lead.saturating_sub(self.lag);
-        if old != value {
-            OFFSET_FIX.store(old, Ordering::Relaxed);
-        }
-        self.own.offset.store(value, Ordering::Relaxed);
+        self.own
+            .offset
+            .store(self.lead.wrapping_sub(self.lag), Ordering::Relaxed);
     }
 }
 
 #[cfg(test)]
 mod tests;
-
-/// Invariants of the native reader's publication, kept here so a counter
-/// change cannot silently reintroduce a stale clamp or a wrapped count.
-#[cfg(test)]
-mod counter_hardening_tests {
-    use super::*;
-
-    #[test]
-    fn native_rebases_paired_base_and_scale_and_resets_both_counts() {
-        let mut clock = Clock::default();
-        let scale = u64::MAX;
-        clock.native((10_000, scale));
-        assert!(clock.reads_natively());
-        assert_eq!(clock.debug_state().0, 10_000);
-        assert_eq!(clock.debug_state().1, scale);
-        clock.advance(10_100);
-        assert_eq!(clock.last(), 99);
-        assert_eq!(clock.debug_state().2, clock.last());
-
-        // A new TSC publication starts from a new base: neither the old
-        // clamp nor the old published count may survive the rebase.
-        clock.native((20_000, scale));
-        assert_eq!(clock.count.base, 20_000);
-        assert_eq!(clock.count.per_tsc, scale);
-        assert_eq!(clock.count.last, 0);
-        assert_eq!(clock.last_published, 0);
-        assert_eq!(clock.last(), 0);
-        assert_eq!(clock.debug_state().2, 0);
-        clock.advance(20_002);
-        assert_eq!(clock.last(), 1);
-        assert_eq!(clock.count.last, 1);
-
-        // With no scale the reader is gone, and so is its base.
-        clock.native((9_000, 0));
-        assert_eq!(clock.count.base, 0);
-        assert_eq!(clock.count.per_tsc, 0);
-        assert!(!clock.reads_natively());
-        assert_eq!(clock.count.last, 0);
-        assert_eq!(clock.last(), 0);
-    }
-
-    #[test]
-    fn advance_and_native_reads_never_wrap_before_base_or_lower_last() {
-        let mut clock = Clock::default();
-        let scale = u64::MAX;
-        clock.native((1_000, scale));
-        let scaled =
-            |host: u64| ((host.saturating_sub(1_000) as u128 * scale as u128) >> 64) as u64;
-        let mut previous = 0u64;
-        // A host sample before `base` is time before the rebase, not a
-        // wrapped count near u64::MAX. Every other sample only adds time.
-        for host in [1_000u64, 1_100, 900, 1_050, 1_000] {
-            let expected = previous.max(scaled(host));
-            clock.advance(host);
-            assert_eq!(clock.last(), expected);
-            assert_eq!(clock.debug_state().2, clock.last());
-            assert!(clock.count.last < 1 << 63);
-            previous = expected;
-        }
-        assert_eq!(clock.read_at(0), previous);
-        assert!(clock.read(|| 0) < 1 << 63);
-    }
-
-    #[test]
-    fn clearing_the_native_clamp_does_not_lower_the_published_count() {
-        let mut clock = Clock::default();
-        clock.native((0, u64::MAX));
-        assert_eq!(clock.read(|| 100), 99);
-        clock.clear_native_clamp();
-        assert_eq!(clock.count.last, 0);
-        assert_eq!(clock.read(|| 50), 99);
-        assert_eq!(clock.last(), 99);
-        assert_eq!(clock.debug_state().2, 99);
-    }
-
-    #[test]
-    fn a_large_forward_jump_is_time_not_a_stale_clamp() {
-        let mut clock = Clock::default();
-        let scale = u64::MAX;
-        clock.native((0, scale));
-        let scaled = |host: u64| ((host as u128 * scale as u128) >> 64) as u64;
-        assert_eq!(clock.read(|| 100), scaled(100));
-        let jumped = 100 + (1 << 40);
-        assert_eq!(clock.read(|| jumped), scaled(jumped));
-        assert_eq!(clock.last(), scaled(jumped));
-        assert!(clock.last() > 1 << 39);
-        assert_eq!(clock.debug_state().2, clock.last());
-    }
-}

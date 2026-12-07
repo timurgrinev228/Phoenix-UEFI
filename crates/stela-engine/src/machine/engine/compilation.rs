@@ -77,9 +77,13 @@ pub(super) fn grow_table(
 impl<H: Host, D: Devices> Machine<H, D> {
     pub(super) fn fetch_block(&mut self, pc: u64, single: bool) -> Result<Fetched, Stop> {
         self.linked_at_install = None;
-        let context = self.current_variant(single, false);
+        let (context, context_id) = self.fetch_variant(single);
+        // The numbers of the fetch's variant in either page guard, for every
+        // page the fetch takes ([`Self::numbered_page_variant`]).
+        let mut numbers: PageNumbers = [None; 2];
+        numbers[usize::from(context.guarded_page)] = Some(context_id);
         let el = self.cpu.pstate.el | u8::from(self.cpu.pstate.guarded) << 4;
-        let contexts = self.contexts(el, context);
+        let contexts = self.numbered_contexts(el, context, context_id);
         self.chain.set_contexts(contexts);
         if !self.dropped_refills.is_empty() || !self.refills.is_empty() {
             let refilling = self.host.counter();
@@ -87,7 +91,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 self.refill_dropped(contexts);
             }
             if !self.refills.is_empty() {
-                self.refill_pages(el, context);
+                self.refill_pages(el, context, &mut numbers);
             }
             self.statistics.refill_ticks += self.host.counter().wrapping_sub(refilling);
         }
@@ -148,19 +152,19 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // non-global fetch): the page is recorded, and dispatchers look
         // up, in their successors.
         if self.translation_generation != generation {
-            let contexts = self.contexts(el, context);
+            let contexts = self.numbered_contexts(el, context, context_id);
             self.chain.set_contexts(contexts);
         }
         let current = Variant {
             guarded_page: self.fetch_guarded(pc),
             ..context
         };
-        let variant = self.page_variant(current, physical);
+        let (variant, variant_id) = self.numbered_page_variant(current, physical, &mut numbers);
         // The block another context, address space or fetch of the frame
         // recorded: what a TLBI ALL or a process switch leaves.
-        if !single && let Some(id) = self.known_variant(variant) {
+        if !single && let Some(id) = variant_id {
             let key = self.block_key(physical, id);
-            self.translate_leaf(pc, key, physical, current);
+            self.numbered_leaf(pc, key, physical, current, &mut numbers);
             let table = &self.code.table;
             let target = table.find(table.slot(pc, key), pc, key);
             // Every release of a block forgets its entries; the block is
@@ -191,9 +195,18 @@ impl<H: Host, D: Devices> Machine<H, D> {
             self.entered(entry.block);
             return Ok(Fetched::Block(entry.block));
         }
-        let indexed = self
-            .known_variant(variant)
+        let mut indexed = variant_id
+            .or_else(|| self.known_variant(variant))
             .and_then(|id| self.code.find(pc, physical, id));
+        // Another address of the frame holds the block's code already: an
+        // alias runs it ([`super::share_aliases`]).
+        if indexed.is_none()
+            && self.share.on
+            && !single
+            && let Some(id) = variant_id.or_else(|| self.known_variant(variant))
+        {
+            indexed = self.share_on_miss(pc, physical, id)?;
+        }
         self.statistics.fetches[if indexed.is_some() { 3 } else { 4 }] += 1;
         let index = match indexed {
             Some(index) => index,
@@ -227,7 +240,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
         });
         if !single {
             let key = self.block_key(physical, self.code.blocks[index].variant);
-            self.translate_leaf(pc, key, physical, current);
+            self.numbered_leaf(pc, key, physical, current, &mut numbers);
         }
         self.remember_or_link(pc, index);
         self.entered(index);
@@ -308,18 +321,67 @@ impl<H: Host, D: Devices> Machine<H, D> {
         let walk = self.cached_fetch(pc);
         let global = walk.is_none_or(|walk| walk.global);
         let shared = walk.is_some_and(|walk| walk.global);
-        self.take_page(pc, key, Taken::Fetch, global, shared);
+        let record = self.fetch_record(pc);
+        self.take_page(pc, key, Taken::Fetch, global, shared, record);
     }
 
     /// [`Self::translate_page`] for the fetch at `pc` of the frame
     /// `physical` in `current` (its variant before the page's own:
     /// `page_variant`), then the other pages of its leaf
     /// ([`Self::take_leaf_pages`]).
+    #[cfg(test)]
     pub(super) fn translate_leaf(&mut self, pc: u64, key: u64, physical: u64, current: Variant) {
+        self.numbered_leaf(pc, key, physical, current, &mut [None; 2]);
+    }
+
+    /// `translate_leaf` with what the fetch numbered of its variant
+    /// (`numbers`, [`Self::numbered_page_variant`]).
+    fn numbered_leaf(
+        &mut self,
+        pc: u64,
+        key: u64,
+        physical: u64,
+        current: Variant,
+        numbers: &mut PageNumbers,
+    ) {
         self.translate_page(pc, key);
         if let Some(walk) = self.cached_fetch(pc) {
-            self.take_leaf_pages(pc, physical, walk.size, current, walk.global);
+            let record = self.fetch_record(pc);
+            let leaf = Leaf {
+                size: walk.size,
+                global: walk.global,
+                record,
+            };
+            self.take_leaf_pages(pc, physical, leaf, current, numbers);
         }
+    }
+
+    /// `page_variant(current, physical)` and its number, through `numbers`:
+    /// those of `current` in an unguarded and a guarded page, as far as
+    /// known, which every page the page's sets leave alone shares. A fetch
+    /// numbers its variant once, and each page it and its refills take only
+    /// where a set gives the page a variant of its own. `numbers` hold for
+    /// the one variant `current` is in either guard.
+    pub(super) fn numbered_page_variant(
+        &self,
+        current: Variant,
+        physical: u64,
+        numbers: &mut PageNumbers,
+    ) -> (Variant, Option<VariantId>) {
+        let (variant, touched) = self.page_variant_of(current, physical);
+        if touched {
+            return (variant, self.known_variant(variant));
+        }
+        let number = &mut numbers[usize::from(variant.guarded_page)];
+        if number.is_none() {
+            *number = self.known_variant(variant);
+        }
+        debug_assert_eq!(
+            *number,
+            self.known_variant(variant),
+            "numbers of another variant"
+        );
+        (variant, *number)
     }
 
     /// Give the ITLB the other 4 KiB pages of the [`LEAF_FILL`] granule
@@ -332,14 +394,19 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// the ITLB holds already are left to their own fetch. A TLBI by VA of
     /// any of them reaches all: the fetch recorded the whole leaf
     /// (`fetched_through`). `current` is the fetch's variant before each
-    /// page's own (`page_variant`).
+    /// page's own (`page_variant`). `record` is the walk's, which each
+    /// page's entry is kept with (`tlbi_keep.rs`).
     fn take_leaf_pages(
         &mut self,
         pc: u64,
         physical: u64,
-        size: u64,
+        Leaf {
+            size,
+            global,
+            record,
+        }: Leaf,
         current: Variant,
-        global: bool,
+        numbers: &mut PageNumbers,
     ) {
         let span = size.min(LEAF_FILL);
         if span <= FETCH_PAGE {
@@ -356,12 +423,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 continue;
             }
             let other_frame = frame.wrapping_add(other).wrapping_sub(page);
-            let variant = self.page_variant(current, other_frame);
-            let Some(id) = self.known_variant(variant) else {
+            let (_, Some(id)) = self.numbered_page_variant(current, other_frame, numbers) else {
                 continue;
             };
             let key = self.block_key(other_frame, id);
-            self.take_page(other, key, Taken::Leaf, global, global);
+            self.take_page(other, key, Taken::Leaf, global, global, record);
         }
     }
 
@@ -369,11 +435,26 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// was `taken` ([`Taken`]). `global` marks a page whose walk ended in
     /// a global leaf ([`chain::LookupEntry::global_page`]), or may have;
     /// `shared` puts a lower-half page whose walk did in the context every
-    /// address space shares ([`Self::itlb_context`]).
-    fn take_page(&mut self, pc: u64, key: u64, taken: Taken, global: bool, shared: bool) {
+    /// address space shares ([`Self::itlb_context`]). With `--tlbi-keep on`
+    /// the entry is kept with `record`, the walk it came from, or its
+    /// context marked unverifiable without one (`tlbi_keep.rs`).
+    fn take_page(
+        &mut self,
+        pc: u64,
+        key: u64,
+        taken: Taken,
+        global: bool,
+        shared: bool,
+        record: Option<tlbi_keep::WalkRecord>,
+    ) {
         debug_assert!(global || !shared, "only a global page is shared");
         let half = chain::half(pc);
         let context = self.itlb_context(pc, shared);
+        // No context until a fetch takes its own (`keep_spaces`): an entry
+        // there would be found by every later run in it.
+        if context == contexts::VOID {
+            return;
+        }
         let page = pc & !(FETCH_PAGE - 1);
         let slot = self.itlb.page_slot(pc, context);
         let entry = match global {
@@ -382,6 +463,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
         };
         let held = self.itlb.find(slot, page, context);
         if held == entry {
+            if self.tlbi_keep.on && record.is_some() {
+                self.note_kept_fill(page, context, record);
+            }
             return;
         }
         let held_page = held.pc == page && held.key == context;
@@ -418,19 +502,31 @@ impl<H: Host, D: Devices> Machine<H, D> {
         if resident.pc == page && resident.key != context && !self.live_context(resident.key) {
             self.itlb.set(slot, entry);
         } else {
+            // A context no lookup reaches any more gives its place first
+            // (`insert_over`): a dead resident leaves rather than a live
+            // neighbour.
+            let contexts = self.chain.contexts();
+            let spaces = &self.spaces;
+            let dead = |key: u64| {
+                !contexts.contains(&key) && !spaces.iter().any(|s| s.live(key).is_some())
+            };
             // What the resident's move takes the place of, unless it is the
-            // page's own older entry.
+            // page's own older entry, or the dead resident itself leaves.
             let lost = self.itlb.entry(slot ^ 1);
             if resident.key != 0
                 && (resident.pc, resident.key) != (page, context)
+                && !dead(resident.key)
                 && lost.key != 0
                 && (lost.pc, lost.key) != (page, context)
-                && (self.chain.contexts().contains(&lost.key) || self.live_context(lost.key))
+                && !dead(lost.key)
             {
                 self.statistics.itlb_drops[0] += 1;
                 note_itlb_ghost(&mut self.itlb_ghosts, &lost, ItlbMiss::Evicted);
             }
-            self.itlb.insert(slot, entry);
+            self.itlb.insert_over(slot, entry, &dead);
+        }
+        if self.tlbi_keep.on {
+            self.note_kept_fill(page, context, record);
         }
     }
 
@@ -690,15 +786,20 @@ impl<H: Host, D: Devices> Machine<H, D> {
     /// faults or that the host refuses is left to its fetch. `el` (with
     /// the guarded level) and `context` are what the fetch runs in. A walk
     /// that forgets contexts ends it, and the fetch takes its contexts
-    /// anew.
-    pub(super) fn refill_pages(&mut self, el: u8, context: Variant) {
+    /// anew. The pages are sorted, so runs of them share a leaf table: each
+    /// walk starts at the table the one before it read, when that holds its
+    /// page, as a walk cache lets hardware walk ([`mmu::WalkMemo`]). Nothing
+    /// in the batch runs guest code or changes the controls, and the walks
+    /// make no descriptor updates; the table is dropped with the batch.
+    pub(super) fn refill_pages(&mut self, el: u8, context: Variant, numbers: &mut PageNumbers) {
         let generation = self.translation_generation;
+        let mut quiet = QuietWalk::new(&self.cpu);
         for pc in core::mem::take(&mut self.refills) {
             // Taken already, with its leaf's other pages.
             if self.current_key(pc).is_some() {
                 continue;
             }
-            let Some(walk) = self.quiet_fetch_physical(pc) else {
+            let Some(walk) = self.quiet_fetch_physical(pc, &mut quiet) else {
                 continue;
             };
             if self.translation_generation != generation {
@@ -710,12 +811,23 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 guarded_page: walk.guarded,
                 ..context
             };
-            let variant = self.page_variant(current, walk.physical);
-            if let Some(id) = self.known_variant(variant) {
+            if let (_, Some(id)) = self.numbered_page_variant(current, walk.physical, numbers) {
                 let key = self.block_key(walk.physical, id);
-                self.take_page(pc, key, Taken::Refill, walk.global, walk.global);
+                self.take_page(
+                    pc,
+                    key,
+                    Taken::Refill,
+                    walk.global,
+                    walk.global,
+                    walk.record,
+                );
             }
-            self.take_leaf_pages(pc, walk.physical, walk.size, current, walk.global);
+            let leaf = Leaf {
+                size: walk.size,
+                global: walk.global,
+                record: walk.record,
+            };
+            self.take_leaf_pages(pc, walk.physical, leaf, current, numbers);
         }
     }
 
@@ -778,6 +890,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
         variant: Variant,
         available: usize,
     ) -> Result<Option<Fetched>, Stop> {
+        // Only tier 1 compiles here, and only what compiles here reaches the
+        // translation store: tier 2 ([`super::tier2`]) installs its own.
+        debug_assert!(!variant.system.traces, "tier-2 code is never stored");
         let whole = available == source_window(pc, variant);
         let page = pc & !(FETCH_PAGE - 1);
         let offset = (pc - page) as usize;
@@ -800,6 +915,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // Blocks end before a device site, which no entry context names:
         // the store neither gives nor takes its page's blocks.
         let sited = !variant.single && self.page_has_device_sites(physical);
+        if let Some(fetched) = self.hle_compile(pc, physical, variant, source)? {
+            return Ok(Some(fetched));
+        }
         let reading = self.host.counter();
         let stored = match variant.single || sited {
             true => None,
@@ -893,14 +1011,14 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 }
             }
             // The same page content, compiled at another address of this
-            // boot: its kept entry, rebased to this page.
-            // A block the ring took away and the guest runs again: its
-            // form is kept, and its next return relocated from it.
-            let again = self.ring_took(pc, physical, variant);
+            // boot: its kept entry, rebased to this page. A page installed
+            // at two addresses keeps the form of each block compiled there,
+            // for the other address and for its returns.
+            let shared = self.code.rebases.shared(physical);
             match self
                 .code
                 .rebases
-                .look(key, offset as u16, context, pc, again)
+                .look(key, offset as u16, context, pc, shared)
             {
                 super::rebase::Found::Entry(entry, origin) => {
                     if entry.input.len() > available && !whole {
@@ -1113,20 +1231,108 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
     }
 
+    /// [`Self::current_variant`] of a fetch (`single` or not, in no guarded
+    /// page) and its number, kept while what they derive from holds: the
+    /// memory checks and native System features as derived last (a change
+    /// of either derives them anew, which moves `derived_version`), FP's
+    /// trap, SVCR.SM, the timing tier and the registry.
+    pub(super) fn fetch_variant(&mut self, single: bool) -> (Variant, VariantId) {
+        let fp = self.floating_point_enabled();
+        if self.memory_checks.is_none() {
+            self.memory_checks();
+        }
+        if self.native_system.is_none() {
+            self.native_system();
+        }
+        let inputs = FetchInputs {
+            version: self.derived_version,
+            registry: Arc::as_ptr(&self.variants) as usize,
+            fp,
+            single,
+            scalable: self
+                .cpu
+                .scalable
+                .is_some()
+                .then(|| self.cpu.svcr() & 1 != 0),
+            timing: self.cpu.pstate.dit && self.timing_target().is_some(),
+        };
+        if let Some((held, variant, id)) = self.fetch_variant
+            && held == inputs
+        {
+            debug_assert_eq!(variant, self.current_variant(single, false));
+            return (variant, id);
+        }
+        let variant = self.current_variant(single, false);
+        let id = self.variant_id(variant);
+        self.fetch_variant = Some((inputs, variant, id));
+        (variant, id)
+    }
+
     /// `variant`'s id, added to [`Self::variants`] the first time by
     /// whichever machine of the board meets it first.
     pub(super) fn variant_id(&mut self, variant: Variant) -> VariantId {
-        let id = self
-            .variants
-            .find_or_add(variant, || true)
-            .expect("a bounded set of variants");
-        VariantId(id as u32)
+        if let Some(id) = self.remembered_variant(&variant) {
+            return id;
+        }
+        let id = VariantId(
+            self.variants
+                .find_or_add(variant, || true)
+                .expect("a bounded set of variants") as u32,
+        );
+        self.remember_variant(variant, id);
+        id
     }
 
     /// `variant`'s id, once [`Self::variant_id`] gave it one: for a block
     /// compiled in it, or a context made in it ([`Self::context_salt`]).
     pub(super) fn known_variant(&self, variant: Variant) -> Option<VariantId> {
-        self.variants.find(&variant).map(|at| VariantId(at as u32))
+        if let Some(id) = self.remembered_variant(&variant) {
+            return Some(id);
+        }
+        let id = VariantId(self.variants.find(&variant)? as u32);
+        self.remember_variant(variant, id);
+        Some(id)
+    }
+
+    /// `variant`'s id if [`Machine::variant_memo`] holds it. The fields
+    /// that tell a fetch's variants apart are compared before the whole,
+    /// in place: an entry is a few hundred bytes.
+    fn remembered_variant(&self, variant: &Variant) -> Option<VariantId> {
+        let memo = &self.variant_memo;
+        // Numbers are a registry's: a machine given another (a test's board
+        // sharing one) forgets those of the one before.
+        let current = Arc::as_ptr(&self.variants) as usize;
+        if memo.registry.get() != current {
+            memo.registry.set(current);
+            for held in &memo.entries {
+                held.set(None);
+            }
+            return None;
+        }
+        memo.entries.iter().find_map(|held| {
+            // SAFETY: the memo is this machine's alone (a `Cell` is not
+            // `Sync`), and nothing sets it while this reference lives.
+            let (held, id) = unsafe { &*held.as_ptr() }.as_ref()?;
+            (held.guarded_page == variant.guarded_page
+                && held.translated == variant.translated
+                && held.single == variant.single
+                && held.fp == variant.fp
+                && held.checks == variant.checks
+                && held == variant)
+                .then_some(*id)
+        })
+    }
+
+    /// Remember that `variant` is numbered `id`, in place of the entry the
+    /// memo took longest ago.
+    fn remember_variant(&self, variant: Variant, id: VariantId) {
+        let memo = &self.variant_memo;
+        if memo.registry.get() != Arc::as_ptr(&self.variants) as usize {
+            return;
+        }
+        let next = memo.next.get();
+        memo.entries[next].set(Some((variant, id)));
+        memo.next.set((next + 1) % VARIANT_MEMO);
     }
 
     /// What block `index` was compiled for.
@@ -1149,20 +1355,23 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 .expect("a timing variant has its target"),
             false => self.target,
         };
-        let preparation = Arc::new(Preparation::new(
-            self.profile.chip,
-            self.admit_table.clone(),
-            target,
-            variant.fp,
-            variant.checks,
-            variant.scalable,
-            // A single instruction's variant leaves every PAC instruction to
-            // the engine, as it installs no thunk for one.
-            NativeSystem {
-                pointer: variant.system.pointer.filter(|_| !variant.single),
-                ..variant.system
-            },
-        ));
+        let preparation = Arc::new(
+            Preparation::new(
+                self.profile.chip,
+                self.admit_table.clone(),
+                target,
+                variant.fp,
+                variant.checks,
+                variant.scalable,
+                // A single instruction's variant leaves every PAC instruction to
+                // the engine, as it installs no thunk for one.
+                NativeSystem {
+                    pointer: variant.system.pointer.filter(|_| !variant.single),
+                    ..variant.system
+                },
+            )
+            .with_position_independent(self.share.on),
+        );
         self.preparations.insert(variant, preparation.clone());
         preparation
     }
@@ -1312,6 +1521,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
             }))
         .then(|| (code.0 + code_bytes.len() - chain::DYNAMIC_EXIT_BYTES) as u64);
         let first = self.admit(u32::from_le_bytes(source[..4].try_into().expect("a word")));
+        // A native completion's thunk names its own addresses: its block
+        // is not shared ([`super::share_aliases`]).
+        let (plain_successors, plain_dynamic) = (successors.len(), dynamic_site);
         // A device site's stub completes only a plain device load natively.
         if !single && self.installing_stub {
             successors.extend(self.complete_device_read_natively(
@@ -1341,6 +1553,18 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 (last / INSTRUCTION as usize) as u32,
             ));
         }
+        let completed = successors.len() != plain_successors || dynamic_site != plain_dynamic;
+        let position_independent = compiled.position_independent();
+        let independent = self.share.on
+            && !single
+            && position_independent
+            && !completed
+            && !self.installing_stub
+            && self.hle.installing.is_none()
+            && !self.installing_tier2;
+        if self.share.on && position_independent && !independent {
+            self.statistics.share_aliases.unshared += 1;
+        }
         // The record keeps a bit per successor; any more stay exits.
         successors.truncate(board::MAX_SUCCESSORS);
         // The slot's last block leaves its box for this one.
@@ -1362,7 +1586,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
             source_hash: source_hash(&source[..source_bytes]),
             installer: self.current as u8,
             part: shared_part(&self.code, code),
-            device_stub: self.installing_stub,
+            marks: share_aliases::Marks::new(self.installing_stub, independent),
+            hle: self.hle.installing,
+            tier2: self.installing_tier2,
         };
         let shared = Arc::clone(&self.code);
         shared.blocks.fill(slot, block);
@@ -1375,7 +1601,15 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.census_installed(pc, physical, variant, installed_bytes, instructions);
         // Another PE installed the block meanwhile: the first install wins,
         // and this one's code stays unreachable until its part goes.
-        if let Some(held) = cache.index.get(&shared.blocks, pc, physical, id) {
+        // A tier-2 block takes a tier-1 block's place instead ([`super::tier2`]):
+        // the index replaces it below, and detaches it. It loses only to
+        // another tier-2 block, or to an HLE composite ([`super::hle`]),
+        // which nothing of tier 2 replaces.
+        if let Some(held) = cache.index.get(&shared.blocks, pc, physical, id)
+            && !(self.installing_tier2
+                && !shared.blocks[held].tier2
+                && shared.blocks[held].hle.is_none())
+        {
             shared.blocks.record(slot).mark_lost();
             // Its rows go: nothing faults in a block never reached.
             shared.blocks.recovery().remove(&slot);
@@ -1432,7 +1666,22 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.note_churn(&mut cache, slot);
         if let Some(replaced) = cache.index.insert(&shared.blocks, slot) {
             // Only indexed blocks are reached, which eviction relies on.
-            self.detach(&mut cache, &[replaced as u32]);
+            // An owner's aliases go with it: its record holds the links
+            // their code takes ([`super::share_aliases`]).
+            let mut gone = alloc::vec![replaced as u32];
+            if shared.blocks[replaced].marks.independent() {
+                let aliases = self.aliases_of(replaced);
+                let frame = physical & !(FETCH_PAGE - 1);
+                cache
+                    .index
+                    .forget_marked(frame, |slot| aliases.contains(&slot));
+                gone.extend(aliases);
+            }
+            self.detach(&mut cache, &gone);
+        }
+        if independent {
+            self.note_owner(slot);
+            self.statistics.share_aliases.owners += 1;
         }
         // The fetch that compiled the block would take the lock again right
         // after, to link the direct exit of its page that waits for it or
@@ -2241,7 +2490,7 @@ impl<H: Host, D: Devices> Machine<H, D> {
             record.incarnation(),
             record.live(),
             block.installer,
-            block.device_stub,
+            block.marks.device_stub(),
             self.device_site(block.physical.wrapping_add(pc.wrapping_sub(block.pc))),
             block.pc,
             block.physical,
@@ -2342,6 +2591,18 @@ enum Taken {
 /// ITLB, when its leaf maps them all ([`Machine::take_leaf_pages`]): a
 /// 16 KiB page, the granule XNU maps code with, in 4 KiB ITLB pages.
 const LEAF_FILL: u64 = 1 << 14;
+
+/// The numbers of one variant in an unguarded page (0) and a guarded one
+/// (1), as far as known ([`Machine::numbered_page_variant`]).
+pub(super) type PageNumbers = [Option<VariantId>; 2];
+
+/// What [`Machine::take_leaf_pages`] takes of the walk of a leaf: the bytes
+/// it maps, its global bit and its record.
+struct Leaf {
+    size: u64,
+    global: bool,
+    record: Option<tlbi_keep::WalkRecord>,
+}
 
 /// The most pages one forgotten context leaves to walk again
 /// ([`Machine::refill_after`]). At 512 the cap bound: after each local TLBI

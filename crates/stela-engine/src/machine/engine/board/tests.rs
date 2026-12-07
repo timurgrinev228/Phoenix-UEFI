@@ -759,3 +759,52 @@ fn the_code_lock_counts_its_waits_and_the_report_starts_the_longest_over() {
     assert_eq!(again.lock.longest, 0, "the longest wait is per report");
     assert_eq!(again.lock.waited, report.lock.waited);
 }
+
+/// On a two-stream ring, starting retirement with spare free parts left
+/// lets the second stream advance immediately (`Advance::Moved`) instead of
+/// stalling on `Advance::Busy` while the retirement finishes.
+#[test]
+fn two_stream_ring_keeps_spare_parts_for_concurrent_advance() {
+    const PART: usize = 256;
+    let grace = Grace::new(1);
+    let ring = Ring::new(64, PART);
+    // Open TENURED once, then fill YOUNG until retirement triggers.
+    assert_eq!(
+        ring.advance(TENURED, ring.head(TENURED), &grace, None),
+        Advance::Moved
+    );
+    let retiring = loop {
+        let full = fill(&ring, YOUNG);
+        match ring.advance(YOUNG, full, &grace, None) {
+            Advance::Moved => {}
+            Advance::Retire(part, _) => break part,
+            other => panic!("unexpected advance: {other:?}"),
+        }
+    };
+    // While `retiring` has not called `retired()`, TENURED and a burst on
+    // YOUNG can both advance immediately using the two reserved spare parts.
+    let tenured_full = fill(&ring, TENURED);
+    assert_eq!(
+        ring.advance(TENURED, tenured_full, &grace, None),
+        Advance::Moved
+    );
+    let young_full = fill(&ring, YOUNG);
+    assert_eq!(
+        ring.advance(YOUNG, young_full, &grace, None),
+        Advance::Moved
+    );
+    // Now all spare parts are consumed; once `retiring` finishes,
+    // `start_retirement` immediately schedules the next part to refill the reserve.
+    ring.retired(retiring, grace.snapshot());
+    let (next, _) = ring
+        .start_retirement()
+        .expect("reserve still short after burst");
+    assert_ne!(next, retiring);
+    ring.retired(next, grace.snapshot());
+    // Refilling again brings the reserve back up to full depth.
+    let (third, _) = ring
+        .start_retirement()
+        .expect("second refill to restore 2 spare parts");
+    ring.retired(third, grace.snapshot());
+    assert!(ring.start_retirement().is_none());
+}
