@@ -15,7 +15,7 @@ mod efi;
 mod hw;
 #[cfg(target_os = "uefi")]
 mod host;
-#[cfg(feature = "linux-boot")]
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
 mod linux;
 mod interp;
 mod pe;
@@ -146,7 +146,7 @@ fn allocate_code_window(
 /// The Linux boot protocol's entry registers. `run_linux_image` owns the CPU
 /// object, so the handoff caller can only validate and report the state it
 /// will install; these fields mirror that contract exactly.
-#[cfg(feature = "linux-boot")]
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LinuxEntryState {
     x0: u64,
@@ -158,7 +158,7 @@ struct LinuxEntryState {
     tpidr: u64,
 }
 
-#[cfg(feature = "linux-boot")]
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
 fn linux_entry_state(boot: &linux::LinuxBoot) -> LinuxEntryState {
     LinuxEntryState {
         x0: boot.dtb,
@@ -175,7 +175,7 @@ fn linux_entry_state(boot: &linux::LinuxBoot) -> LinuxEntryState {
 /// is misaligned, or whose translated-code window overlaps guest RAM. A bad
 /// x0 would make Linux read its DTB from host memory; an overlapping window
 /// would let kernel page-table writes clobber native blocks.
-#[cfg(feature = "linux-boot")]
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
 fn linux_handoff_valid(boot: &linux::LinuxBoot, code_base: u64, code_bytes: usize) -> bool {
     let ram_end = match boot.ram_base.checked_add(boot.ram_size as u64) {
         Some(end) => end,
@@ -204,7 +204,7 @@ fn linux_handoff_valid(boot: &linux::LinuxBoot, code_base: u64, code_bytes: usiz
         && state.daif == 0
 }
 
-#[cfg(feature = "linux-boot")]
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
 fn log_linux_handoff(con: &Con, boot: &linux::LinuxBoot, code_base: u64, code_bytes: usize) {
     let state = linux_entry_state(boot);
     con.puts(b"LINUX handoff x0=0x");
@@ -231,13 +231,13 @@ fn log_linux_handoff(con: &Con, boot: &linux::LinuxBoot, code_base: u64, code_by
 /// Force UP boot and synchronous early printk in the staged DTB. The patch
 /// must stay inside the existing NUL-terminated string: overwriting past it
 /// would corrupt following DTB tokens. Malformed strings are left untouched.
-#[cfg(feature = "linux-boot")]
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
 const CHAIN_BOOTARGS: &[u8] =
     b"console=ttyAMA0,115200 earlycon=pl011,0x9000000 efi=noruntime";
-#[cfg(feature = "linux-boot")]
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
 const CHAIN_BOOTARGS_MAX: usize = 256;
 
-#[cfg(feature = "linux-boot")]
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
 fn patch_chain_bootargs(dtb: &[u8]) -> Option<alloc::vec::Vec<u8>> {
     let start = dtb.windows(8).position(|word| word == b"console=")?;
     let nul = dtb[start..].iter().position(|&byte| byte == 0)?;
@@ -388,12 +388,12 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     con.puts(b"\r\n");
     let _tsc = unsafe { clock::calibrate(&con, bs) };
 
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     if try_linux_boot(&con, st, bs, _tsc.freq_hz) == 0 {
         return 0;
     }
 
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     {
         linux::set_boot_services(bs_ptr);
         const STAGE_DTB: &[u8] = b"\\EFI\\arm64\\phoenix.dtb";
@@ -438,7 +438,7 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     con.puts(b" bytes from ");
     con.puts(PATH);
     con.puts(b"\r\n");
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     thunks::stage_refind_image(bytes);
 
     let Some(info) = pe::parse(bytes) else {
@@ -561,7 +561,7 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     guest.code_bytes = code_bytes;
     guest.tsc_hz = _tsc.freq_hz;
     thunks::set_start_callback(start_image_cb);
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     thunks::set_linux_boot_callback(linux_boot_cb);
 
     // 7. Run the ARM64 image through stela-engine Machine.
@@ -574,7 +574,7 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
         _tsc.freq_hz,
     );
 
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     if thunks::deferred_linux_boot() {
         thunks::clear_deferred_linux_boot();
         con.puts(b"LINUX top-level handoff\r\n");
@@ -735,7 +735,7 @@ fn run_machine(
 #[cfg(target_os = "uefi")]
 fn start_image_cb(tables: &mut thunks::GuestTables, rec: thunks::Loaded) -> u64 {
     let con = host::con();
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     {
         con.puts(b"CHAIN child entry=");
         con.hex(rec.base, 16);
@@ -1021,17 +1021,17 @@ unsafe fn run_image(
     #[cfg(all(feature = "diag", not(feature = "linux-boot")))]
     return diag_machine_loop(con, &mut machine, tables);
 
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     let mut chain_iter = 0u64;
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     let mut last_svc = thunks::svc_count();
 
     loop {
-        #[cfg(feature = "linux-boot")]
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         let stop = machine.run(0);
         #[cfg(not(feature = "linux-boot"))]
         let stop = machine.run(0);
-        #[cfg(feature = "linux-boot")]
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         {
             chain_iter += 1;
             let now = thunks::svc_count();
@@ -1065,7 +1065,7 @@ unsafe fn run_image(
                     machine.cpu.state.x[6], machine.cpu.state.x[7],
                 ];
                 let ret = thunks::svc_dispatch(tables, imm, &args);
-                #[cfg(feature = "linux-boot")]
+                #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
                 if thunks::deferred_linux_boot() {
                     thunks::slog(b"CHAIN unwind rEFInd Machine\n");
                     return 0;
@@ -1236,7 +1236,7 @@ mod tests {
         assert!(!ranges_overlap(CODE_WINDOW_BASES[0], code_bytes, 0x4000_0000, 0x1000_0000));
     }
 
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     fn sample_boot() -> linux::LinuxBoot {
         linux::LinuxBoot {
             entry: 0x4000_0000,
@@ -1247,7 +1247,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     #[test]
     fn linux_entry_state_matches_boot_protocol() {
         let boot = sample_boot();
@@ -1259,7 +1259,7 @@ mod tests {
         assert!(linux_handoff_valid(&boot, 0x7000_0000, CODE_WINDOW_PAGES * 4096));
     }
 
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     #[test]
     fn handoff_rejects_bad_dtb_entry_and_code_window() {
         let mut boot = sample_boot();
@@ -1279,7 +1279,7 @@ mod tests {
         assert!(!linux_handoff_valid(&boot, 0x7000_0000, usize::MAX));
     }
 
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     #[test]
     fn bootargs_patch_stays_inside_the_original_string() {
         let mut dtb =
@@ -1292,7 +1292,7 @@ mod tests {
         assert_eq!(&patched[dtb.len() - tail.len()..], &tail);
     }
 
-    #[cfg(feature = "linux-boot")]
+    #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     #[test]
     fn bootargs_patch_rejects_unterminated_or_oversized_strings() {
         let unterminated = b"console=ttyS0 earlyprintk".to_vec();

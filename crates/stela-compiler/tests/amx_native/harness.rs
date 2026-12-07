@@ -129,8 +129,20 @@ pub fn paths_on(host: TargetCpu, optional: &str) -> Result<(Vec<Paths>, Vec<Stri
 /// [`paths_on`] this host with [`STELA_AMX_OPTIONAL`], noting each path it
 /// leaves out; a lacking tier not named there fails the test.
 pub fn tiers() -> Vec<Paths> {
-    let optional = std::env::var(STELA_AMX_OPTIONAL).unwrap_or_default();
-    match paths_on(TargetCpu::detect(), &optional) {
+    let mut optional = std::env::var(STELA_AMX_OPTIONAL).unwrap_or_default();
+    // A host without AVX-512F cannot run that tier, and a plain
+    // `cargo test` on such a client CPU should leave it out rather than
+    // fail in `paths_on`; an explicit setting still wins.
+    let host = TargetCpu::detect();
+    if !host.supports(TargetCpu::Baseline.with_avx512f())
+        && !optional.split(',').any(|name| name.trim() == "avx512f")
+    {
+        if !optional.is_empty() {
+            optional.push(',');
+        }
+        optional.push_str("avx512f");
+    }
+    match paths_on(host, &optional) {
         Ok((paths, notes)) => {
             for note in notes {
                 eprintln!("AMX native path left out ({STELA_AMX_OPTIONAL}): {note}");

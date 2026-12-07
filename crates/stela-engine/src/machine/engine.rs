@@ -1392,6 +1392,21 @@ impl<H: Host, D: Devices> Machine<H, D> {
         self.clock.debug_parts()
     }
 
+    #[cfg(target_os = "uefi")]
+    pub fn debug_cntvct(&mut self) -> u64 {
+        let bank = timer::agt::selected(&self.cpu);
+        let now = self.now();
+        timer::count(&self.cpu, bank, now)
+    }
+
+    #[cfg(target_os = "uefi")]
+    pub fn debug_bank(&self) -> u8 {
+        match timer::agt::selected(&self.cpu) {
+            timer::agt::Bank::Arm => 0,
+            timer::agt::Bank::Apple => 1,
+        }
+    }
+
     pub fn worker_profile(&self) -> WorkerProfile {
         let profile = &self.profile;
         let withheld = identification::withheld(profile.chip, &profile.fixed);

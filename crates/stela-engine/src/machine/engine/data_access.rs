@@ -880,6 +880,26 @@ impl<H: Host, D: Devices> Machine<H, D> {
         }
     }
 
+    /// The physical address `address` translates to in the running PE's
+    /// current regime, for host-side patches of guest code: `None` when it
+    /// does not translate or the translation reaches no RAM. Nothing is
+    /// faulted or changed.
+    #[cfg(target_os = "uefi")]
+    pub fn virtual_physical(&mut self, address: u64) -> Option<u64> {
+        let controls = self.cpu.controls(self.cpu.regime());
+        let requester = self.cpu.requester();
+        match mmu::translate(
+            &controls,
+            address,
+            Access::Read,
+            requester,
+            &mut RamTables(&mut self.host),
+        ) {
+            Translated::Mapped(translation) => Some(translation.physical),
+            _ => None,
+        }
+    }
+
     /// Read `bytes.len()` bytes of guest RAM at physical `address`, for
     /// diagnostics after a stop (the panic region): `false` when it reaches
     /// no RAM; nothing is faulted or changed.

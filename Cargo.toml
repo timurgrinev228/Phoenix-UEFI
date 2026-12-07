@@ -61,6 +61,10 @@ opt-level = 2
 lto = true
 strip = true
 
+# Backtraces keep their files and lines; full debug information made a
+# test build's target directory larger and changed code generation in the
+# native compiler tests.
 [profile.dev]
 panic = "abort"
 opt-level = 0
+debug = "line-tables-only"

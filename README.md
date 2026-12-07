@@ -7,7 +7,7 @@ an ARM64 Linux kernel.
 ```
 x86-64 UEFI firmware
   -> BOOTX64.EFI (this project)
-     -> ARM64 rEFInd 0.14.2, translated by Stela
+     -> ARM64 rEFInd 0.14.2, translated by Stambha
         -> ARM64 Linux 6.12 Alpine (Image + initramfs + DTB)
 ```
 
@@ -21,14 +21,17 @@ dies before `Run /init` because host-supplied pages inside guest RAM are being
 reused by the buddy allocator, which corrupts `struct page` metadata. See
 `docs/STATUS.md` for the full snapshot and the active fix.
 
-## Translator: Stela — authorship and licence
+## Translator: Stambha — authorship and licence
 
-The ARM64 -> x86-64 JIT/AOT translator is **Stela** by **Tyler Smith**
-(`tylertms`), <https://github.com/tylertms/Stela>, licensed
-`GPL-2.0-or-later` plus upstream component licences. Stela is a translation
-based Apple Silicon layer for x86-64 PCs: it decodes AArch64/AArch64e
-instructions, maps guest registers to host registers, caches translated native
-blocks and models Apple silicon hardware.
+The ARM64 -> x86-64 JIT/AOT translator is **Stambha** by **Garvit Surana**
+(`garvitsurana271`), <https://github.com/garvitsurana271/stambha>, version
+0.6.2, licensed `GPL-2.0-or-later` plus upstream component licences. Stambha
+continues **Stela** by **Tyler Smith** (`tylertms`),
+<https://github.com/tylertms/Stela>; the vendored crates keep their original
+`stela-*` package names and licence headers. Like Stela, Stambha decodes
+AArch64/AArch64e instructions, maps guest registers to host registers, caches
+translated native blocks and models Apple silicon hardware. Its own
+measurements put it about 1.5x ahead of Stela 0.5.0 on the same workload.
 
 This repository vendors only the crates needed for the UEFI execution path:
 
@@ -39,10 +42,10 @@ This repository vendors only the crates needed for the UEFI execution path:
 | `crates/stela-contracts` | shared types and `Chip` contracts between compiler and engine |
 | `crates/stela-crypto`, `stela-formats`, `stela-fingerprint` | transitive dependencies |
 
-All Stela code remains under its original licence and authorship. Phoenix-UEFI
-adds the UEFI host layer (`src/`) and the board model; it does not claim the
-translator as its own work. See `THIRD_PARTY.md` and the licence headers in the
-vendored crates.
+All Stambha and Stela code remains under its original licence and authorship.
+Phoenix-UEFI adds the UEFI host layer (`src/`) and the board model; it does not
+claim the translator as its own work. See `THIRD_PARTY.md` and the licence
+headers in the vendored crates.
 
 ## What works
 
@@ -149,7 +152,7 @@ with a native ARM64 run, apply one exact-PC fix, rebuild and repeat.
 
 - `src/` — UEFI entry, thunks, host/device model, Linux loader, ACPI/SMBIOS,
   real-hardware slice.
-- `crates/` — vendored Stela runtime and compiler.
+- `crates/` — vendored Stambha runtime and compiler (original `stela-*` names).
 - `dts/` — device tree source for the virtual board.
 - `esp/` — local QEMU test ESP (rEFInd, ARM64 Linux, icons); created by the
   developer and ignored by git.
@@ -206,7 +209,7 @@ The kernel log is not read from `serial.log` once SWIOTLB is active; use the
 
 ## Licence
 
-Phoenix-UEFI glue code: GPL-3.0 (see `LICENSE`). Vendored Stela crates retain
-their original GPL-2.0-or-later / component licences. rEFInd and Linux are
+Phoenix-UEFI glue code: GPL-3.0 (see `LICENSE`). Vendored Stambha/Stela crates
+retain their original GPL-2.0-or-later / component licences. rEFInd and Linux are
 distributed under their own licences; their binaries are not included in the
 source tree.

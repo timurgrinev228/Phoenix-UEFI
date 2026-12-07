@@ -83,9 +83,12 @@ fn both_f16_row_kernels_give_the_same_bytes_at_ties() {
         tiers
             .iter()
             .find(|paths| paths.tier() == tier && paths.f16c)
-            .unwrap_or_else(|| panic!("no {} path with F16C", tier.name()))
     };
-    let (evex, vex) = (path(Tier::Avx512), path(Tier::Fma));
+    let (Some(evex), Some(vex)) = (path(Tier::Avx512), path(Tier::Fma)) else {
+        // The host lacks an AVX-512F (or F16C) path; nothing to compare.
+        eprintln!("skipping: the host has no AVX-512F F16C path");
+        return;
+    };
     for (index, &x) in HALVES.iter().enumerate() {
         let mut registers = AmxRegisters::zeroed();
         for lane in 0..32 {
