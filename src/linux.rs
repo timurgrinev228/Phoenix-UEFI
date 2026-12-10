@@ -2052,7 +2052,12 @@ pub fn run_linux_image(
     // Baseline rejects those accesses as UNDEFINED; the host has CMPXCHG16B.
     // The modeled Apple M2 identifies FEAT_LSE, so SLUB's pair compare-exchange
     // is a CASP and needs CX16 lowering rather than a guest UNDEFINED.
-    let target = TargetCpu::Baseline.with_atomic_load16().with_cx16();
+    // Baseline rejects the guest kernel's 32-bit LDAR use and lacks CASP
+    // lowering; every other host feature the compiler can use here comes
+    // from CPUID, so blocks run the best code this host supports.
+    let target = TargetCpu::from_cpuid(&stela_compiler::HostCpuid::read())
+        .with_atomic_load16()
+        .with_cx16();
     let mut fixed = identification::derive(chip, target, true, Speculation::NONE);
     let mut midr = false;
     for row in fixed.iter_mut() {
@@ -2660,9 +2665,12 @@ pub fn run_linux_image(
             let fast = FAST.load(Ordering::Relaxed) != 0 || in_serial_tx(machine.cpu.pc);
             if fast {
                 // A run budget is an absolute block count, not a count for
-                // this call: one more than blocks already retired is one
-                // block.
-                machine.run(machine.statistics.blocks + 1)
+                // this call. Once the shell writes, slices run a few blocks so
+                // `poll_console` samples the bounce DR between console bytes;
+                // eight keeps every byte of a busy output burst while the
+                // per-slice host cost stays off user-space compute.
+                const FAST_BLOCKS: u64 = 8;
+                machine.run(machine.statistics.blocks + FAST_BLOCKS)
             } else {
                 machine.run(block_limit)
             }

@@ -74,7 +74,7 @@ static mut GUEST_ARENA: [u64; 8192] = [0; 8192];
 /// writes cannot corrupt cached x86 code.
 const EFI_LOADER_CODE: usize = 1;
 const ALLOCATE_ADDRESS: usize = 2;
-const CODE_WINDOW_PAGES: usize = 256;
+const CODE_WINDOW_PAGES: usize = 4096;
 const CODE_WINDOW_BASES: &[u64] = &[0x7000_0000, 0x8000_0000, 0x9000_0000];
 const HANDOFF_FAIL: u64 = 0x8000_0000_0000_0002;
 const DIAG_MAX_STALLS: u64 = 64;

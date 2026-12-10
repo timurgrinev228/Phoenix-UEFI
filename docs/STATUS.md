@@ -120,14 +120,44 @@ bin  dev  etc  home  init  lib  media  mnt  newroot  opt  proc  root ...
   are not modelled.
 - The test rootfs starts `/bin/sh` directly from `inittab`. A stock rootfs
   that runs getty/login has not been exercised.
-- Boot is slow: roughly a minute of QEMU/KVM time to the shell, because every
-  translated block and every pointer-translation hook costs host exits.
+- Boot is slower than native TCG (14-16 s to the shell vs ~5 s for
+  `qemu-system-aarch64`): translated chains still cost host exits and the
+  console hooks stop the run loop per byte.
+- Plain `fastfetch` (logo on, default modules) stalls after its `Kernel`
+  line in this shim; the explicit module list
+  (`fastfetch -s os:host:kernel:memory:shell:terminal --logo none`) completes.
+  The logo's cursor-position traffic is the suspected trigger, not a kernel
+  fault: the shell stays wedged in translated kernel code.
 - No guest GIC distributor/redistributor/ITS model and no xHCI passthrough;
   the board is a minimal PL011/GIC/timer shim with CPU-side ICC only.
 - `hw-real` PCIe/APIC/EBS is implemented but unvalidated (GDT/TSS selectors,
   memory-map buffer on `ExitBootServices`, narrow PCI whitelist, WB-mapped
   MMIO config space, incomplete VT-d teardown, APs not parked).
 - No audio/Wi-Fi/GPU acceleration and no macOS guest support.
+
+## Performance
+
+Three host-side changes took the direct chain from ~45 s to the prompt and
+~17-20 s for `fastfetch` down to ~14-16 s and ~3 s (QEMU/OVMF, KVM, `-m 2048`):
+
+- The translated-code arena was 256 pages (1 MiB), i.e. 64 parts of 16 KiB.
+  The kernel's working set does not fit, so blocks retired and recompiled
+  continuously: ~812k compiles and ~32k part evictions per boot, over 90% of
+  the fetch phase and more than half of total run time. `CODE_WINDOW_PAGES`
+  is now 4096 (16 MiB); the same boot compiles ~73k blocks with a handful of
+  evictions. This is the single largest win.
+- The translator's `TargetCpu` was `Baseline`. The shim now derives it from
+  the host's own CPUID (`TargetCpu::from_cpuid(&HostCpuid::read())`) and
+  still adds the `atomic_load16`/`cx16` requirements the guest kernel needs.
+- Once console output starts, run slices were capped at one block so
+  `poll_console` can sample the one-byte bounce DR between bytes. Eight-block
+  slices keep output intact (verified with repeated long `echo` strings and
+  `fastfetch`) while removing most of the per-slice host cost from user-space
+  compute.
+
+With phase timing on (`set_step_timing`), the same boot spent ~6.5 s in
+native chains, ~3.5 s in fetch, ~0.7 s in exits and ~0.5 s in scheduling;
+the rest is OVMF, payload load and the raw handoff.
 
 ## Verification
 

@@ -25,7 +25,7 @@ pub mod wkdm;
 pub mod x86_64;
 
 pub use state::{Anchor, Anchors, ExitStack, GuestState, Limit, PageBase, Place};
-pub use target::{TargetCpu, TargetParseError};
+pub use target::{HostCpuid, TargetCpu, TargetParseError};
 
 use serde::{Deserialize, Serialize};
 
