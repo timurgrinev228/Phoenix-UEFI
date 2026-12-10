@@ -8,15 +8,15 @@ snapshot of the current tree, not a claim of real-hardware validation.
 The chain runs end-to-end:
 
 ```
-x86-64 UEFI -> BOOTX64.EFI -> translated ARM64 rEFInd 0.14.2
+x86-64 UEFI -> BOOTX64.EFI -> raw ARM64 Image (translated by Stambha)
   -> ARM64 Alpine Linux 6.12.115-0-virt -> /sbin/init
   -> /bin/sh on ttyAMA0
 ```
 
 The Alpine kernel is unmodified. It boots through memory/NUMA, SLUB, RCU,
 GICv3, timer and scheduler init, reaches userspace and starts a shell. The
-shell prompt, command echo, execution and repeated prompts were verified over
-a plain serial pty on two firmwares:
+shell prompt, command echo, execution, repeated prompts and `fastfetch` were
+verified over a plain serial pty on two firmwares:
 
 - an older known-good 4 MiB OVMF build kept outside the repository
 - `/usr/share/edk2/x64/OVMF_CODE.4m.fd` (current EDK II, needs the private
@@ -38,9 +38,10 @@ bin  dev  etc  home  init  lib  media  mnt  newroot  opt  proc  root ...
 
 | Item | Evidence / implementation |
 |---|---|
-| ARM64 rEFInd 0.14.2 | graphical menu, icons, `refind.conf`; see `docs/refind-main.png`, `docs/refind-about.png`, `docs/demo.mp4` |
+| Direct Linux entry | `Image` + `phoenix.dtb` + initramfs read from ESP, DTB bootargs patched, raw Image entered at `0x40000000`; `LINUX-BOOT ...` logs |
+| Firmware watchdog | `SetWatchdogTimer(0,...)` before handoff; the raw path never calls `ExitBootServices` |
 | PE32+ load and thunks | `src/pe.rs`, `src/thunks.rs`; `svc` slot immediates bridge AAPCS64 to Win64 |
-| rEFInd -> Linux chain | staged Image/DTB/initramfs, deferred handoff out of the nested machine; `LINUX chain ...` logs |
+| rEFInd fallback | used only when the direct Image/DTB is missing; still boots through the translated guest machine |
 | Linux userspace | `/init` mounts proc/sys/devtmpfs/devpts/shm and execs `/sbin/init`; inittab starts `/bin/sh` on `ttyAMA0` |
 | Interactive console | `~ # ` prompt, typed input echoed and executed, `ESC[6n` answered, repeated prompts |
 | Guest virtual counter | `mrs cntvct_el0` completed inline from host TSC |
@@ -55,16 +56,17 @@ bin  dev  etc  home  init  lib  media  mnt  newroot  opt  proc  root ...
 
 - **Private boot stack** (`src/main.rs`): the loader runs on a 2 MiB
   `AllocatePages` stack. Current EDK II's DxeCore stack is 128 KiB and the
-  translated rEFInd path overruns it; without this the system OVMF faults in
+  translated guest overruns it; without this the system OVMF faults in
   firmware code with a page fault near `CR2 = -0x10`.
 - **Synthetic firmware** (`src/thunks.rs`, `src/linux.rs`): guest-visible
   EDK II system table; all function pointers are SVC thunks that bridge to the
   host. `efi=noruntime` avoids the missing runtime services.
-- **Linux handoff** (`src/linux.rs`): the original Alpine `vmlinuz-virt`
-  Image is copied raw to `0x40000000` and entered with a patched DTB and
-  initramfs; boot args are `console=ttyAMA0,115200 earlycon=pl011,0x9000000
-  efi=noruntime loglevel=4 nosmp` plus the runtime patches listed below.
-  The default handoff is the raw Image; `efi-stub-boot` stays off.
+- **Linux handoff** (`src/linux.rs`): `\EFI\arm64\Image` is loaded directly
+  from the ESP, copied raw to `0x40000000` and entered with the patched
+  `phoenix.dtb` and initramfs; boot args are `console=ttyAMA0,115200
+  earlycon=pl011,0x9000000 efi=noruntime` plus the runtime patches listed
+  below. No rEFInd or EFI stub runs on the default path. The firmware
+  watchdog is disabled first because raw entry skips `ExitBootServices`.
 - **PSCI / timer / GIC**: `hvc #0` is emulated in place so the guest never
   takes an EL2 exception; core PPI 26 is acknowledged with EOI-clear to stop
   the timer interrupt storm. `inject_uart_spi` restores the saved PSTATE

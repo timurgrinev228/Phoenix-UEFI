@@ -1,19 +1,22 @@
-Phoenix-UEFI: ARM64 Alpine shell over the translated chain
+Phoenix-UEFI: ARM64 Alpine shell over the direct chain
 Captured from the QEMU serial port (-serial pty), system OVMF
 (/usr/share/edk2/x64/OVMF_CODE.4m.fd), 2026-12-10.
 
-Boot chain: x86-64 UEFI -> BOOTX64.EFI -> translated ARM64 rEFInd
+Boot chain: x86-64 UEFI -> BOOTX64.EFI -> raw ARM64 Image
 -> ARM64 Linux 6.12.115-0-virt -> /sbin/init -> /bin/sh on ttyAMA0.
 
-Time from QEMU start to the first prompt: about 69 seconds on this host.
+rEFInd is not in this chain; the shim reads Image, phoenix.dtb and the
+initramfs directly and disables the firmware watchdog before the raw entry.
+Time from QEMU start to the first prompt: about 44-49 seconds on this host.
 Control sequences (colour, ESC[6n) were stripped when saving this excerpt.
 
-~ # echo HELLO
-HELLO
-~ # uname -a
-Linux phoenix 6.12.115-0-virt #1-Alpine SMP PREEMPT_DYNAMIC 2026-11-01 10:34:06 aarch64 Linux
-~ # ls /
-bin      home     media    opt      run      sys      var
-dev      init     mnt      proc     sbin     tmp
-etc      lib      newroot  root     srv      usr
+~ # echo ALIVE2
+ALIVE2
+~ # fastfetch -s os:host:kernel:memory:shell:terminal --logo none
+OS: Alpine Linux v3.22 aarch64
+Host: MacBookPro18,4
+Kernel: Linux 6.12.115-0-virt
+Memory: 58.23 MiB / 707.08 MiB (8%)
+Shell: sh
+Terminal: vt102
 ~ #

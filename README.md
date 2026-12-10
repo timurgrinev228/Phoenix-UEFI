@@ -1,27 +1,28 @@
 # Phoenix-UEFI
 
 `BOOTX64.EFI` that boots on ordinary x86-64 UEFI firmware, then **translates
-ARM64 code at runtime** to run an ARM64 rEFInd boot manager and hand it off to
-an ARM64 Linux kernel.
+ARM64 code at runtime** to enter an ARM64 Linux kernel directly. The kernel
+payload is the raw `Image`; rEFInd stays on the ESP only as a fallback when
+the direct files are missing.
 
 ```
 x86-64 UEFI firmware
   -> BOOTX64.EFI (this project)
-     -> ARM64 rEFInd 0.14.2, translated by Stambha
-        -> ARM64 Linux 6.12 Alpine (Image + initramfs + DTB)
-           -> /sbin/init -> interactive shell on ttyAMA0
+     -> ARM64 Linux 6.12 Alpine raw Image (translated by Stambha)
+        -> /sbin/init -> interactive shell on ttyAMA0
 ```
 
 This is a research/compatibility layer, not a production bootloader. It is
 developed on QEMU/OVMF; the real-hardware slice is implemented but not
 validated.
 
-Current state: the full chain works on QEMU. The translated ARM64 rEFInd
-starts, the Alpine kernel reaches userspace, and an interactive `~ #` shell
-runs on the emulated PL011. `echo`, `uname -a`, `ls /` and repeated prompts
-have been verified over a plain serial pty with no external terminal helper.
-The ARM64 kernel itself is unmodified; the host applies a small set of
-exact-PC hooks listed in `docs/STATUS.md`.
+Current state: the direct chain works on QEMU. `BOOTX64.EFI` reads
+`\EFI\arm64\Image`, `phoenix.dtb` and the initramfs, enters the kernel and
+reaches an interactive `~ #` shell on the emulated PL011. `echo`, `uname -a`,
+`ls /`, `fastfetch` and repeated prompts have been verified over a plain
+serial pty; a pasted command may need ordinary typing pace because the
+receive path is one byte per interrupt. The ARM64 kernel itself is unmodified;
+the host applies a small set of exact-PC hooks listed in `docs/STATUS.md`.
 
 ## Translator: Stambha — authorship and licence
 
@@ -51,20 +52,21 @@ headers in the vendored crates.
 
 ## What works
 
-- **PE32+ loader**: reads `\EFI\arm64\Shell.efi`, checks `machine == AA64`,
-  relocates and copies to allocated memory, resolves the entry point.
+- **PE32+ loader (fallback)**: reads `\EFI\arm64\Shell.efi`, checks
+  `machine == AA64`, relocates and copies to allocated memory, resolves the
+  entry point.
 - **Synthetic UEFI environment**: BootServices thunks, ConOut/ConIn,
   SimpleFileSystem, File, BlockIo, GOP, LoadedImage, LoadFile2, device paths.
   Each thunk encodes its slot in an `svc` immediate and bridges AAPCS64 to
   Win64 (Microsoft x64) ABI.
-- **rEFInd chain**: the staged ARM64 rEFInd 0.14.2 image is loaded through the
-  synthetic firmware (icons and `refind.conf` resolve from its own directory).
-  Selecting the Alpine entry defers the boot out of the nested machine; the
-  raw ARM64 Image is staged with DTB/initramfs and placed at `0x40000000`.
-  Boot arguments are patched into the DTB as
-  `console=ttyAMA0,115200 loglevel=4 nosmp` (uniprocessor boot, synchronous
-  printk on the emulated PL011). The default handoff is the raw ARM64 Image;
-  `efi-stub-boot` remains off.
+- **Direct Linux boot**: reads `\EFI\arm64\Image`, `phoenix.dtb` and
+  `initramfs.cpio.gz`, patches the DTB bootargs, copies the raw Image to
+  `0x40000000` and enters it. Firmware's watchdog is disabled first because
+  the raw handoff never calls `ExitBootServices`.
+- **rEFInd fallback**: if the direct payload is missing, the staged ARM64
+  rEFInd 0.14.2 image still runs through the synthetic firmware (icons and
+  `refind.conf` resolve from its own directory), selects the Alpine entry and
+  hands the chain back to the raw Image path. `efi-stub-boot` remains off.
 - **Linux userspace**: initramfs `/init` mounts the pseudo-filesystems and
   execs `/sbin/init`; `inittab` starts a shell on `ttyAMA0`. The console
   reaches `~ # `, accepts typed commands, executes them and prompts again.
@@ -79,7 +81,7 @@ headers in the vendored crates.
   answered in one interrupt (`ESC[1;1R`) inside its 50 ms parser window.
 - **Private boot stack**: the loader runs on a 2 MiB UEFI-allocated stack.
   This is required by current EDK II builds whose 128 KiB DxeCore stack is
-  overrun by the translated rEFInd path; without it the system OVMF crashes
+  overrun by the translated guest; without it the system OVMF crashes
   in unrelated firmware code.
 - **No Apple AIC/ISP/SMC/DCP/AGX emulation**: only ACPI/SMBIOS nameplate
   spoofing (`Apple Inc.`, `MacBookPro18,4`, `Apple M1 Pro`), 4 KiB pages,
@@ -88,7 +90,8 @@ headers in the vendored crates.
 
 ## Screenshots and demo
 
-ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
+The optional rEFInd fallback still runs inside the translated synthetic
+firmware when the direct payload is absent:
 
 ![rEFInd ARM64 main menu](docs/refind-main.png)
 
@@ -187,9 +190,10 @@ git because the binaries are build products, not source.
 
 ## QEMU run (Linux chain)
 
-Run everything from the repository root. The ESP (`esp/`) must already contain
-the ARM64 rEFInd payload, the Alpine `Image`, DTB and initramfs; the command
-below only installs this project as the x86 boot entry.
+Run everything from the repository root. The ESP (`esp/`) must contain the
+Alpine `Image`, `phoenix.dtb` and `initramfs.cpio.gz`; rEFInd is optional and
+only used when those files are missing. The command below only installs this
+project as the x86 boot entry.
 
 ```bash
 mkdir -p esp/EFI/BOOT
@@ -218,7 +222,7 @@ socket are all repository-local and covered by `.gitignore`.
 
 The private boot stack is mandatory for current EDK II firmware. A build that
 skips it reaches `efi_main_inner` on the 128 KiB DxeCore stack and crashes
-with a page fault inside firmware while the translated rEFInd runs.
+with a page fault inside firmware while the translated guest runs.
 
 The kernel log is not read from `serial.log` once SWIOTLB is active; use the
 `__log_buf` dump procedure described in `docs/STATUS.md`.

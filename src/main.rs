@@ -647,14 +647,27 @@ fn built_placeholder(con: &Con, st: &SystemTable) -> Status {
     0
 }
 
-/// Optional direct-ARM64-Linux path. The feature is off by default, so the
-/// rEFInd flow above is untouched. A missing Image/DTB falls through to it.
+/// Direct ARM64 Linux boot. The raw Image is entered without rEFInd or the
+/// EFI stub; rEFInd is only a fallback when the direct payload is missing.
 #[cfg(all(target_os = "uefi", feature = "linux-boot"))]
 fn try_linux_boot(con: &Con, system_table: &SystemTable, bs: &BootServices, tsc_hz: u64) -> Status {
     linux::set_boot_services(system_table.boot_services);
 
+    // The raw Image handoff never goes through ExitBootServices, so firmware's
+    // watchdog would reset the machine after its default timeout. Disable it
+    // before userspace starts. Slot 30 is SetWatchdogTimer in EFI 2.x.
+    let watchdog = bs.slot(30);
+    if watchdog != 0 {
+        type SetWatchdogFn =
+            extern "efiapi" fn(usize, u64, usize, *mut core::ffi::c_void) -> usize;
+        let set_watchdog: SetWatchdogFn = unsafe { core::mem::transmute(watchdog) };
+        if set_watchdog(0, 0, 0, core::ptr::null_mut()) == 0 {
+            con.puts(b"LINUX-BOOT: watchdog disabled\r\n");
+        }
+    }
+
     const IMAGE_PATHS: &[&[u8]] = &[b"\\EFI\\arm64\\Image", b"\\Image"];
-    const DTB_PATHS: &[&[u8]] = &[b"\\EFI\\arm64\\linux.dtb", b"\\linux.dtb"];
+    const DTB_PATHS: &[&[u8]] = &[b"\\EFI\\arm64\\phoenix.dtb", b"\\EFI\\arm64\\linux.dtb", b"\\linux.dtb"];
     const INITRD_PATHS: &[&[u8]] = &[
         b"\\EFI\\arm64\\initramfs.cpio.gz",
         b"\\initramfs.cpio.gz",
@@ -685,20 +698,6 @@ fn try_linux_boot(con: &Con, system_table: &SystemTable, bs: &BootServices, tsc_
         return 1;
     };
 
-    // If the ESP carries the rEFInd payload, let rEFInd choose the kernel.
-    // The direct Image path is only for installations without vmlinuz-virt.
-    if let Some(kernel) = unsafe {
-        read_file(con, root, bs, b"\\EFI\\arm64\\vmlinuz-virt")
-    } {
-        thunks::stage_linux_kernel(kernel);
-        // The chain handoff uses the proven raw ARM64 Image, not the EFI stub.
-        if let Some(image) = unsafe { read_file(con, root, bs, IMAGE_PATHS[0]) } {
-            thunks::stage_linux_image(image);
-        }
-        con.puts(b"LINUX-BOOT: chain kernel staged; deferring to rEFInd\r\n");
-        return 1;
-    }
-
     let Some(image) = read_first(con, root, bs, IMAGE_PATHS) else {
         con.puts(b"LINUX-BOOT: no Image; using rEFInd\r\n");
         return 1;
@@ -709,6 +708,16 @@ fn try_linux_boot(con: &Con, system_table: &SystemTable, bs: &BootServices, tsc_
     };
     let initramfs = read_first(con, root, bs, INITRD_PATHS);
 
+    let dtb_patched = match patch_chain_bootargs(dtb) {
+        Some(patched) => {
+            con.puts(b"LINUX-BOOT bootargs: ");
+            con.puts(CHAIN_BOOTARGS);
+            con.puts(b"\r\n");
+            patched
+        }
+        None => dtb.to_vec(),
+    };
+    let dtb = &dtb_patched[..];
     let initramfs = initramfs.map(|bytes| &*bytes as &[u8]);
     let boot = match linux::load_linux_image_detailed(image, dtb, initramfs) {
         Ok(b) => b,
