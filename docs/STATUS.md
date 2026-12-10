@@ -137,7 +137,7 @@ bin  dev  etc  home  init  lib  media  mnt  newroot  opt  proc  root ...
 
 ## Performance
 
-Four host-side changes took the direct chain from ~45 s to the prompt and
+Five host-side changes took the direct chain from ~45 s to the prompt and
 ~17-20 s for `fastfetch` down to ~9.5-10.5 s and ~2 s (QEMU/OVMF, KVM,
 `-m 2048`):
 
@@ -162,12 +162,19 @@ Four host-side changes took the direct chain from ~45 s to the prompt and
   cost extra. Tracing is a diagnostic; it now runs only in `diag` builds,
   which brought the prompt from ~14 s to ~10 s and `fastfetch` from ~3 s to
   ~2 s.
+- Firmware's timer interrupt stayed enabled while native code ran, so OVMF's
+  handler preempted the translated code and charged the boot for work the
+  guest does not use: guest time comes from the engine
+  (`inject_timer_ppi`). The shim now masks host interrupts (`cli`) before
+  the run loop. Three interleaved boot pairs measured the machine phase at
+  ~9.0 s before and ~8.5 s after (`fastfetch` unchanged).
 
-At ~10 s to the shell, ~1.2-2.2 s is OVMF and the payload load, ~1.8 s is
-block compilation and install, and the rest is translated execution plus
-fetch, exit and schedule handling. Compiled execution is now close to
-`qemu-system-aarch64` TCG per retired instruction (~397M instructions for the
-shell); the remaining gap is translation cost and firmware startup.
+At ~10 s to the shell, ~1.2-2.2 s is OVMF and the payload load, ~2.5-2.8 s
+is block compilation and install, and the rest is translated execution plus
+fetch, exit and schedule handling. `qemu-system-aarch64` TCG boots the same
+image to a shell in ~2.5 s; the gap is mostly translation cost and about
+36 host cycles per retired instruction (~397M instructions for the shell),
+not firmware.
 
 ## Verification
 

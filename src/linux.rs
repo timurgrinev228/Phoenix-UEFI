@@ -2544,6 +2544,13 @@ pub fn run_linux_image(
         }
     }
 
+    // Firmware's timer interrupt is not the guest's: while native code runs,
+    // a host IRQ only preempts it and charges the boot for OVMF's handler.
+    // The guest's own timer arrives through the engine (`inject_timer_ppi`).
+    #[cfg(target_os = "uefi")]
+    unsafe {
+        core::arch::asm!("cli", options(nostack, preserves_flags));
+    }
     loop {
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         try_kernel_patches(&mut machine);
