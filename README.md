@@ -24,9 +24,10 @@ serial pty; a pasted command may need ordinary typing pace because the
 receive path is one byte per interrupt. The ARM64 kernel itself is unmodified;
 the host applies a small set of exact-PC hooks listed in `docs/STATUS.md`.
 
-On this QEMU/OVMF host a cold boot reaches the prompt in roughly 14-16 s and
-`fastfetch` prints in about 3 s. That is 3-4x faster than the same chain
-managed before the code-arena and slice fixes described in `docs/STATUS.md`.
+On this QEMU/OVMF host a cold boot reaches the prompt in roughly 10 s and
+`fastfetch` prints in about 2 s. That is 4-5x faster than the same chain
+managed before the code-arena, slice and tracing fixes described in
+`docs/STATUS.md`.
 
 ## Translator: Stambha — authorship and licence
 

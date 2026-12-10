@@ -2419,86 +2419,92 @@ pub fn run_linux_image(
     machine.set_breakpoints(&linux_breakpoints);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
-    let mut trace_pcs: Vec<u64> = alloc::vec![
-        HE_COPY_HIGHPAGE_PC,
-        HE_DO_MEM_ABORT_PC,
-        FINISH_FAULT_ENTRY_PC,
-        FINISH_FAULT_BODY_PC,
-        FINISH_FAULT_LDP_PC,
-        FINISH_FAULT_AUTIASP_PC,
-        FINISH_FAULT_RET_PC,
-        0xffff_8000_8035_0020,
-        0xffff_8000_8038_8bac,
-        0xffff_8000_8035_6ac8,
-        0xffff_8000_80c5_1bc0,
-        0xffff_8000_8018_1224,
-        0xffff_8000_803a_0408,
-        0xffff_8000_8003_df44,
-        0xffff_8000_8038_8ee8,
-        0xffff_8000_806d_de84,
-        0xffff_8000_8038_4760,
-        0xffff_8000_8036_9ce0,
-        0xffff_8000_80c4_8bc0,
-        0xffff_8000_8038_4850,
-        0xffff_8000_8003_de80,
-        0xffff_8000_8038_93e0,
-        HE_LDSET_PC,
-        HE_LDSET_FAIL_PC,
-        HE_SHMEM_FAULT_PC,
-        HE_FOLIO_LOCK_PC,
-        HE_FOLIO_UNLOCK_PC,
-        HE_FOLIO_WAIT_PC,
-        HE_DOFAULT_COW_PC,
-        HE_DOFAULT_READ_PC,
-        HE_DOFAULT_SHARED_PC,
-        HE_COW_UNLOCK_PC,
-        HE_READ_UNLOCK_PC,
-        HE_SHARED_UNLOCK_PC,
-        HE_READ_FINISH_PC,
-        HE_COPY_USER_PC,
-        0xffff_8000_813e_a19c,
-        0xffff_8000_8144_2154, // arm64_memblock_init
-        0xffff_8000_8144_34b0, // paging_init
-        0xffff_8000_8146_d470, // free_area_init
-        0xffff_8000_8147_1f30, // pcpu_setup_first_chunk
-        0xffff_8000_8147_88f0, // kmem_cache_init
-        0xffff_8000_8147_d70c, // sparse_init
-        0xffff_8000_814b_ef30, // setup_per_cpu_areas
-        0xffff_8000_814c_bd80, // efi_init
-        0xffff_8000_8147_8b10, // create_boot_cache #1
-        0xffff_8000_8147_8b58, // create_boot_cache #2
-        0xffff_8000_8147_8b84, // bootstrap helpers
-        0xffff_8000_8147_8b8c, // create_kmalloc_caches
-        0xffff_8000_8147_40d4, // new_kmalloc_cache
-        0xffff_8000_8147_8b98, // SLUB pr_info
-        0xffff_8000_8147_48e4, // create_kmalloc_caches entry
-        0xffff_8000_8147_8c3c, // kmem_cache_init _printk #1
-        0xffff_8000_8147_8d3c, // kmem_cache_init _printk #2
-    ];
-    // Single-instruction blocks across finish_fault so every branch and
-    // epilogue step reaches the trace log.
-    let mut pc = 0xffff_8000_8038_8ee8;
-    while pc < 0xffff_8000_8038_9620 {
-        trace_pcs.push(pc);
-        pc += 4;
-    }
-    let mut pc = 0xffff_8000_803a_3920;
-    while pc < 0xffff_8000_803a_3ac8 {
-        trace_pcs.push(pc);
-        pc += 4;
-    }
-    for (start, end) in [
-        (0xffff_8000_8039_210u64, 0xffff_8000_8039_294u64),
-        (0xffff_8000_8039_3a0, 0xffff_8000_8039_3e0),
-        (0xffff_8000_8039_770, 0xffff_8000_8039_9f0),
-    ] {
-        let mut pc = start;
-        while pc < end {
+    // The trace log is a diagnostic: with `diag` every listed PC and the
+    // dense `finish_fault` ranges become one-instruction blocks. Shipping
+    // builds keep chaining across them, which is most of the fault path.
+    #[cfg(feature = "diag")]
+    {
+        let mut trace_pcs: Vec<u64> = alloc::vec![
+            HE_COPY_HIGHPAGE_PC,
+            HE_DO_MEM_ABORT_PC,
+            FINISH_FAULT_ENTRY_PC,
+            FINISH_FAULT_BODY_PC,
+            FINISH_FAULT_LDP_PC,
+            FINISH_FAULT_AUTIASP_PC,
+            FINISH_FAULT_RET_PC,
+            0xffff_8000_8035_0020,
+            0xffff_8000_8038_8bac,
+            0xffff_8000_8035_6ac8,
+            0xffff_8000_80c5_1bc0,
+            0xffff_8000_8018_1224,
+            0xffff_8000_803a_0408,
+            0xffff_8000_8003_df44,
+            0xffff_8000_8038_8ee8,
+            0xffff_8000_806d_de84,
+            0xffff_8000_8038_4760,
+            0xffff_8000_8036_9ce0,
+            0xffff_8000_80c4_8bc0,
+            0xffff_8000_8038_4850,
+            0xffff_8000_8003_de80,
+            0xffff_8000_8038_93e0,
+            HE_LDSET_PC,
+            HE_LDSET_FAIL_PC,
+            HE_SHMEM_FAULT_PC,
+            HE_FOLIO_LOCK_PC,
+            HE_FOLIO_UNLOCK_PC,
+            HE_FOLIO_WAIT_PC,
+            HE_DOFAULT_COW_PC,
+            HE_DOFAULT_READ_PC,
+            HE_DOFAULT_SHARED_PC,
+            HE_COW_UNLOCK_PC,
+            HE_READ_UNLOCK_PC,
+            HE_SHARED_UNLOCK_PC,
+            HE_READ_FINISH_PC,
+            HE_COPY_USER_PC,
+            0xffff_8000_813e_a19c,
+            0xffff_8000_8144_2154, // arm64_memblock_init
+            0xffff_8000_8144_34b0, // paging_init
+            0xffff_8000_8146_d470, // free_area_init
+            0xffff_8000_8147_1f30, // pcpu_setup_first_chunk
+            0xffff_8000_8147_88f0, // kmem_cache_init
+            0xffff_8000_8147_d70c, // sparse_init
+            0xffff_8000_814b_ef30, // setup_per_cpu_areas
+            0xffff_8000_814c_bd80, // efi_init
+            0xffff_8000_8147_8b10, // create_boot_cache #1
+            0xffff_8000_8147_8b58, // create_boot_cache #2
+            0xffff_8000_8147_8b84, // bootstrap helpers
+            0xffff_8000_8147_8b8c, // create_kmalloc_caches
+            0xffff_8000_8147_40d4, // new_kmalloc_cache
+            0xffff_8000_8147_8b98, // SLUB pr_info
+            0xffff_8000_8147_48e4, // create_kmalloc_caches entry
+            0xffff_8000_8147_8c3c, // kmem_cache_init _printk #1
+            0xffff_8000_8147_8d3c, // kmem_cache_init _printk #2
+        ];
+        // Single-instruction blocks across finish_fault so every branch and
+        // epilogue step reaches the trace log.
+        let mut pc = 0xffff_8000_8038_8ee8;
+        while pc < 0xffff_8000_8038_9620 {
             trace_pcs.push(pc);
             pc += 4;
         }
+        let mut pc = 0xffff_8000_803a_3920;
+        while pc < 0xffff_8000_803a_3ac8 {
+            trace_pcs.push(pc);
+            pc += 4;
+        }
+        for (start, end) in [
+            (0xffff_8000_8039_210u64, 0xffff_8000_8039_294u64),
+            (0xffff_8000_8039_3a0, 0xffff_8000_8039_3e0),
+            (0xffff_8000_8039_770, 0xffff_8000_8039_9f0),
+        ] {
+            let mut pc = start;
+            while pc < end {
+                trace_pcs.push(pc);
+                pc += 4;
+            }
+        }
+        machine.set_traces(&trace_pcs);
     }
-    machine.set_traces(&trace_pcs);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     crate::host::reset_gpc_log();

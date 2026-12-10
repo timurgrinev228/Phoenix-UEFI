@@ -137,8 +137,9 @@ bin  dev  etc  home  init  lib  media  mnt  newroot  opt  proc  root ...
 
 ## Performance
 
-Three host-side changes took the direct chain from ~45 s to the prompt and
-~17-20 s for `fastfetch` down to ~14-16 s and ~3 s (QEMU/OVMF, KVM, `-m 2048`):
+Four host-side changes took the direct chain from ~45 s to the prompt and
+~17-20 s for `fastfetch` down to ~9.5-10.5 s and ~2 s (QEMU/OVMF, KVM,
+`-m 2048`):
 
 - The translated-code arena was 256 pages (1 MiB), i.e. 64 parts of 16 KiB.
   The kernel's working set does not fit, so blocks retired and recompiled
@@ -154,10 +155,19 @@ Three host-side changes took the direct chain from ~45 s to the prompt and
   slices keep output intact (verified with repeated long `echo` strings and
   `fastfetch`) while removing most of the per-slice host cost from user-space
   compute.
+- `set_traces` was called on every boot with a list that included dense
+  ranges across `finish_fault` and the page-fault paths. A trace point forces
+  a one-instruction block (`FetchPath::Single`), so ~325k fetches ran as
+  single instructions with no chaining, and compiling their single variants
+  cost extra. Tracing is a diagnostic; it now runs only in `diag` builds,
+  which brought the prompt from ~14 s to ~10 s and `fastfetch` from ~3 s to
+  ~2 s.
 
-With phase timing on (`set_step_timing`), the same boot spent ~6.5 s in
-native chains, ~3.5 s in fetch, ~0.7 s in exits and ~0.5 s in scheduling;
-the rest is OVMF, payload load and the raw handoff.
+At ~10 s to the shell, ~1.2-2.2 s is OVMF and the payload load, ~1.8 s is
+block compilation and install, and the rest is translated execution plus
+fetch, exit and schedule handling. Compiled execution is now close to
+`qemu-system-aarch64` TCG per retired instruction (~397M instructions for the
+shell); the remaining gap is translation cost and firmware startup.
 
 ## Verification
 

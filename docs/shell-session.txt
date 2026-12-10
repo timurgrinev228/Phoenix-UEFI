@@ -7,11 +7,13 @@ Boot chain: x86-64 UEFI -> BOOTX64.EFI -> raw ARM64 Image
 
 rEFInd is not in this chain; the shim reads Image, phoenix.dtb and the
 initramfs directly and disables the firmware watchdog before the raw entry.
-Time from QEMU start to the first prompt: about 44-49 seconds on this host.
-Control sequences (colour, ESC[6n) were stripped when saving this excerpt.
+Time from QEMU start to the first prompt: about 9.5-10.5 seconds on this
+host (was 44-49 seconds before the 16 MiB code arena and the tracing change;
+see docs/STATUS.md). `fastfetch` prints in about 2 seconds. Control sequences
+(colour, ESC[6n) were stripped when saving this excerpt.
 
-~ # echo ALIVE2
-ALIVE2
+~ # echo HELLO-FROM-SHIM
+HELLO-FROM-SHIM
 ~ # fastfetch -s os:host:kernel:memory:shell:terminal --logo none
 OS: Alpine Linux v3.22 aarch64
 Host: MacBookPro18,4
