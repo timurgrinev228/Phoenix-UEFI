@@ -202,9 +202,14 @@ qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -m 2048 \
   -drive if=pflash,format=raw,file=OVMF_VARS.fd \
   -drive format=raw,file=fat:rw:esp \
   -display gtk -k en-us \
-  -serial file:serial.log \
-  -monitor unix:monitor.sock,server,nowait
+  -serial stdio \
+  -monitor unix:monitor.sock,server,nowait | tee serial.log
 ```
+
+The guest console is the serial port: type at the terminal that launched QEMU.
+`-serial stdio` keeps it interactive and `tee` records the same bytes in
+`serial.log`; replace it with `-serial pty` and attach a terminal emulator if
+you prefer a separate console window.
 
 On distributions that keep OVMF elsewhere, substitute the matching
 `OVMF_CODE*.fd` path (for example `/usr/share/OVMF/` or

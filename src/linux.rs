@@ -4534,8 +4534,15 @@ pub fn run_linux_image(
                     // A fresh byte was staged while this one was processed.
                     // Leave it pending and re-enter the FR check so the same
                     // interrupt delivers it; calling uart_rx_drained here
-                    // would throw that byte away.
-                    machine.cpu.pc = 0xffff_8000_8084_bf64;
+                    // would throw that byte away. Still honour the driver's
+                    // 256-character loop bound.
+                    let left = machine.cpu.state.x[21].wrapping_sub(1);
+                    machine.cpu.state.x[21] = left;
+                    machine.cpu.pc = if left != 0 {
+                        0xffff_8000_8084_bf64
+                    } else {
+                        0xffff_8000_8084_bfe4
+                    };
                     continue;
                 }
                 crate::host::uart_rx_drained();
