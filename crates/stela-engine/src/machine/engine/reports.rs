@@ -208,7 +208,7 @@ impl fmt::Display for Requirement {
 }
 
 /// Trace hits kept between [`Machine::take_trace_hits`] calls.
-pub const TRACE_HITS: usize = 4096;
+pub const TRACE_HITS: usize = 65536;
 
 /// Watch hits kept between [`Machine::take_watch_hits`] calls.
 pub const WATCH_HITS: usize = 4096;
@@ -246,6 +246,13 @@ pub struct TraceHit {
     /// X0 to X3 and the link register.
     pub arguments: [u64; 4],
     pub lr: u64,
+    /// Stack pointer and frame pointer when the trace fired.
+    pub sp: u64,
+    pub fp: u64,
+    /// X24, X27 and X28 when the trace fired.
+    pub x24: u64,
+    pub x27: u64,
+    pub x28: u64,
     /// Further hits dropped after this one, beyond [`TRACE_HITS`].
     pub dropped: u64,
 }

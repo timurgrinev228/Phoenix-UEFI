@@ -9,17 +9,19 @@ x86-64 UEFI firmware
   -> BOOTX64.EFI (this project)
      -> ARM64 rEFInd 0.14.2, translated by Stambha
         -> ARM64 Linux 6.12 Alpine (Image + initramfs + DTB)
+           -> /sbin/init -> interactive shell on ttyAMA0
 ```
 
 This is a research/compatibility layer, not a production bootloader. It is
-being developed on QEMU/OVMF first; the real-hardware slice is experimental.
+developed on QEMU/OVMF; the real-hardware slice is implemented but not
+validated.
 
-Current state: the rEFInd chain works and the ARM64 Alpine kernel boots
-through memory/NUMA, SLUB, RCU, GICv3 and timer init, reaches `rest_init`,
-switches context, starts `kthreadd` and enters `init_mm_internals()`. It still
-dies before `Run /init` because host-supplied pages inside guest RAM are being
-reused by the buddy allocator, which corrupts `struct page` metadata. See
-`docs/STATUS.md` for the full snapshot and the active fix.
+Current state: the full chain works on QEMU. The translated ARM64 rEFInd
+starts, the Alpine kernel reaches userspace, and an interactive `~ #` shell
+runs on the emulated PL011. `echo`, `uname -a`, `ls /` and repeated prompts
+have been verified over a plain serial pty with no external terminal helper.
+The ARM64 kernel itself is unmodified; the host applies a small set of
+exact-PC hooks listed in `docs/STATUS.md`.
 
 ## Translator: Stambha — authorship and licence
 
@@ -61,34 +63,28 @@ headers in the vendored crates.
   raw ARM64 Image is staged with DTB/initramfs and placed at `0x40000000`.
   Boot arguments are patched into the DTB as
   `console=ttyAMA0,115200 loglevel=4 nosmp` (uniprocessor boot, synchronous
-  printk on the emulated PL011).
-- **Linux boot milestones** (all observed in `__log_buf` on the current
-  `linux-boot` build):
-  - `Linux version 6.12.115-0-virt ...`, `efi: EFI v2.7 by EDK II`
-  - ACPI 2.0 / SMBIOS 3.0, NUMA node 0, `psci: PSCIv1.1`, percpu, embedded
-    alternatives, dentry/inode caches, `Built 1 zonelists`, SWIOTLB
-  - `SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=1, Nodes=1`, RCU
-    tasks/trace, `NR_IRQS: 64`, GICv3 (256 SPIs), `arch_timer` at 62.5 MHz
-  - `rest_init`, first context switch, `kthreadd`, `init_mm_internals()`
-- **Early-boot fixes** (all on the `linux-boot` path):
-  - **Guest counter**: `mrs cntvct_el0` is decoded as `CounterRead` and
-    completed inline from a host TSC-backed count.
-  - **PSCI / timer / GIC**: `hvc #0` is emulated without taking an EL2
-    exception; core PPI 26 is acknowledged with EOI-clear to stop the timer
-    interrupt storm.
-  - **Fixmap / high-half alias**: `install_linux_mmu()` maps the ARM linear
-    window over guest RAM, bounces GIC/PL011 MMIO to serviced RAM, and points
-    fixmap slot 511 at zeroed scratch outside guest RAM.
-  - **CR3 / ConOut**: the new PML4 is loaded into CR3; once live, `con()`
-    returns a null ConOut and diagnostics go to COM1 via `slog`.
-  - **Slab / ptrauth / NUMA**: `VTPAGE-FIX` reconstructs `struct page *`
-    without truncation; ptrauth keys installation is a safe no-op; NUMA
-    cpumask allocation returns a real zeroed mask instead of NULL.
+  printk on the emulated PL011). The default handoff is the raw ARM64 Image;
+  `efi-stub-boot` remains off.
+- **Linux userspace**: initramfs `/init` mounts the pseudo-filesystems and
+  execs `/sbin/init`; `inittab` starts a shell on `ttyAMA0`. The console
+  reaches `~ # `, accepts typed commands, executes them and prompts again.
+- **Early-boot fixes**: guest virtual counter from host TSC; PSCI `hvc #0`
+  emulated without an EL2 exception; timer PPI 26 EOI-clear; GICv3 and PL011
+  MMIO bounced to serviced RAM; fixmap slot 511 pointed at scratch outside
+  guest RAM; CR3 switched to the generated PML4; slab/ptrauth/NUMA fixes.
+- **Console plumbing**: PL011 transmit is forwarded at the six kernel store
+  sites so bursts are not overwritten in the one-byte mailbox. Receive is
+  delivered at the `pl011_read(DR)` instruction inside `pl011_fifo_to_tty`,
+  with a per-byte interrupt. The line editor's `ESC[6n` cursor query is
+  answered in one interrupt (`ESC[1;1R`) inside its 50 ms parser window.
+- **Private boot stack**: the loader runs on a 2 MiB UEFI-allocated stack.
+  This is required by current EDK II builds whose 128 KiB DxeCore stack is
+  overrun by the translated rEFInd path; without it the system OVMF crashes
+  in unrelated firmware code.
 - **No Apple AIC/ISP/SMC/DCP/AGX emulation**: only ACPI/SMBIOS nameplate
-  spoofing (`Apple Inc.`, `MacBookPro18,4`, `Apple M1 Pro`), 4 KiB pages.
-- Builds and tests: `cargo test` (22 passed),
-  `cargo test -p stela-formats` (65 passed), release builds for the default
-  Linux chain, `diag` and `hw-real`.
+  spoofing (`Apple Inc.`, `MacBookPro18,4`, `Apple M1 Pro`), 4 KiB pages,
+  CnP disabled, and no AES/SHA/LSE requirement imposed on the guest.
+- Builds: `cargo uefi`, `cargo uefi-hw`, `cargo test`.
 
 ## Screenshots and demo
 
@@ -100,21 +96,21 @@ ARM64 rEFInd 0.14.2 running inside the translated synthetic firmware:
 
 [Download / watch the QEMU demo video (MP4)](docs/demo.mp4)
 
+The Linux serial session, from boot to executed commands, is captured as
+text in `docs/shell-session.txt`.
+
 ## What does **not** work yet
 
-- Linux still stops before `Memory:`, `Run /init` and getty. The current
-  failure is allocator metadata corruption: `__rmqueue_pcplist` reports a
-  broken `struct page` list (a saved `finish_task_switch` return address shows
-  up where `lru.prev` belongs), then `deactivate_slab` dereferences a NULL
-  `kmem_cache_node`. Page tables, sparse usemaps, cpumasks and node data are
-  supplied from host pools inside guest RAM; the DTB now reserves those ranges
-  so memblock cannot hand them out again. This fix is under test.
-- A guest `brk #0x800` inside the list-debug warning can make the x86 host
-  take a #UD while unwinding; the BRK exit path needs to be hardened.
-- Boot is slow and fragile: roughly 8 million translated guest blocks in
-  9 minutes on QEMU/KVM, versus a native ARM64 QEMU getty in 2-3 seconds. The
-  cost is the ~250 host breakpoints used for pointer translation plus
-  shadow-MMU exits. `HB`, `LOGBUF` and `PANIC-STR` diagnostics go to COM1.
+- The console and receive hooks are exact PCs for this one Alpine
+  `6.12.115-0-virt` build. A different kernel needs its call sites rediscovered
+  with `aarch64-linux-gnu-objdump`; there is no symbol-based fallback.
+- Uniprocessor only (`nosmp`); SMP, CPU hotplug and secondary-core bring-up
+  are not modelled.
+- The test rootfs starts a shell directly from `inittab`. A stock Alpine
+  rootfs that runs getty/login has not been exercised, though the tty and
+  console paths are the same.
+- Boot is slow: roughly a minute of QEMU/KVM time to the shell, because every
+  translated block and every pointer-translation hook costs host exits.
 - No guest GIC distributor/redistributor/ITS model and no xHCI passthrough:
   `stela-engine` only models the CPU-side ICC virtual interface. The Linux
   device model here is a minimal PL011/GIC/timer shim (`src/host.rs`).
@@ -131,8 +127,8 @@ with a native ARM64 run, apply one exact-PC fix, rebuild and repeat.
 
 - **Host hooks** live in `src/linux.rs` as `const *_PC` values tied to the
   matching `System.map` for the Alpine kernel. Each hook either rewrites one
-  register or instruction at a known call site. Global register normalization and
-  chain-wide recompilation are deliberately avoided; they hide the first
+  register or instruction at a known call site. Global register normalization
+  and chain-wide recompilation are deliberately avoided; they hide the first
   divergent field instead of fixing it.
 - **Guest log**: COM1 stops being a reliable cursor after SWIOTLB. The real
   kernel log is read from `__log_buf` at the stable guest VA
@@ -145,8 +141,10 @@ with a native ARM64 run, apply one exact-PC fix, rebuild and repeat.
   with `aarch64-linux-gnu-objdump` to read the exact instruction around each
   hook.
 - **Bisect by first divergence**: a fix is kept only if the boot reaches a new
-  milestone without earlier warnings. The current bug list is ordered by the
-  first corrupted structure, not by the eventual panic.
+  milestone without earlier warnings.
+- **Diagnostics**: `trace` (with `diag`) prints host-side tracing over COM1.
+  Both are off by default because the port carries the guest console stream.
+  `cargo uefi --features diag,trace` is the diagnostic build.
 
 ## Repository layout
 
@@ -156,8 +154,7 @@ with a native ARM64 run, apply one exact-PC fix, rebuild and repeat.
 - `dts/` — device tree source for the virtual board.
 - `esp/` — local QEMU test ESP (rEFInd, ARM64 Linux, icons); created by the
   developer and ignored by git.
-- `docs/` — screenshots, demo, and `STATUS.md` (boot-status snapshot with the
-  current blocker and fix inventory).
+- `docs/` — screenshots, demo, serial transcript, and `STATUS.md`.
 
 ## Build
 
@@ -167,16 +164,26 @@ firmware cannot boot. The aliases in `.cargo/config.toml` keep it short:
 
 ```bash
 cargo uefi        # release, Linux chain (default feature)
-cargo uefi-diag   # diagnostics slice
 cargo uefi-hw     # real-hardware slice
+cargo uefi-diag   # diagnostics slice (add `--features diag,trace` for logs)
 cargo test
 ```
 
 `linux-boot` is a default feature, so `cargo uefi` is the Linux chain.
-`diag` adds diagnostics, and `hw-real` is the real-hardware slice.
+`hw-real` is the real-hardware slice. Cargo overwrites the same output file
+for every feature set, so copy the result to the name you need:
 
-Named binaries are used because Cargo overwrites the same output for all
-feature sets: `BOOTX64.EFI`, `BOOTX64-LINUX.EFI`, `BOOTX64-HW.EFI`.
+```bash
+cargo uefi
+cp target/x86_64-unknown-uefi/release/phoenix-uefi-boot.efi BOOTX64.EFI
+cp target/x86_64-unknown-uefi/release/phoenix-uefi-boot.efi BOOTX64-LINUX.EFI
+cargo uefi-hw
+cp target/x86_64-unknown-uefi/release/phoenix-uefi-boot.efi BOOTX64-HW.EFI
+```
+
+The three named artifacts are produced in `dist/` (`dist/BOOTX64.EFI`,
+`dist/BOOTX64-LINUX.EFI`, `dist/BOOTX64-HW.EFI`); the directory is ignored by
+git because the binaries are build products, not source.
 
 ## QEMU run (Linux chain)
 
@@ -203,6 +210,10 @@ On distributions that keep OVMF elsewhere, substitute the matching
 `OVMF_CODE*.fd` path (for example `/usr/share/OVMF/` or
 `/usr/share/edk2/ovmf/`). `OVMF_VARS.fd`, `esp/`, `serial.log` and the monitor
 socket are all repository-local and covered by `.gitignore`.
+
+The private boot stack is mandatory for current EDK II firmware. A build that
+skips it reaches `efi_main_inner` on the 128 KiB DxeCore stack and crashes
+with a page fault inside firmware while the translated rEFInd runs.
 
 The kernel log is not read from `serial.log` once SWIOTLB is active; use the
 `__log_buf` dump procedure described in `docs/STATUS.md`.

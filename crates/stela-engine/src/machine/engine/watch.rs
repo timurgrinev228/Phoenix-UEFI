@@ -357,10 +357,28 @@ impl<H: Host, D: Devices> Machine<H, D> {
             .map(|(access, _)| (access.address, in_guest_range(access.address)))
             .collect();
         let translated = self.block_variant(index).checks.translated;
+        // An element whose address translates through the shadow instead of
+        // faulting: a pair runs translated once no element faults, so a
+        // later element's fault is delivered as the guest's own abort.
+        let mut needs_translated: Option<u64> = None;
         for (access, shape) in accesses {
             // An atomic access reads and writes: its fault is not a write
             // (Arm `NoFault`).
             let write = access.write && !access.read;
+            // A multi-element access faults on one element. The host fault's
+            // address is that element's (an address no host range maps, so it
+            // reaches this check as the guest's own VA); use it rather than
+            // the instruction's first element, which may map while the
+            // faulting element does not.
+            let effective = if fault.address != access.address
+                && !placement.native(fault.address)
+                && fault.address >= access.address
+                && fault.address - access.address < 64
+            {
+                fault.address
+            } else {
+                access.address
+            };
             if alignment::before_translation(sctlr, access.address, shape) {
                 self.timed_check(step_timing::Check::Alignment);
                 return self.alignment_fault(access.address, write);
@@ -371,20 +389,19 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 } else {
                     mmu::Access::Read
                 };
-                return match self.translate_data(access.address, kind) {
+                match self.translate_data(effective, kind) {
                     mmu::Outcome::Fault(fault) => {
                         self.timed_check(step_timing::Check::Abort);
-                        self.data_abort(access.address, fault, write, false)
+                        return self.data_abort(effective, fault, write, false);
                     }
                     mmu::Outcome::Unsupported(unsupported) => {
-                        Err(self.unsupported(RequirementKind::Translation(unsupported)))
+                        return Err(self.unsupported(RequirementKind::Translation(unsupported)));
                     }
                     // An untagged address the host does not map natively:
                     // the page runs in the translated variant.
-                    mmu::Outcome::Mapped(_) if !in_guest_range(without_tag(access.address)) => {
-                        let step = self.run_translated(index, pc, access.address);
-                        self.timed_check(step_timing::Check::Translated);
-                        step
+                    mmu::Outcome::Mapped(_) if !in_guest_range(without_tag(effective)) => {
+                        needs_translated.get_or_insert(effective);
+                        continue;
                     }
                     // TBI, or a 52-bit range: the shadow maps 48-bit
                     // untagged addresses only. A tagged base runs again
@@ -419,9 +436,9 @@ impl<H: Host, D: Devices> Machine<H, D> {
                             "a tagged or 52-bit data address in native code",
                         ));
                         requirement.address = Some(access.address);
-                        Err(super::Stop::Unsupported(requirement))
+                        return Err(super::Stop::Unsupported(requirement));
                     }
-                };
+                }
             }
             // An EL0 block's one-sided check passes the lower range alone
             // (`RangeCheck::one_sided`): an access to the upper one faults
@@ -455,6 +472,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
                     }
                 };
             }
+        }
+        if let Some(address) = needs_translated {
+            let step = self.run_translated(index, pc, address);
+            self.timed_check(step_timing::Check::Translated);
+            return step;
         }
         Err(self.unsupported(RequirementKind::Native(alloc::format!(
             "a native address check failed where no access faults: accesses={detail:?} translated={translated}"

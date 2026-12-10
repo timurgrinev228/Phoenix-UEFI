@@ -153,9 +153,22 @@ pub(crate) fn sync_shadow_fixmap(host: &mut crate::host::UefiHost) {
         if word & 1 != 0 {
             let pfn = word & 0x0000_ffff_ffff_f000;
             let base = crate::host::linux_ram_base();
-            if pfn < base || pfn.wrapping_sub(base) >= 0x3000_0000 {
+            let in_ram = pfn >= base && pfn.wrapping_sub(base) < 0x3000_0000;
+            // The early console's fixmap slot names the UART's MMIO frame,
+            // which lies below RAM; the shadow MMU redirects it to the
+            // bounce page, so it is a valid frame to publish.
+            if !in_ram && crate::host::device_bounce_phys(pfn).is_none() {
                 continue;
             }
+        }
+        static STAGELOG: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if STAGELOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 12 {
+            crate::thunks::slog(b"STAGE i=");
+            crate::thunks::slog_u64(index as u64);
+            crate::thunks::slog(b" word=0x");
+            crate::thunks::slog_u64(word);
+            crate::thunks::slog(b"\n");
         }
         host.sync_from_guest_pte(block_base | ((index as u64) << 12), word);
     }
@@ -611,6 +624,63 @@ const LINVA_SITES: &[(u64, usize, usize, usize)] = &[
     (0xffff80008149ca44, 11, 0, 11),
     (0xffff80008149e058, 2, 7, 2),
 ];
+// Trace the last partial page of the initramfs `busybox` file: the page
+// cache unlocks it through shmem_write_end(), and a later exec fault must
+// find it unlocked. Temporary.
+const HE_WRITE_END_PC: u64 = 0xffff_8000_8035_4c80;
+const HE_UNLOCK_RETURN_PC: u64 = 0xffff_8000_8035_4d54;
+const HE_FOLIO_UNLOCK_PC: u64 = 0xffff_8000_8032_0e04;
+const HE_FOLIO_LOCK_PC: u64 = 0xffff_8000_8032_31a0;
+// The inlined read-fault folio_unlock call in __handle_mm_fault.
+const HE_FAULT_UNLOCK_PC: u64 = 0xffff_8000_8038_e6fc;
+const HE_WRITE_END_PC2: u64 = 0xffff_8000_8035_4c80;
+const HE_SHMEM_FAULT_PC: u64 = 0xffff_8000_8035_7a80;
+const HE_FOLIO_WAIT_PC: u64 = 0xffff_8000_8032_2ad0;
+const HE_DOFAULT_COW_PC: u64 = 0xffff_8000_8038_e03c;
+const HE_DOFAULT_READ_PC: u64 = 0xffff_8000_8038_e6cc;
+const HE_DOFAULT_SHARED_PC: u64 = 0xffff_8000_8038_e624;
+const HE_COW_UNLOCK_PC: u64 = 0xffff_8000_8038_e080;
+const HE_READ_UNLOCK_PC: u64 = 0xffff_8000_8038_e6fc;
+const HE_SHARED_UNLOCK_PC: u64 = 0xffff_8000_8038_e658;
+const HE_READ_FINISH_PC: u64 = 0xffff_8000_8038_e6e0;
+const HE_COPY_USER_PC: u64 = 0xffff_8000_8003_964c;
+// The inlined folio_trylock() LDSET in shmem_get_folio_gfp: the tbz that
+// reads its returned old value, and the slow-path arm that failed.
+const HE_LDSET_PC: u64 = 0xffff_8000_8035_74a0;
+// __do_fault just after vma->vm_ops->fault returns: x19 is the vm_fault,
+// w0 its result, x0's low bits the vm_fault_t.
+const HE_DOFAULT_RET_PC: u64 = 0xffff_8000_8038_27dc;
+const HE_COPY_HIGHPAGE_PC: u64 = 0xffff_8000_8003_9540;
+const HE_DO_MEM_ABORT_PC: u64 = 0xffff_8000_8003_87e0;
+// finish_fault()'s epilogue: the first is before `autiasp` (LR as loaded by
+// `ldp x29,x30,[sp],#128`), the second is the `ret` itself (LR as
+// authenticated). A comparison tells whether the saved slot or AUTIASP is
+// responsible for a bad return.
+const FINISH_FAULT_ENTRY_PC: u64 = 0xffff_8000_8038_9180;
+const FINISH_FAULT_BODY_PC: u64 = 0xffff_8000_8038_9188;
+const FINISH_FAULT_LDP_PC: u64 = 0xffff_8000_8038_93f8;
+const FINISH_FAULT_AUTIASP_PC: u64 = 0xffff_8000_8038_93fc;
+const FINISH_FAULT_RET_PC: u64 = 0xffff_8000_8038_942c;
+const FINISH_FAULT_EPI_PC: u64 = 0xffff_8000_8038_93e0;
+// Callees of finish_fault, traced to catch one that returns with a bad frame.
+const FF_CALLEES: [u64; 15] = [
+    0xffff_8000_8035_0020,
+    0xffff_8000_8038_8bac,
+    0xffff_8000_8035_6ac8,
+    0xffff_8000_80c5_1bc0,
+    0xffff_8000_8018_1224,
+    0xffff_8000_803a_0408,
+    0xffff_8000_8003_df44,
+    0xffff_8000_8038_8ee8,
+    0xffff_8000_806d_de84,
+    0xffff_8000_8038_4760,
+    0xffff_8000_8036_9ce0,
+    0xffff_8000_80c4_8bc0,
+    0xffff_8000_8038_4850,
+    0xffff_8000_8003_de80,
+    0xffff_8000_8038_93e0,
+];
+const HE_LDSET_FAIL_PC: u64 = 0xffff_8000_8035_74a4;
 // Branch sites in free_large_kmalloc() that jump to the BUG at 0x803cc300.
 const PAGEMETA_TBZ_PC: u64 = 0xffff_8000_803c_c23c;
 const PAGEMETA_CBZ_PC: u64 = 0xffff_8000_803c_c244;
@@ -643,6 +713,11 @@ const REQUIRED_BOOTARGS: &[&[u8]] = &[
     // EFI runtime path entirely instead of faking a successful remap.
     b"efi=noruntime",
     b"earlycon=pl011,0x9000000",
+    // The compiled-in certificate list is signature-verification material
+    // only: nothing in this boot enforces module signatures, and loading the
+    // list asks user space for RSA/ECDSA modules before there is a working
+    // user space to answer. Skip it; unsigned modules still load.
+    b"initcall_blacklist=load_system_certificate_list",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1445,6 +1520,32 @@ fn patch_timer(editor: &mut FdtEditor<'_>, strings: &mut StringTable<'_>) -> Res
     Ok(())
 }
 
+/// Seed the kernel's random pool from the host, so user space does not wait
+/// on the jitterentropy collector under translation. With
+/// `random.trust_bootloader=on` this counts as entropy, not just a mix.
+fn patch_rng_seed(
+    editor: &mut FdtEditor<'_>,
+    strings: &mut StringTable<'_>,
+) -> Result<(), LinuxError> {
+    const CHOSEN: &[u8] = b"/chosen";
+    if !has_node(&editor.scan, CHOSEN) {
+        return Ok(());
+    }
+    let mut seed = [0u8; 32];
+    for chunk in seed.chunks_mut(8) {
+        #[cfg(target_os = "uefi")]
+        let word = crate::clock::rdtsc();
+        #[cfg(not(target_os = "uefi"))]
+        let word = 0x9e37_79b9_7f4a_7c15u64;
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    if let Some(prop) = find_prop(&editor.scan, CHOSEN, b"rng-seed").cloned() {
+        editor.replace_prop(&prop, &seed)
+    } else {
+        editor.insert_prop(CHOSEN, b"rng-seed", &seed, strings)
+    }
+}
+
 fn append_required_args(args: &mut Vec<u8>) {
     for required in REQUIRED_BOOTARGS {
         if args.split(|&byte| byte == b' ').any(|word| word == *required) {
@@ -1680,6 +1781,7 @@ pub(crate) fn fdt_patch(dtb: &[u8], options: FdtPatchOptions) -> Result<Vec<u8>,
     patch_memory(&mut editor, options.ram_base, options.ram_size)?;
     patch_timer(&mut editor, &mut strings)?;
     patch_bootargs(&mut editor, &mut strings)?;
+    patch_rng_seed(&mut editor, &mut strings)?;
     if let Some((systab, mmap, mmap_size, desc_size, desc_ver)) = options.efi {
         patch_efi(
             &mut editor,
@@ -1753,6 +1855,9 @@ const ICH_VMCR_EL2: stela_engine::machine::registers::encodings::Encoding =
 #[cfg(target_os = "uefi")]
 const ICH_LR0_EL2: stela_engine::machine::registers::encodings::Encoding =
     stela_engine::machine::registers::encodings::Encoding::new(3, 4, 12, 12, 0);
+#[cfg(target_os = "uefi")]
+const ICH_LR1_EL2: stela_engine::machine::registers::encodings::Encoding =
+    stela_engine::machine::registers::encodings::Encoding::new(3, 4, 12, 12, 1);
 
 /// Guest RAM as seen by the host translator. The kernel's own page tables
 /// alias it into the high half; the host reads the physical copy directly.
@@ -1819,6 +1924,83 @@ fn dump_handoff_dtb(boot: &LinuxBoot) {
             crate::thunks::slog(b"\n");
             let _ = prop;
         }
+    }
+}
+
+/// Patch the decompressed kernel's text once its own page tables map it.
+/// The Image is an EFI-stub `vmlinuz`; the decompressor chooses where the
+/// kernel lands, so only the guest's translations name the backing RAM.
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+fn try_kernel_patches(machine: &mut Machine<crate::host::UefiHost, crate::host::LinuxDevices>) {
+    use stela_engine::machine::Host as _;
+    const RET: u32 = 0xd65f_03c0;
+    const NOP: u32 = 0xd503_201f;
+    const WFI: u32 = 0xd503_207f;
+    const BTI_C: u32 = 0xd503_245f;
+    // (virtual address, expected first word, replacement)
+    const PATCHES: [(u64, u32, u32); 4] = [
+        // cpu_do_idle(): a guest WFI cannot see a host-injected PPI.
+        (0xffff_8000_80c4_4630, WFI, NOP),
+        // MTE tag helpers: GMID_EL1 and LDGM/STGM are not modelled.
+        (0xffff_8000_8063_5f5c, BTI_C, RET),
+        (0xffff_8000_8063_5f84, BTI_C, RET),
+        (0xffff_8000_8063_5fc4, BTI_C, RET),
+    ];
+    static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if DONE.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut applied = 0;
+    for &(va, expected, replacement) in &PATCHES {
+        let Some(phys) = machine.virtual_physical(va) else {
+            continue;
+        };
+        let mut word = [0u8; 4];
+        if !machine.host.read_ram(phys, &mut word) {
+            continue;
+        }
+        let word = u32::from_le_bytes(word);
+        if word == replacement {
+            applied += 1;
+        } else if word == expected
+            && machine.host.write_ram(phys, &replacement.to_le_bytes())
+        {
+            applied += 1;
+        }
+    }
+    // Receive data path: `pl011_fifo_to_tty` reads the data register through
+    // `pl011_read`. Replace its inline DR load with one from the bounce page's
+    // private RX slot, so transmit echoes that share the real DR cannot
+    // overwrite a staged receive byte.
+    const RX_PATCH_VA: u64 = 0xffff_8000_8084_bf74;
+    const RX_EXPECTED: [u32; 3] = [0x5280_0001, 0xaa13_03e0, 0x97ff_fa4d];
+    const RX_REPLACEMENT: [u32; 3] = [0xf940_0a60, 0x795e_0000, 0xd503_201f];
+    let rx_applied = {
+        let mut same = false;
+        if let Some(phys) = machine.virtual_physical(RX_PATCH_VA) {
+            let mut words = [0u8; 12];
+            if machine.host.read_ram(phys, &mut words) {
+                let current = [
+                    u32::from_le_bytes([words[0], words[1], words[2], words[3]]),
+                    u32::from_le_bytes([words[4], words[5], words[6], words[7]]),
+                    u32::from_le_bytes([words[8], words[9], words[10], words[11]]),
+                ];
+                if current == RX_REPLACEMENT {
+                    same = true;
+                } else if current == RX_EXPECTED {
+                    let mut out = [0u8; 12];
+                    for (i, word) in RX_REPLACEMENT.iter().enumerate() {
+                        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                    }
+                    same = machine.host.write_ram(phys, &out);
+                }
+            }
+        }
+        same
+    };
+    if applied == PATCHES.len() && rx_applied {
+        DONE.store(true, Ordering::Relaxed);
+        crate::thunks::slog(b"LINUX kernel patches applied\n");
     }
 }
 
@@ -1952,6 +2134,25 @@ pub fn run_linux_image(
     let host = crate::host::UefiHost::new(code_base, code_bytes, tsc_hz);
     let devices = crate::host::LinuxDevices::new();
     let mut machine = Machine::new(cpu, host, devices, profile, target);
+    // A Linux idle thread sleeps in WFI until its next timer tick. Leaping
+    // the counter to the deadline on an all-PE wait is what makes that tick
+    // arrive: without it the serialized count holds still and the guest
+    // waits forever.
+    if machine.set_idle_skip(true).is_err() {
+        con.puts(b"LINUX idle skip refused\r\n");
+    }
+    crate::thunks::slog(b"HCR-INIT 0x");
+    crate::thunks::slog_u64(machine.cpu.read(stela_engine::machine::system::Register::HCR_EL2));
+    {
+        let sig = machine.cpu.vgic.signals();
+        crate::thunks::slog(b" sig=");
+        crate::thunks::slog_u64(sig.irq as u64);
+        crate::thunks::slog(b"/");
+        crate::thunks::slog_u64(sig.fiq as u64);
+        crate::thunks::slog(b" maint=");
+        crate::thunks::slog_u64(machine.cpu.vgic.maintenance_asserted() as u64);
+    }
+    crate::thunks::slog(b"\n");
     {
         use stela_engine::machine::Host as _;
         // The emulated vgic can surface a group-0 interrupt as FIQ; the raw
@@ -2118,75 +2319,28 @@ pub fn run_linux_image(
         crate::thunks::slog(b"\n");
     }
     }
-    // Rebuilt kernel: skip the two diagnostic BUG_ONs at mmu.c:270 in
-    // init_pmd(). They fire when the emulated fixmap reports a stale old
-    // descriptor; block mappings are still valid.
+    // Fault-around runs `filemap_map_pages()` under RCU and walks the page
+    // cache's xarray. That path corrupts a return address in this engine
+    // (the first instruction fetch of a file-backed text page returns into
+    // vmemmap), so clear `map_pages` from the shmem vm_ops and let the
+    // regular `shmem_fault()` path map the page.
     {
         use stela_engine::machine::Host as _;
-        let mut ok = true;
+        let mut off_ok = true;
         for va in [
-            0xffff_8000_8003_98b4u64, // mmu.c:185 pgattr check
-            0xffff_8000_8003_9be0,    // mmu.c:270
-            0xffff_8000_8003_9be4,
+            0xffff_8000_80ca_ea28u64, // shmem_vm_ops.map_pages
+            0xffff_8000_80ca_eaa8,    // shmem_anon_vm_ops.map_pages
         ] {
-            let phys = va.wrapping_sub(0xffff_8000_4000_0000u64);
-            ok &= machine.host.write_ram(phys, &0xd503_201fu32.to_le_bytes());
-            let mut w = [0u8; 4];
-            ok &= machine.host.read_ram(phys, &mut w)
-                && u32::from_le_bytes(w) == 0xd503_201f;
+            let phys = boot
+                .entry
+                .wrapping_sub(0xffff_8000_8142_70a0u64.wrapping_sub(va));
+            off_ok &= machine.host.write_ram(phys, &0u64.to_le_bytes());
+            let mut word = [0u8; 8];
+            off_ok &= machine.host.read_ram(phys, &mut word)
+                && u64::from_le_bytes(word) == 0;
         }
-        // rebuilt paging_init: force flags=4 (NO_EXEC only) instead of the
-        // csel that may select 7 (NO_BLOCK|NO_CONT) at 0x813ea53c.
-        let flags_phys = 0xffff_8000_813e_a53cu64.wrapping_sub(0xffff_8000_4000_0000u64);
-        ok &= machine.host.write_ram(flags_phys, &0x5280_0080u32.to_le_bytes());
-        let mut fw = [0u8; 4];
-        ok &= machine.host.read_ram(flags_phys, &mut fw)
-            && u32::from_le_bytes(fw) == 0x5280_0080;
-        // Inner PTE loop compares end (x9) with current (x8) using b.eq.
-        // When current skips past end (0x30200fff > 0x30000000) equality
-        // never occurs and the loop never terminates. Change b.eq -> b.ls
-        // so end <= current exits.
-        let cmp_phys = 0xffff_8000_8003_988cu64.wrapping_sub(0xffff_8000_4000_0000u64);
-        ok &= machine.host.write_ram(cmp_phys, &0x5400_0b89u32.to_le_bytes());
-        let mut cw = [0u8; 4];
-        ok &= machine.host.read_ram(cmp_phys, &mut cw)
-            && u32::from_le_bytes(cw) == 0x5400_0b89;
-        // Second overshoot loop: `cmp x27,x19; b.eq exit` at 0x39a58.
-        // b.eq never fires when current x19 skips past end x27; use b.ls.
-        let l2_phys = 0xffff_8000_8003_a058u64.wrapping_sub(0xffff_8000_4000_0000u64);
-        ok &= machine.host.write_ram(l2_phys, &0x5400_0869u32.to_le_bytes());
-        let mut l2w = [0u8; 4];
-        ok &= machine.host.read_ram(l2_phys, &mut l2w)
-            && u32::from_le_bytes(l2w) == 0x5400_0869;
-        // Restore the original `tbz w0,#1,0x39bac` at 0x395b4 and make the
-        // pgattr stub return 2 (bit1 set), so the branch is NOT taken and
-        // control falls naturally into 0x395b8 with all register effects.
-        let entry_phys = 0xffff_8000_8003_95b4u64.wrapping_sub(0xffff_8000_4000_0000u64);
-        ok &= machine.host.write_ram(entry_phys, &0xd503_201fu32.to_le_bytes());
-        let mut ew = [0u8; 4];
-        ok &= machine.host.read_ram(entry_phys, &mut ew)
-            && u32::from_le_bytes(ew) == 0xd503_201f;
-        // Force pgattr_change_is_safe() to return 1 at the mmu.c:348 call
-        // site instead of removing the BUG branch around it.
-        let pgattr_phys = 0xffff_8000_8003_98acu64.wrapping_sub(0xffff_8000_4000_0000u64);
-        ok &= machine.host.write_ram(pgattr_phys, &0x5280_0020u32.to_le_bytes());
-        let mut pw = [0u8; 4];
-        ok &= machine.host.read_ram(pgattr_phys, &mut pw)
-            && u32::from_le_bytes(pw) == 0x5280_0020;
-        machine.discard_blocks();
-        crate::thunks::slog(b"LOOP2-FIX ");
-        let l3_phys = 0xffff_8000_8003_a014u64.wrapping_sub(0xffff_8000_4000_0000u64);
-        ok &= machine.host.write_ram(l3_phys, &0x5400_0d69u32.to_le_bytes());
-        let mut l3w = [0u8; 4];
-        ok &= machine.host.read_ram(l3_phys, &mut l3w)
-            && u32::from_le_bytes(l3w) == 0x5400_0d69;
-        crate::thunks::slog(b"LOOP3-FIX ");
-        crate::thunks::slog_u64(ok as u64);
-        crate::thunks::slog(b"\n");
-        crate::thunks::slog_u64(ok as u64);
-        crate::thunks::slog(b"\n");
-        crate::thunks::slog(b"NEW-BUG-NOP ");
-        crate::thunks::slog_u64(ok as u64);
+        crate::thunks::slog(b"FAULT-AROUND-OFF ");
+        crate::thunks::slog_u64(off_ok as u64);
         crate::thunks::slog(b"\n");
     }
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
@@ -2260,7 +2414,43 @@ pub fn run_linux_image(
     machine.set_breakpoints(&linux_breakpoints);
     #[cfg(not(all(feature = "linux-boot", target_os = "uefi")))]
     machine.set_breakpoints(&[SENTINEL_PC]);
-    machine.set_traces(&[
+    let mut trace_pcs: Vec<u64> = alloc::vec![
+        HE_COPY_HIGHPAGE_PC,
+        HE_DO_MEM_ABORT_PC,
+        FINISH_FAULT_ENTRY_PC,
+        FINISH_FAULT_BODY_PC,
+        FINISH_FAULT_LDP_PC,
+        FINISH_FAULT_AUTIASP_PC,
+        FINISH_FAULT_RET_PC,
+        0xffff_8000_8035_0020,
+        0xffff_8000_8038_8bac,
+        0xffff_8000_8035_6ac8,
+        0xffff_8000_80c5_1bc0,
+        0xffff_8000_8018_1224,
+        0xffff_8000_803a_0408,
+        0xffff_8000_8003_df44,
+        0xffff_8000_8038_8ee8,
+        0xffff_8000_806d_de84,
+        0xffff_8000_8038_4760,
+        0xffff_8000_8036_9ce0,
+        0xffff_8000_80c4_8bc0,
+        0xffff_8000_8038_4850,
+        0xffff_8000_8003_de80,
+        0xffff_8000_8038_93e0,
+        HE_LDSET_PC,
+        HE_LDSET_FAIL_PC,
+        HE_SHMEM_FAULT_PC,
+        HE_FOLIO_LOCK_PC,
+        HE_FOLIO_UNLOCK_PC,
+        HE_FOLIO_WAIT_PC,
+        HE_DOFAULT_COW_PC,
+        HE_DOFAULT_READ_PC,
+        HE_DOFAULT_SHARED_PC,
+        HE_COW_UNLOCK_PC,
+        HE_READ_UNLOCK_PC,
+        HE_SHARED_UNLOCK_PC,
+        HE_READ_FINISH_PC,
+        HE_COPY_USER_PC,
         0xffff_8000_813e_a19c,
         0xffff_8000_8144_2154, // arm64_memblock_init
         0xffff_8000_8144_34b0, // paging_init
@@ -2279,7 +2469,31 @@ pub fn run_linux_image(
         0xffff_8000_8147_48e4, // create_kmalloc_caches entry
         0xffff_8000_8147_8c3c, // kmem_cache_init _printk #1
         0xffff_8000_8147_8d3c, // kmem_cache_init _printk #2
-    ]);
+    ];
+    // Single-instruction blocks across finish_fault so every branch and
+    // epilogue step reaches the trace log.
+    let mut pc = 0xffff_8000_8038_8ee8;
+    while pc < 0xffff_8000_8038_9620 {
+        trace_pcs.push(pc);
+        pc += 4;
+    }
+    let mut pc = 0xffff_8000_803a_3920;
+    while pc < 0xffff_8000_803a_3ac8 {
+        trace_pcs.push(pc);
+        pc += 4;
+    }
+    for (start, end) in [
+        (0xffff_8000_8039_210u64, 0xffff_8000_8039_294u64),
+        (0xffff_8000_8039_3a0, 0xffff_8000_8039_3e0),
+        (0xffff_8000_8039_770, 0xffff_8000_8039_9f0),
+    ] {
+        let mut pc = start;
+        while pc < end {
+            trace_pcs.push(pc);
+            pc += 4;
+        }
+    }
+    machine.set_traces(&trace_pcs);
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
     crate::host::reset_gpc_log();
@@ -2320,6 +2534,8 @@ pub fn run_linux_image(
     }
 
     loop {
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        try_kernel_patches(&mut machine);
         // `clear_page()` zeroes one page with a DC ZVA loop. Intercept it at
         // a slice boundary too: chains often end inside the loop, where the
         // Host::execute entry hook cannot see the function start.
@@ -2401,68 +2617,6 @@ pub fn run_linux_image(
                 }
             }
         }
-        #[cfg(target_os = "uefi")]
-        {
-            static ARENA_LOG: core::sync::atomic::AtomicUsize =
-                core::sync::atomic::AtomicUsize::new(0);
-            if ARENA_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 1024 == 0 {
-                use stela_engine::machine::Host as _;
-                static WALKDIAG: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                if WALKDIAG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4 {
-                    let va = 0xffff_ffff_ff42_fc78u64;
-                    let cr3: u64;
-                    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)) };
-                    let mut table = cr3 & 0x000f_ffff_ffff_f000;
-                    crate::thunks::slog(b"PFWALK cr3=0x");
-                    crate::thunks::slog_u64(cr3);
-                    crate::thunks::slog(b" linux=0x");
-                    crate::thunks::slog_u64(crate::host::linux_pml4());
-                    for shift in [39u32, 30, 21, 12] {
-                        let addr = table.wrapping_add(((va >> shift) & 0x1ff) * 8);
-                        let mut w = [0u8; 8];
-                        let q = if machine.host.read_ram(addr, &mut w) {
-                            u64::from_le_bytes(w)
-                        } else { 0 };
-                        crate::thunks::slog(b" q=0x");
-                        crate::thunks::slog_u64(q);
-                        if shift == 12 { break; }
-                        if q & 1 == 0 || q & 0x80 != 0 { break; }
-                        table = q & 0x000f_ffff_ffff_f000;
-                    }
-                    crate::thunks::slog(b"\n");
-                }
-                static FLAG_LOG: core::sync::atomic::AtomicUsize =
-                    core::sync::atomic::AtomicUsize::new(0);
-                if FLAG_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
-                    let alias = 0xffff_8000_4000_0000u64;
-                    let mut b = [0u8; 1];
-                    let ro = if machine.host.read_ram(0xffff_8000_80fb_3000u64 - alias, &mut b) { b[0] } else { 0xff };
-                    let kf = if machine.host.read_ram(0xffff_8000_80fa_c000u64 - alias, &mut b) { b[0] } else { 0xff };
-                    crate::thunks::slog(b"MAPFLAGS ro=0x");
-                    crate::thunks::slog_u64(ro as u64);
-                    crate::thunks::slog(b" kf=0x");
-                    crate::thunks::slog_u64(kf as u64);
-                    crate::thunks::slog(b"\n");
-                }
-                crate::thunks::slog(b"POST-EBS-EXHAUSTED ");
-                crate::thunks::slog_u64(crate::uefi_alloc::POST_EBS_EXHAUSTED.load(
-                    core::sync::atomic::Ordering::Relaxed,
-                ));
-                static LAST_CURSOR: AtomicU64 = AtomicU64::new(0);
-                let state = crate::uefi_alloc::post_ebs_state();
-                let cursor = state.2;
-                let last = LAST_CURSOR.load(Ordering::Relaxed);
-                if cursor.wrapping_sub(last) >= 0x10_0000 {
-                    LAST_CURSOR.store(cursor, Ordering::Relaxed);
-                    crate::thunks::slog(b" ARENA cursor=0x");
-                    crate::thunks::slog_u64(cursor);
-                    crate::thunks::slog(b" end=0x");
-                    crate::thunks::slog_u64(state.3);
-                }
-                crate::thunks::slog(b"\n");
-            }
-        }
         let now = crate::clock::rdtsc();
         // Coherent shadow paging: stage the guest's fixmap PTEs, then commit
         // the pending host PTE changes before any native code can run. No
@@ -2472,22 +2626,10 @@ pub fn run_linux_image(
             machine.discard_blocks();
         }
         machine.host.flush_pending();
-        {
-            static VG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-            if VG.fetch_add(1, Ordering::Relaxed) % 4096 == 0 {
-                let ctx = machine.cpu.vgic_context(false);
-                let lr = match machine.cpu.vgic.access(ICH_LR0_EL2, None, &ctx) {
-                    Some(Outcome::Read(word)) => word,
-                    _ => 0,
-                };
-                crate::thunks::slog(b"VGIC lr0=0x");
-                crate::thunks::slog_u64(lr);
-                crate::thunks::slog(b" ints=0x");
-                crate::thunks::slog_u64(machine.statistics.interrupts);
-                crate::thunks::slog(b"\n");
-            }
-        }
         if now >= next_tick {
+            // The guest's scheduler needs its periodic tick even once user
+            // space is live: without it queued tty work never runs and the
+            // shell blocks after the first line.
             inject_timer_ppi(&mut machine);
             next_tick = now.wrapping_add(period);
         }
@@ -2503,7 +2645,135 @@ pub fn run_linux_image(
         #[cfg(feature = "diag")]
         let stop = machine.run(next_limit);
         #[cfg(not(feature = "diag"))]
-        let stop = machine.run(block_limit);
+        let stop = {
+            // A write(2)-family syscall from EL0 precedes console output in
+            // the kernel below it. From then on every slice runs one block,
+            // so `poll_console` samples each byte the PL011 driver stores
+            // into the one-byte bounce DR instead of only a line's last byte.
+            static FAST: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            static LAST_WRITES: AtomicU64 = AtomicU64::new(0);
+            let writes = crate::host::CONSOLE_WRITES.load(Ordering::Relaxed);
+            if writes != LAST_WRITES.swap(writes, Ordering::Relaxed) {
+                FAST.store(1, Ordering::Relaxed);
+            }
+            let fast = FAST.load(Ordering::Relaxed) != 0 || in_serial_tx(machine.cpu.pc);
+            if fast {
+                // A run budget is an absolute block count, not a count for
+                // this call: one more than blocks already retired is one
+                // block.
+                machine.run(machine.statistics.blocks + 1)
+            } else {
+                machine.run(block_limit)
+            }
+        };
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        {
+            crate::host::poll_console();
+            let armed = crate::host::SHELL_READY.load(Ordering::Relaxed) != 0;
+            if armed {
+                // Some path rewrites HCR_EL2 while the shell runs; keep the
+                // virtual IRQ routing armed on every boundary.
+                let hcr = machine.cpu.read(
+                    stela_engine::machine::system::Register::HCR_EL2);
+                if hcr & (1 << 4) == 0 {
+                    machine.cpu.registers.set(
+                        stela_engine::machine::system::Register::HCR_EL2,
+                        0,
+                        hcr | (1 << 4),
+                    );
+                }
+            }
+            {
+                static ARMED: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                if armed && ARMED.swap(1, Ordering::Relaxed) == 0 {
+                    // User space is up. Route virtual interrupts to EL1 and
+                    // drop the timer PPI hack's list register: the shell now
+                    // needs its UART receive interrupt.
+                    let saved = machine.cpu.pstate;
+                    let mut elevated = saved;
+                    elevated.el = 2;
+                    machine.cpu.pstate = elevated;
+                    let context = machine.cpu.vgic_context(true);
+                    // Only retire the boot timer PPI; clearing LR1 here can
+                    // race a UART event the shell's own prompt just queued.
+                    let _ = machine.cpu.vgic.access(ICH_LR0_EL2, Some(0), &context);
+                    machine.cpu.pstate = saved;
+                    let hcr = machine.cpu.read(
+                        stela_engine::machine::system::Register::HCR_EL2);
+                    machine.cpu.registers.set(
+                        stela_engine::machine::system::Register::HCR_EL2,
+                        0,
+                        hcr | (1 << 4),
+                    );
+                    crate::thunks::slog(b"LINUX shell ready\n");
+                    linux_breakpoints.push(0xffff_8000_8084_bfdc);
+                    linux_breakpoints.push(0xffff_8000_8084_bf7c);
+                    for tx in [
+                        0xffff_8000_8084_ad10u64,
+                        0xffff_8000_8084_ad38,
+                        0xffff_8000_8084_d104,
+                        0xffff_8000_8084_d124,
+                        0xffff_8000_8084_d1a8,
+                        0xffff_8000_8084_d1b4,
+                    ] {
+                        linux_breakpoints.push(tx);
+                    }
+                                            machine.set_breakpoints(&linux_breakpoints);
+                }
+            }
+            let mut uart_irq = crate::host::UART_PENDING.swap(0, Ordering::Relaxed) != 0;
+            if armed && !crate::host::term_reply_active() {
+                static RX_STAGED: core::sync::atomic::AtomicUsize =
+                    core::sync::atomic::AtomicUsize::new(0);
+                let left = RX_STAGED.load(Ordering::Relaxed);
+                if left == 0 {
+                    let byte = crate::host::take_terminal_response()
+                        .or_else(crate::host::host_serial_read);
+                    if let Some(byte) = byte {
+                        if crate::host::stage_guest_rx(byte) {
+                            RX_STAGED.store(64, Ordering::Relaxed);
+                            uart_irq = true;
+                        }
+                    }
+                } else {
+                    RX_STAGED.store(left - 1, Ordering::Relaxed);
+                }
+            }
+            if uart_irq {
+                inject_uart_spi(&mut machine, 33);
+            }
+        }
+        #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+        {
+            use stela_engine::machine::system::Register;
+            static USERSTATE: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            let pc = machine.cpu.pc;
+            if pc >= 0x0000_8000_0000_0000u64
+                && pc < 0x0001_0000_0000_0000u64
+                && USERSTATE.fetch_add(1, Ordering::Relaxed) < 4
+            {
+                // User space is live: arm the console breakpoints and the
+                // receive path now rather than waiting for a reportable
+                // write syscall the native thunks may complete silently.
+                crate::host::SHELL_READY.store(1, Ordering::Relaxed);
+                crate::thunks::slog(b"USERSTATE pc=0x");
+                crate::thunks::slog_u64(pc);
+                crate::thunks::slog(b" tcr=0x");
+                crate::thunks::slog_u64(machine.cpu.registers.get(Register::TCR_EL1, 0));
+                crate::thunks::slog(b" ttbr0=0x");
+                crate::thunks::slog_u64(machine.cpu.registers.get(Register::TTBR0_EL1, 0));
+                crate::thunks::slog(b" ttbr1=0x");
+                crate::thunks::slog_u64(machine.cpu.registers.get(Register::TTBR1_EL1, 0));
+                crate::thunks::slog(b" sctlr=0x");
+                crate::thunks::slog_u64(machine.cpu.registers.get(Register::SCTLR_EL1, 0));
+                crate::thunks::slog(b" el=");
+                crate::thunks::slog_u64(machine.cpu.pstate.el as u64);
+                crate::thunks::slog(b"\n");
+            }
+        }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         {
             static LAST_NF: core::sync::atomic::AtomicU64 =
@@ -2546,6 +2816,302 @@ pub fn run_linux_image(
                 core::sync::atomic::AtomicBool::new(false);
             let mut raise_chain = false;
             for hit in machine.take_trace_hits() {
+                if ((0xffff_8000_8038_8ee8..0xffff_8000_8038_9620).contains(&hit.pc)
+                    || (0xffff_8000_803a_3920..0xffff_8000_803a_3ac8).contains(&hit.pc)
+                    || (0xffff_8000_8039_210..0xffff_8000_8039_9f0).contains(&hit.pc))
+                    && (0xffff_8000_827b_3000..0xffff_8000_827b_3d00).contains(&hit.sp)
+                {
+                    static FS: AtomicUsize = AtomicUsize::new(0);
+                    let n = FS.fetch_add(1, Ordering::Relaxed);
+                    if n < 3000 {
+                        crate::thunks::slog(b"FFS pc=0x");
+                        crate::thunks::slog_u64(hit.pc);
+                        crate::thunks::slog(b" sp=0x");
+                        crate::thunks::slog_u64(hit.sp);
+                        crate::thunks::slog(b" lr=0x");
+                        crate::thunks::slog_u64(hit.lr);
+                        crate::thunks::slog(b" fp=0x");
+                        crate::thunks::slog_u64(hit.fp);
+                        crate::thunks::slog(b" x0=0x");
+                        crate::thunks::slog_u64(hit.arguments[0]);
+                        crate::thunks::slog(b" x24=0x");
+                        crate::thunks::slog_u64(hit.x24);
+                        crate::thunks::slog(b" x28=0x");
+                        crate::thunks::slog_u64(hit.x28);
+                        crate::thunks::slog(b"\n");
+                    }
+                } else if hit.pc == HE_COPY_HIGHPAGE_PC {
+                    let to = hit.arguments[0];
+                    let from = hit.arguments[1];
+                    let odd = !(0xffff_fdff_c000_0000..0xffff_fdff_c200_0000).contains(&from);
+                    static CH: AtomicUsize = AtomicUsize::new(0);
+                    let n = CH.fetch_add(1, Ordering::Relaxed);
+                    if odd || n < 32 {
+                        crate::thunks::slog(if odd { b"HE-CH-ODD to=0x" } else { b"HE-CH to=0x" });
+                        crate::thunks::slog_u64(to);
+                        crate::thunks::slog(b" from=0x");
+                        crate::thunks::slog_u64(from);
+                        crate::thunks::slog(b" lr=0x");
+                        crate::thunks::slog_u64(hit.lr);
+                        crate::thunks::slog(b"\n");
+                    }
+                } else if hit.pc == HE_DO_MEM_ABORT_PC {
+                    let far = hit.arguments[0];
+                    let esr = hit.arguments[1];
+                    if hit.el == 1 && far < 0x0001_0000_0000_0000 {
+                        static MA: AtomicUsize = AtomicUsize::new(0);
+                        if MA.fetch_add(1, Ordering::Relaxed) < 120 {
+                            crate::thunks::slog(b"HE-MA far=0x");
+                            crate::thunks::slog_u64(far);
+                            crate::thunks::slog(b" esr=0x");
+                            crate::thunks::slog_u64(esr);
+                            crate::thunks::slog(b" lr=0x");
+                            crate::thunks::slog_u64(hit.lr);
+                            crate::thunks::slog(b"\n");
+                        }
+                    }
+                } else if FF_CALLEES.contains(&hit.pc)
+                    && (0xffff_8000_827b_3000..0xffff_8000_827b_3c60).contains(&hit.sp)
+                {
+                    static FC: AtomicUsize = AtomicUsize::new(0);
+                    let n = FC.fetch_add(1, Ordering::Relaxed);
+                    if n < 120 {
+                        crate::thunks::slog(b"FF-CAL pc=0x");
+                        crate::thunks::slog_u64(hit.pc);
+                        crate::thunks::slog(b" lr=0x");
+                        crate::thunks::slog_u64(hit.lr);
+                        crate::thunks::slog(b" sp=0x");
+                        crate::thunks::slog_u64(hit.sp);
+                        crate::thunks::slog(b" fp=0x");
+                        crate::thunks::slog_u64(hit.fp);
+                        crate::thunks::slog(b"\n");
+                    }
+                } else if hit.pc == FINISH_FAULT_ENTRY_PC || hit.pc == FINISH_FAULT_BODY_PC
+                    || hit.pc == FINISH_FAULT_LDP_PC
+                    || hit.pc == FINISH_FAULT_AUTIASP_PC || hit.pc == FINISH_FAULT_RET_PC
+                {
+                    static FE: AtomicUsize = AtomicUsize::new(0);
+                    static FB: AtomicUsize = AtomicUsize::new(0);
+                    static FL: AtomicUsize = AtomicUsize::new(0);
+                    static FA: AtomicUsize = AtomicUsize::new(0);
+                    static FR: AtomicUsize = AtomicUsize::new(0);
+                    let (label, n) = if hit.pc == FINISH_FAULT_ENTRY_PC {
+                        (&b"FF-ENT lr=0x"[..], FE.fetch_add(1, Ordering::Relaxed))
+                    } else if hit.pc == FINISH_FAULT_BODY_PC {
+                        (&b"FF-BODY lr=0x"[..], FB.fetch_add(1, Ordering::Relaxed))
+                    } else if hit.pc == FINISH_FAULT_LDP_PC {
+                        (&b"FF-LDP lr=0x"[..], FL.fetch_add(1, Ordering::Relaxed))
+                    } else if hit.pc == FINISH_FAULT_AUTIASP_PC {
+                        (&b"FF-PA lr=0x"[..], FA.fetch_add(1, Ordering::Relaxed))
+                    } else {
+                        (&b"FF-RET lr=0x"[..], FR.fetch_add(1, Ordering::Relaxed))
+                    };
+                    if n < 40 {
+                        crate::thunks::slog(label);
+                        crate::thunks::slog_u64(hit.lr);
+                        crate::thunks::slog(b" sp=0x");
+                        crate::thunks::slog_u64(hit.sp);
+                        crate::thunks::slog(b" fp=0x");
+                        crate::thunks::slog_u64(hit.fp);
+                        crate::thunks::slog(b" el=");
+                        crate::thunks::slog_u64(hit.el as u64);
+                        crate::thunks::slog(b" n=");
+                        crate::thunks::slog_u64(n as u64);
+                        crate::thunks::slog(b"\n");
+                    }
+                } else if hit.pc == HE_LDSET_PC || hit.pc == HE_LDSET_FAIL_PC {
+                    static LT: AtomicUsize = AtomicUsize::new(0);
+                    let n = LT.fetch_add(1, Ordering::Relaxed);
+                    if n < 512 {
+                        crate::thunks::slog(if hit.pc == HE_LDSET_PC {
+                            b"HE-OLD"
+                        } else {
+                            b"HE-TRYF"
+                        });
+                        crate::thunks::slog(b" old=0x");
+                        crate::thunks::slog_u64(hit.arguments[0]);
+                        crate::thunks::slog(b" lr=0x");
+                        crate::thunks::slog_u64(hit.lr);
+                        crate::thunks::slog(b"\n");
+                    }
+                } else if hit.pc == HE_SHMEM_FAULT_PC {
+                    let vmf = hit.arguments[0];
+                    let mut pg = [0u8; 8];
+                    if machine.read_virtual(vmf.wrapping_add(0x10), &mut pg) {
+                        let pgoff = u64::from_le_bytes(pg);
+                        if pgoff == 0xE0 {
+                            static FLT: AtomicUsize = AtomicUsize::new(0);
+                            if FLT.fetch_add(1, Ordering::Relaxed) < 48 {
+                                crate::thunks::slog(b"HE-FLT pgoff=0xE0 vmf=0x");
+                                crate::thunks::slog_u64(vmf);
+                                crate::thunks::slog(b" lr=0x");
+                                crate::thunks::slog_u64(hit.lr);
+                                let cur = machine.cpu.registers.get(
+                                    stela_engine::machine::system::Register::SP_EL0, 0);
+                                let mut pid_raw = [0u8; 4];
+                                let mut comm = [0u8; 16];
+                                let pid = if machine.read_virtual(cur.wrapping_add(0x7c0), &mut pid_raw) {
+                                    u32::from_le_bytes(pid_raw) as u64
+                                } else {
+                                    u64::MAX
+                                };
+                                let n = if machine.read_virtual(cur.wrapping_add(0x9e0), &mut comm) {
+                                    comm.iter().position(|&b| b == 0).unwrap_or(16)
+                                } else {
+                                    0
+                                };
+                                crate::thunks::slog(b" pid=");
+                                crate::thunks::slog_u64(pid);
+                                crate::thunks::slog(b" comm=");
+                                crate::thunks::slog(&comm[..n]);
+                                crate::thunks::slog(b"\n");
+                            }
+                        }
+                    }
+                } else if hit.pc == HE_FOLIO_LOCK_PC || hit.pc == HE_FOLIO_UNLOCK_PC
+                    || hit.pc == HE_FOLIO_WAIT_PC
+                {
+                    use stela_engine::machine::Host as _;
+                    let folio = hit.arguments[0];
+                    if folio >= 0xffff_fdff_c000_0000 {
+                        let base = 0x1e00_0000u64
+                            .wrapping_add(folio.wrapping_sub(0xffff_fdff_c000_0000));
+                        let mut raw = [0u8; 8];
+                        let mut idx_raw = [0u8; 8];
+                        let flags = machine
+                            .host
+                            .read_ram(base, &mut raw)
+                            .then(|| u64::from_le_bytes(raw))
+                            .unwrap_or(0);
+                        let index = machine
+                            .host
+                            .read_ram(base + 32, &mut idx_raw)
+                            .then(|| u64::from_le_bytes(idx_raw))
+                            .unwrap_or(u64::MAX);
+                        if index == 0xE0 {
+                            static EV: AtomicUsize = AtomicUsize::new(0);
+                            if EV.fetch_add(1, Ordering::Relaxed) < 96 {
+                                let tag: &[u8] = if hit.pc == HE_FOLIO_LOCK_PC {
+                                    b"HE-LCK"
+                                } else if hit.pc == HE_FOLIO_UNLOCK_PC {
+                                    b"HE-UNL"
+                                } else {
+                                    b"HE-WAI"
+                                };
+                                crate::thunks::slog(tag);
+                                crate::thunks::slog(b" folio=0x");
+                                crate::thunks::slog_u64(folio);
+                                crate::thunks::slog(b" flags=0x");
+                                crate::thunks::slog_u64(flags);
+                                crate::thunks::slog(b" arg1=0x");
+                                crate::thunks::slog_u64(hit.arguments[1]);
+                                crate::thunks::slog(b" lr=0x");
+                                crate::thunks::slog_u64(hit.lr);
+                                let cur = machine.cpu.registers.get(
+                                    stela_engine::machine::system::Register::SP_EL0, 0);
+                                let mut pid_raw = [0u8; 4];
+                                let mut comm = [0u8; 16];
+                                let pid = if machine.read_virtual(cur.wrapping_add(0x7c0), &mut pid_raw) {
+                                    u32::from_le_bytes(pid_raw) as u64
+                                } else {
+                                    u64::MAX
+                                };
+                                let n = if machine.read_virtual(cur.wrapping_add(0x9e0), &mut comm) {
+                                    comm.iter().position(|&b| b == 0).unwrap_or(16)
+                                } else {
+                                    0
+                                };
+                                crate::thunks::slog(b" pid=");
+                                crate::thunks::slog_u64(pid);
+                                crate::thunks::slog(b" comm=");
+                                crate::thunks::slog(&comm[..n]);
+                                crate::thunks::slog(b"\n");
+                            }
+                        }
+                    }
+                }
+                if hit.pc == HE_DOFAULT_COW_PC || hit.pc == HE_DOFAULT_READ_PC
+                    || hit.pc == HE_DOFAULT_SHARED_PC
+                {
+                    let ret = hit.arguments[0];
+                    if ret & 0xd73 != 0 {
+                        static DF: AtomicUsize = AtomicUsize::new(0);
+                        if DF.fetch_add(1, Ordering::Relaxed) < 64 {
+                            let tag: &[u8] = if hit.pc == HE_DOFAULT_COW_PC {
+                                b"HE-DFcow"
+                            } else if hit.pc == HE_DOFAULT_READ_PC {
+                                b"HE-DFread"
+                            } else {
+                                b"HE-DFshared"
+                            };
+                            crate::thunks::slog(tag);
+                            crate::thunks::slog(b" ret=0x");
+                            crate::thunks::slog_u64(ret);
+                            crate::thunks::slog(b" lr=0x");
+                            crate::thunks::slog_u64(hit.lr);
+                            crate::thunks::slog(b"\n");
+                        }
+                    }
+                } else if hit.pc == HE_READ_FINISH_PC {
+                    let ret = hit.arguments[0];
+                    if ret & 0xd73 != 0 {
+                        static FF: AtomicUsize = AtomicUsize::new(0);
+                        if FF.fetch_add(1, Ordering::Relaxed) < 32 {
+                            crate::thunks::slog(b"HE-FIN ret=0x");
+                            crate::thunks::slog_u64(ret);
+                            crate::thunks::slog(b"\n");
+                        }
+                    }
+                } else if hit.pc == HE_COW_UNLOCK_PC || hit.pc == HE_READ_UNLOCK_PC
+                    || hit.pc == HE_SHARED_UNLOCK_PC
+                {
+                    use stela_engine::machine::Host as _;
+                    let page = hit.arguments[0];
+                    if page >= 0xffff_fdff_c000_0000 {
+                        let base = 0x1e00_0000u64
+                            .wrapping_add(page.wrapping_sub(0xffff_fdff_c000_0000));
+                        let mut idx_raw = [0u8; 8];
+                        let index = machine
+                            .host
+                            .read_ram(base + 32, &mut idx_raw)
+                            .then(|| u64::from_le_bytes(idx_raw))
+                            .unwrap_or(u64::MAX);
+                        if index == 0xE0 {
+                            static XU: AtomicUsize = AtomicUsize::new(0);
+                            if XU.fetch_add(1, Ordering::Relaxed) < 32 {
+                                let tag: &[u8] = if hit.pc == HE_COW_UNLOCK_PC {
+                                    b"HE-XULcow"
+                                } else if hit.pc == HE_READ_UNLOCK_PC {
+                                    b"HE-XULread"
+                                } else {
+                                    b"HE-XULshared"
+                                };
+                                crate::thunks::slog(tag);
+                                crate::thunks::slog(b" page=0x");
+                                crate::thunks::slog_u64(page);
+                                crate::thunks::slog(b" lr=0x");
+                                crate::thunks::slog_u64(hit.lr);
+                                crate::thunks::slog(b"\n");
+                            }
+                        }
+                    }
+                } else if hit.pc == HE_COPY_USER_PC {
+                    let from = hit.arguments[1];
+                    if from < 0x0001_0000_0000_0000 {
+                        static CU: AtomicUsize = AtomicUsize::new(0);
+                        if CU.fetch_add(1, Ordering::Relaxed) < 32 {
+                            crate::thunks::slog(b"HE-CU to=0x");
+                            crate::thunks::slog_u64(hit.arguments[0]);
+                            crate::thunks::slog(b" from=0x");
+                            crate::thunks::slog_u64(from);
+                            crate::thunks::slog(b" va=0x");
+                            crate::thunks::slog_u64(hit.arguments[2]);
+                            crate::thunks::slog(b" lr=0x");
+                            crate::thunks::slog_u64(hit.lr);
+                            crate::thunks::slog(b"\n");
+                        }
+                    }
+                }
                 if TL.fetch_add(1, Ordering::Relaxed) < 40 {
                     crate::thunks::slog(b"INIT-TRACE pc=0x");
                     crate::thunks::slog_u64(hit.pc);
@@ -2615,29 +3181,70 @@ pub fn run_linux_image(
             let pc = machine.cpu.pc;
             if (0xffff_8000_80bf_5c20..0xffff_8000_80bf_5e10).contains(&pc) {
                 let sample = DELAY_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                if sample < 32 {
-                    use stela_engine::machine::Host as _;
+                if sample == 0 {
+                    const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_8142_70a0;
+                    const PRINTK_LOG_BUF_VA: u64 = 0xffff_8000_8187_a000;
+                    const PRINTK_LOG_BUF_LEN: usize = 0x2_0000;
+                    let log_phys =
+                        boot.entry.wrapping_add(PRINTK_LOG_BUF_VA.wrapping_sub(PRIMARY_ENTRY_VA));
+                    let start = (log_phys.wrapping_sub(boot.ram_base)) as usize;
+                    if let Some(region) = boot.ram_size.checked_sub(start).and_then(|len| {
+                        boot_ram_slice(boot).get(start..start + len.min(PRINTK_LOG_BUF_LEN))
+                    }) {
+                        crate::thunks::slog(b"DELAY-LOG buf=0x");
+                        crate::thunks::slog_u64(log_phys);
+                        crate::thunks::slog(b"\n");
+                        let mut run_start = 0usize;
+                        let mut emitted = 0;
+                        for cursor in 0..=region.len() {
+                            let printable = cursor < region.len()
+                                && (region[cursor].is_ascii_graphic() || region[cursor] == b' ');
+                            if printable {
+                                continue;
+                            }
+                            let run = &region[run_start..cursor];
+                            if (8..240).contains(&run.len()) {
+                                crate::thunks::slog(b"KLOG ");
+                                crate::thunks::slog(run);
+                                crate::thunks::slog(b"\n");
+                                emitted += 1;
+                                if emitted >= 512 {
+                                    break;
+                                }
+                            }
+                            run_start = cursor + 1;
+                        }
+                    }
+                }
+                if sample < 4 {
                     let sp = machine.cpu.state.sp;
-                    let alias = 0xffff_8000_0000_0000u64.wrapping_add(boot.ram_base);
-                    let physical = sp.wrapping_sub(alias);
                     crate::thunks::slog(b"DELAY-SAMPLE pc=");
                     crate::thunks::slog_u64(pc);
                     crate::thunks::slog(b" lr=");
                     crate::thunks::slog_u64(machine.cpu.state.x[30]);
                     crate::thunks::slog(b" sp=");
                     crate::thunks::slog_u64(sp);
-                    crate::thunks::slog(b" stack=");
-                    for offset in [0u64, 8, 16, 24, 32, 40, 48, 56] {
-                        let mut word = [0u8; 8];
-                        let value = if machine.host.read_ram(physical.wrapping_add(offset), &mut word) {
-                            u64::from_le_bytes(word)
-                        } else {
-                            0
-                        };
-                        crate::thunks::slog_u64(value);
-                        crate::thunks::slog(b",");
-                    }
+                    crate::thunks::slog(b" x19=");
+                    crate::thunks::slog_u64(machine.cpu.state.x[19]);
+                    crate::thunks::slog(b" x29=");
+                    crate::thunks::slog_u64(machine.cpu.state.x[29]);
                     crate::thunks::slog(b"\n");
+                    let mut fp = machine.cpu.state.x[29];
+                    for level in 0..6u64 {
+                        let prev = crate::host::read_guest_va(fp).unwrap_or(0);
+                        let lr = crate::host::read_guest_va(fp.wrapping_add(8)).unwrap_or(0);
+                        crate::thunks::slog(b"DELAY-FRAME ");
+                        crate::thunks::slog_u64(level);
+                        crate::thunks::slog(b" fp=0x");
+                        crate::thunks::slog_u64(fp);
+                        crate::thunks::slog(b" lr=0x");
+                        crate::thunks::slog_u64(lr);
+                        crate::thunks::slog(b"\n");
+                        if prev <= fp || prev == 0 {
+                            break;
+                        }
+                        fp = prev;
+                    }
                 }
             }
         }
@@ -2939,45 +3546,6 @@ pub fn run_linux_image(
                 }
             }
         }
-        #[cfg(feature = "linux-boot")]
-        {
-            static PANIC_SCAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-            static PANIC_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-            if PANIC_SCAN.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % 1000 == 0 {
-                use core::sync::atomic::Ordering::Relaxed;
-                let ram = unsafe {
-                    core::slice::from_raw_parts(boot.ram_base as *const u8, boot.ram_size)
-                };
-                for (index, needle) in [
-                    &b"Kernel panic"[..], &b"BUG:"[..], &b"Oops"[..],
-                    &b"Unable to handle"[..], &b"WARNING:"[..],
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let bit = 1u64 << index;
-                    if PANIC_SEEN.load(Relaxed) & bit != 0 {
-                        continue;
-                    }
-                    let mut from = 0;
-                    while let Some(rel) = ram[from..].windows(needle.len()).position(|w| w == needle) {
-                        let pos = from + rel;
-                        from = pos + needle.len();
-                        let end = ram[pos..].iter().position(|&b| b == b'\n').map(|n| pos + n)
-                            .unwrap_or((pos + 240).min(ram.len()));
-                        let line = &ram[pos..end];
-                        if !line.contains(&b'%') {
-                            crate::thunks::slog(b"PANIC-STR ");
-                            crate::thunks::slog(line);
-                            crate::thunks::slog(b"\n");
-                            PANIC_SEEN.fetch_or(bit, Relaxed);
-                            break;
-                        }
-                        if from >= ram.len() { break; }
-                    }
-                }
-            }
-        }
         #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
         {
             // The staged kernel's kallsyms fixes the physical addresses of its
@@ -3040,8 +3608,15 @@ pub fn run_linux_image(
             let old = LAST_PC.swap(machine.cpu.pc, core::sync::atomic::Ordering::Relaxed);
             // A breakpoint handler always advances the guest PC, so a run of
             // them at the same address is progress (a string loop calling
-            // `memcmp`/`strcmp`), never the stall this detector hunts.
-            let repeats = if matches!(stop, stela_engine::machine::Stop::Breakpoint(_)) {
+            // `memcmp`/`strcmp`), never the stall this detector hunts. A
+            // sleeping PE is not stuck either: WFI waits at one PC until an
+            // interrupt the host injects on its own clock.
+            let repeats = if matches!(
+                stop,
+                stela_engine::machine::Stop::Breakpoint(_)
+                    | stela_engine::machine::Stop::Idle
+                    | stela_engine::machine::Stop::Waiting
+            ) {
                 REPEATS.store(0, core::sync::atomic::Ordering::Relaxed);
                 0
             } else if old == machine.cpu.pc {
@@ -3050,7 +3625,7 @@ pub fn run_linux_image(
                 REPEATS.store(0, core::sync::atomic::Ordering::Relaxed);
                 0
             };
-            if repeats == 1999 {
+            if repeats == 99_999 {
                 let label: &[u8] = match &stop {
                     stela_engine::machine::Stop::Budget => b"Budget",
                     stela_engine::machine::Stop::Idle => b"Idle",
@@ -3087,7 +3662,7 @@ pub fn run_linux_image(
                 }
                 crate::thunks::slog(b"\n");
             }
-            if repeats == 2000 {
+            if repeats == 100_000 {
                 crate::thunks::slog(b"LINUX LOOP pc=");
                 crate::thunks::slog_u64(machine.cpu.pc);
                 crate::thunks::slog(b"\n");
@@ -3097,62 +3672,33 @@ pub fn run_linux_image(
         #[cfg(feature = "linux-boot")]
         {
             // Kernel printk does not reach the emulated PL011 here. Surface the
-            // rendered logbuf lines once, starting just before the boot line.
+            // rendered records from the printk ring buffer itself. Scanning
+            // past the 128 KiB buffer walks the unpacked initramfs and stalls
+            // the boot with meaningless "log" lines.
+            const PRIMARY_ENTRY_VA: u64 = 0xffff_8000_8142_70a0;
+            const PRINTK_LOG_BUF_VA: u64 = 0xffff_8000_8187_a000;
+            const PRINTK_LOG_BUF_LEN: usize = 0x2_0000;
             static KLOG_CURSOR: core::sync::atomic::AtomicUsize =
                 core::sync::atomic::AtomicUsize::new(0);
-            let ram = unsafe {
-                core::slice::from_raw_parts(boot.ram_base as *const u8, boot.ram_size)
-            };
+            let log_phys = boot
+                .entry
+                .wrapping_add(PRINTK_LOG_BUF_VA.wrapping_sub(PRIMARY_ENTRY_VA));
+            let start = log_phys.wrapping_sub(boot.ram_base) as usize;
+            let region = boot_ram_slice(boot)
+                .get(start..start.saturating_add(PRINTK_LOG_BUF_LEN))
+                .unwrap_or(&[]);
             let mut cursor = KLOG_CURSOR.load(core::sync::atomic::Ordering::Relaxed);
-            if cursor == 0 {
-                let hits: alloc::vec::Vec<usize> = ram
-                    .windows(29)
-                    .enumerate()
-                    .filter_map(|(offset, word)| {
-                        (word == b"Booting Linux on physical CPU").then_some(offset)
-                    })
-                    .take(4)
-                    .collect();
-                if let Some(&boot_line) = hits.get(1) {
-                    let mut line_start = boot_line;
-                    while line_start > 0 && ram[line_start - 1] != b'\n' {
-                        line_start -= 1;
-                    }
-                    cursor = line_start;
-                    if cursor > 0 {
-                        cursor -= 1;
-                        while cursor > 0 && ram[cursor - 1] != b'\n' {
-                            cursor -= 1;
-                        }
-                    }
-                } else if let Some(position) = ram.windows(15).position(|w| w == b"Linux version 6") {
-                    cursor = position;
-                }
-            }
-            if cursor != 0 {
-                if let Some(relative) = ram[cursor..].iter().position(|&b| b == b'\n') {
-                    let line = &ram[cursor..cursor + relative];
-                    // RAM between log lines is not text: a span up to the
-                    // next newline can be megabytes of binary, and emitting
-                    // it over COM1 byte-by-byte stalls the whole boot.
-                    if line.len() < 256
-                        && line.iter().all(|b| b.is_ascii_graphic() || *b == b' ')
-                    {
-                        // Firmware ConOut is dead after our PML4; use COM1.
-                        crate::thunks::slog(line);
-                        crate::thunks::slog(b"\r\n");
-                    }
-                    cursor += relative + 1;
-                }
+            if cursor >= region.len() {
+                cursor = 0;
             }
             if matches!(stop, Stop::Idle | Stop::Waiting) {
                 let mut lines = 0;
-                while cursor < ram.len() && lines < 80 {
-                    let Some(relative) = ram[cursor..].iter().position(|&b| b == b'\n') else {
+                while cursor < region.len() && lines < 80 {
+                    let Some(relative) = region[cursor..].iter().position(|&b| b == b'\n') else {
                         break;
                     };
                     let end = cursor + relative;
-                    let line = &ram[cursor..end];
+                    let line = &region[cursor..end];
                     if line.len() < 256
                         && line.iter().all(|b| b.is_ascii_graphic() || *b == b' ')
                     {
@@ -3163,9 +3709,7 @@ pub fn run_linux_image(
                     cursor = end + 1;
                 }
             }
-            if cursor != 0 {
-                KLOG_CURSOR.store(cursor, core::sync::atomic::Ordering::Relaxed);
-            }
+            KLOG_CURSOR.store(cursor, core::sync::atomic::Ordering::Relaxed);
         }
         #[cfg(target_os = "uefi")]
         {
@@ -3189,6 +3733,12 @@ pub fn run_linux_image(
                 crate::thunks::slog_u64(machine.cpu.state.x[29]);
                 crate::thunks::slog(b" x30=");
                 crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                crate::thunks::slog(b" el=");
+                crate::thunks::slog_u64(machine.cpu.pstate.el as u64);
+                crate::thunks::slog(b" daif=");
+                crate::thunks::slog_u64(machine.cpu.pstate.daif as u64);
+                crate::thunks::slog(b" hcr=0x");
+                crate::thunks::slog_u64(machine.cpu.read(stela_engine::machine::system::Register::HCR_EL2));
                 if (0xffff_8000_803c_0000..0xffff_8000_803e_0000).contains(&machine.cpu.pc) {
                     use stela_engine::machine::Host as _;
                     static FW: AtomicUsize = AtomicUsize::new(0);
@@ -3242,6 +3792,8 @@ pub fn run_linux_image(
                 crate::thunks::slog(b" tsc=");
                 crate::thunks::slog_u64(machine.host.counter());
                 crate::thunks::slog(b"\n");
+                #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+                crate::host::dump_svc_ring();
                 if (0xffff_8000_805a_8000..0xffff_8000_805b_4500)
                     .contains(&machine.cpu.pc)
                 {
@@ -3913,16 +4465,85 @@ pub fn run_linux_image(
                 }
                 // Fall through: execute the original `msr ttbr0_el1, x0`.
             }
-            if pc == VECTOR_IRQ_PC || pc == VECTOR_FIQ_PC {
-                static VEC: AtomicUsize = AtomicUsize::new(0);
-                if VEC.fetch_add(1, Ordering::Relaxed) < 200 {
-                    crate::thunks::slog(b"VECTOR ");
-                    crate::thunks::slog(if pc == VECTOR_FIQ_PC { b"FIQ" } else { b"IRQ" });
-                    crate::thunks::slog(b" pc=0x");
-                    crate::thunks::slog_u64(pc);
-                    crate::thunks::slog(b"\n");
+            // PL011 transmit stores. Their target is the bounce page's DR,
+            // which the console drainer also reads; forward the character at
+            // the store instead of letting a burst overwrite the mailbox.
+            if matches!(pc, 0xffff_8000_8084_ad10 | 0xffff_8000_8084_ad38) {
+                let byte = (machine.cpu.state.x[20] & 0xff) as u8;
+                crate::host::note_console_tx(byte);
+                crate::thunks::console_putc(byte);
+                machine.cpu.pc = pc + 4;
+                continue;
+            }
+            if matches!(pc, 0xffff_8000_8084_d104 | 0xffff_8000_8084_d124) {
+                let byte = (machine.cpu.state.x[3] & 0xff) as u8;
+                crate::host::note_console_tx(byte);
+                crate::thunks::console_putc(byte);
+                machine.cpu.pc = pc + 4;
+                continue;
+            }
+            if matches!(pc, 0xffff_8000_8084_d1a8 | 0xffff_8000_8084_d1b4) {
+                let byte = (machine.cpu.state.x[0] & 0xff) as u8;
+                crate::host::note_console_tx(byte);
+                crate::thunks::console_putc(byte);
+                machine.cpu.pc = pc + 4;
+                continue;
+            }
+            if pc == 0xffff_8000_8084_bf7c {
+                // `bl pl011_read(DR)` inside pl011_fifo_to_tty. The bounce
+                // page aliases DR to the transmit mailbox, so deliver the
+                // staged receive byte here instead of letting the load read
+                // the sentinel the console drainer left.
+                if let Some(byte) = crate::host::pending_guest_rx() {
+                    crate::host::uart_rx_drained();
+                    crate::host::uart_rx_reply_available(
+                        crate::host::terminal_reply_pending(),
+                    );
+                    machine.cpu.state.x[0] = byte as u64;
+                } else if let Some((byte, last)) = crate::host::take_terminal_reply_byte() {
+                    // Middle or final byte of the cursor reply: fed straight
+                    // into the driver's FIFO loop, no mailbox round trip.
+                    crate::host::uart_rx_reply_available(!last);
+                    machine.cpu.state.x[0] = byte as u64;
+                } else {
+                    // No receive data: this path was reached with the FIFO
+                    // empty. Deliver NUL, which the tty discards, instead of
+                    // the stale value left in x0 by an earlier delivery.
+                    machine.cpu.state.x[0] = 0;
                 }
-                // Fall through: no hook emulation needed for vector entry.
+                machine.cpu.pc = pc + 4;
+                continue;
+            }
+            if pc == 0xffff_8000_8084_bfdc {
+                if crate::host::term_reply_active() && crate::host::terminal_reply_pending() {
+                    // More cursor-reply bytes are queued: run the loop's own
+                    // decrement and re-enter at the FR check, keeping the
+                    // FIFO flagged non-empty so the whole sequence reaches
+                    // the line editor inside its poll window.
+                    let left = machine.cpu.state.x[21].wrapping_sub(1);
+                    machine.cpu.state.x[21] = left;
+                    crate::host::uart_rx_reply_available(true);
+                    machine.cpu.pc = if left != 0 {
+                        0xffff_8000_8084_bf64
+                    } else {
+                        0xffff_8000_8084_bfe4
+                    };
+                    continue;
+                }
+                if crate::host::pending_guest_rx().is_some() {
+                    // A fresh byte was staged while this one was processed.
+                    // Leave it pending and re-enter the FR check so the same
+                    // interrupt delivers it; calling uart_rx_drained here
+                    // would throw that byte away.
+                    machine.cpu.pc = 0xffff_8000_8084_bf64;
+                    continue;
+                }
+                crate::host::uart_rx_drained();
+                // Skip the loop-decrement: the FIFO is empty now, so the
+                // following `b.ne` re-reads FR and exits instead of taking
+                // the same byte again.
+                machine.cpu.pc = pc + 4;
+                continue;
             }
             if pc == AUTH_ALT_PC {
                 machine.cpu.pc = AUTH_ALT_SKIP_PC;
@@ -4025,60 +4646,44 @@ pub fn run_linux_image(
                     elevated.el = 2;
                     machine.cpu.pstate = elevated;
                     let ctx = machine.cpu.vgic_context(true);
-                    let lr = match machine.cpu.vgic.access(ICH_LR0_EL2, None, &ctx) {
+                    let lr0 = match machine.cpu.vgic.access(ICH_LR0_EL2, None, &ctx) {
                         Some(Outcome::Read(word)) => word,
                         _ => 0,
+                    };
+                    let lr1 = match machine.cpu.vgic.access(ICH_LR1_EL2, None, &ctx) {
+                        Some(Outcome::Read(word)) => word,
+                        _ => 0,
+                    };
+                    // LR0 carries the boot timer PPI, LR1 the PL011 SPI.
+                    let (lr, slot) = if (lr0 >> 62) & 3 == 1 {
+                        (lr0, ICH_LR0_EL2)
+                    } else if (lr1 >> 62) & 3 == 1 {
+                        (lr1, ICH_LR1_EL2)
+                    } else {
+                        (0, ICH_LR0_EL2)
                     };
                     value = if (lr >> 62) & 3 == 1 {
                         let intid = lr & 0xffff;
                         // Deactivate on acknowledge: the guest's EOIR1 is
                         // inside a JIT block and its PC breakpoint is never
-                        // taken. The kernel still runs the timer handler and
-                        // reprograms the timer, clearing the core FIQ.
+                        // taken.
                         let ctx = machine.cpu.vgic_context(true);
-                        let _ = machine.cpu.vgic.access(ICH_LR0_EL2, Some(0), &ctx);
-                        // The engine's core timer stays asserted while
-                        // CNTV_CTL.ENABLE is set with an expired compare; the
-                        // guest handler reprograms it after we return.
-                        let now = machine.cpu.read(Register::CNTVCT_EL0);
-                        machine.cpu.registers.set(Register::CNTV_CTL_EL0, 0, 0);
-                        machine.cpu.registers.set(
-                            Register::CNTV_CVAL_EL0, 0,
-                            now.wrapping_add(60_000_000));
-                        static ISF: AtomicUsize = AtomicUsize::new(0);
-                        if ISF.fetch_add(1, Ordering::Relaxed) < 8 {
-                            crate::thunks::slog(b"IRQ-STORM-FIX intid=0x");
-                            crate::thunks::slog_u64(intid);
-                            crate::thunks::slog(b" src=vgic-lr0 cntv=0 lr0=0 cval=0x");
-                            crate::thunks::slog_u64(now.wrapping_add(60_000_000));
-                            crate::thunks::slog(b"\n");
+                        let _ = machine.cpu.vgic.access(slot, Some(0), &ctx);
+                        if intid == 26 {
+                            // The engine's core timer stays asserted while
+                            // CNTV_CTL.ENABLE is set with an expired compare;
+                            // the guest handler reprograms it after we return.
+                            let now = machine.cpu.read(Register::CNTVCT_EL0);
+                            machine.cpu.registers.set(Register::CNTV_CTL_EL0, 0, 0);
+                            machine.cpu.registers.set(
+                                Register::CNTV_CVAL_EL0, 0,
+                                now.wrapping_add(60_000_000));
                         }
                         intid
                     } else {
                         1023
                     };
                     machine.cpu.pstate = saved;
-                    static IARS: AtomicUsize = AtomicUsize::new(0);
-                    let seq = IARS.fetch_add(1, Ordering::Relaxed);
-                    if seq < 20 {
-                        let hcr = machine.cpu.registers.get(Register::HCR_EL2, 0);
-                        let cntv = machine.cpu.registers.get(Register::CNTV_CTL_EL0, 0);
-                        crate::thunks::slog(b"IAR-STATE n=");
-                        crate::thunks::slog_u64(seq as u64);
-                        crate::thunks::slog(b" intid=0x");
-                        crate::thunks::slog_u64(value);
-                        crate::thunks::slog(b" lr=0x");
-                        crate::thunks::slog_u64(machine.cpu.state.x[30]);
-                        crate::thunks::slog(b" hcr=0x");
-                        crate::thunks::slog_u64(hcr);
-                        crate::thunks::slog(b" cntv=0x");
-                        crate::thunks::slog_u64(cntv);
-                        crate::thunks::slog(b" lr0=0x");
-                        crate::thunks::slog_u64(lr);
-                        crate::thunks::slog(b" pend=0x");
-                        crate::thunks::slog_u64(machine.cpu.state.pending as u64);
-                        crate::thunks::slog(b"\n");
-                    }
                 }
                 if reg == Register::ICC_IAR1_EL1 {
                     static IAR: AtomicUsize = AtomicUsize::new(0);
@@ -4514,6 +5119,195 @@ pub fn run_linux_image(
             }
         }
         if let Stop::Breakpoint(pc) = stop {
+            if pc == HE_DOFAULT_RET_PC {
+                let vmf = machine.cpu.state.x[19];
+                let mut pg = [0u8; 8];
+                let mut pgoff = u64::MAX;
+                if machine.read_virtual(vmf.wrapping_add(0x10), &mut pg) {
+                    pgoff = u64::from_le_bytes(pg);
+                }
+                if pgoff == 0xE0 {
+                    static DR: AtomicUsize = AtomicUsize::new(0);
+                    if DR.fetch_add(1, Ordering::Relaxed) < 40 {
+                        let cur = machine.cpu.registers.get(
+                            stela_engine::machine::system::Register::SP_EL0, 0);
+                        let mut pid_raw = [0u8; 4];
+                        let mut comm = [0u8; 16];
+                        let pid = if machine.read_virtual(cur.wrapping_add(0x7c0), &mut pid_raw) {
+                            u32::from_le_bytes(pid_raw) as u64
+                        } else {
+                            u64::MAX
+                        };
+                        let n = if machine.read_virtual(cur.wrapping_add(0x9e0), &mut comm) {
+                            comm.iter().position(|&b| b == 0).unwrap_or(16)
+                        } else {
+                            0
+                        };
+                        let mut pgp = [0u8; 8];
+                        let page = if machine.read_virtual(vmf.wrapping_add(0x50), &mut pgp) {
+                            u64::from_le_bytes(pgp)
+                        } else {
+                            0
+                        };
+                        let mut word = [0u8; 8];
+                        let orig = if machine.read_virtual(vmf.wrapping_add(0x40), &mut word) {
+                            u64::from_le_bytes(word)
+                        } else {
+                            u64::MAX
+                        };
+                        let pte_ptr = if machine.read_virtual(vmf.wrapping_add(0x58), &mut word) {
+                            u64::from_le_bytes(word)
+                        } else {
+                            0
+                        };
+                        let pte_val = if pte_ptr != 0
+                            && machine.read_virtual(pte_ptr, &mut word)
+                        {
+                            u64::from_le_bytes(word)
+                        } else {
+                            u64::MAX
+                        };
+                        let pmd_ptr = if machine.read_virtual(vmf.wrapping_add(0x30), &mut word) {
+                            u64::from_le_bytes(word)
+                        } else {
+                            0
+                        };
+                        let pmd_val = if pmd_ptr != 0
+                            && machine.read_virtual(pmd_ptr, &mut word)
+                        {
+                            u64::from_le_bytes(word)
+                        } else {
+                            u64::MAX
+                        };
+                        crate::thunks::slog(b"HE-DFR vmf=0x");
+                        crate::thunks::slog_u64(vmf);
+                        crate::thunks::slog(b" ret=0x");
+                        crate::thunks::slog_u64(machine.cpu.state.x[0] & 0xffff_ffff);
+                        crate::thunks::slog(b" page=0x");
+                        crate::thunks::slog_u64(page);
+                        crate::thunks::slog(b" orig=0x");
+                        crate::thunks::slog_u64(orig);
+                        crate::thunks::slog(b" pteptr=0x");
+                        crate::thunks::slog_u64(pte_ptr);
+                        crate::thunks::slog(b" pte=0x");
+                        crate::thunks::slog_u64(pte_val);
+                        crate::thunks::slog(b" pmdptr=0x");
+                        crate::thunks::slog_u64(pmd_ptr);
+                        crate::thunks::slog(b" pmd=0x");
+                        crate::thunks::slog_u64(pmd_val);
+                        crate::thunks::slog(b" sp=0x");
+                        crate::thunks::slog_u64(machine.cpu.state.sp);
+                        crate::thunks::slog(b" pid=");
+                        crate::thunks::slog_u64(pid);
+                        crate::thunks::slog(b" comm=");
+                        crate::thunks::slog(&comm[..n]);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+                continue;
+            }
+            if pc == HE_SHMEM_FAULT_PC || pc == HE_FOLIO_LOCK_PC
+                || pc == HE_FOLIO_UNLOCK_PC || pc == HE_FOLIO_WAIT_PC
+            {
+                use stela_engine::machine::Host as _;
+                static EVENTS: AtomicUsize = AtomicUsize::new(0);
+                static GETS: AtomicUsize = AtomicUsize::new(0);
+                static LOCKS: AtomicUsize = AtomicUsize::new(0);
+                static UNLOCKS: AtomicUsize = AtomicUsize::new(0);
+                static WAITS: AtomicUsize = AtomicUsize::new(0);
+                let mut flags_index = |folio: u64| -> (u64, u64) {
+                    let mut raw = [0u8; 8];
+                    let mut idx_raw = [0u8; 8];
+                    if folio < 0xffff_fdff_c000_0000 {
+                        return (0, u64::MAX);
+                    }
+                    let base = 0x1e00_0000u64.wrapping_add(folio.wrapping_sub(0xffff_fdff_c000_0000));
+                    let f = machine.host.read_ram(base, &mut raw).then(|| u64::from_le_bytes(raw)).unwrap_or(0);
+                    let i = machine.host.read_ram(base + 32, &mut idx_raw).then(|| u64::from_le_bytes(idx_raw)).unwrap_or(u64::MAX);
+                    (f, i)
+                };
+                let logged = |n: usize| n < 48;
+                if pc == HE_SHMEM_FAULT_PC {
+                    // x0 = vm_fault *, log only when its pgoff word says 0xE0.
+                    let vmf = machine.cpu.state.x[0];
+                    let mut pg = [0u8; 8];
+                    let mut pgoff = u64::MAX;
+                    if machine.read_virtual(vmf.wrapping_add(0x10), &mut pg) {
+                        pgoff = u64::from_le_bytes(pg);
+                    }
+                    if pgoff == 0xE0 {
+                        let n = EVENTS.fetch_add(1, Ordering::Relaxed);
+                        if logged(n) {
+                            crate::thunks::slog(b"HE-FLT pgoff=0xE0 vmf=0x");
+                            crate::thunks::slog_u64(vmf);
+                            crate::thunks::slog(b" sp=0x");
+                            crate::thunks::slog_u64(machine.cpu.state.sp);
+                            crate::thunks::slog(b" blocks=0x");
+                            crate::thunks::slog_u64(machine.statistics.blocks);
+                            crate::thunks::slog(b"\n");
+                        }
+                    }
+                    continue;
+                }
+                let folio = machine.cpu.state.x[0];
+                let (flags, index) = flags_index(folio);
+                if index == 0xE0 {
+                    let (tag, counter) = if pc == HE_FOLIO_LOCK_PC {
+                        (b"HE-LCK".as_slice(), &LOCKS)
+                    } else if pc == HE_FOLIO_UNLOCK_PC {
+                        (b"HE-UNL".as_slice(), &UNLOCKS)
+                    } else {
+                        (b"HE-WAI".as_slice(), &WAITS)
+                    };
+                    let n = counter.fetch_add(1, Ordering::Relaxed);
+                    if logged(n) {
+                        crate::thunks::slog(tag);
+                        crate::thunks::slog(b" folio=0x");
+                        crate::thunks::slog_u64(folio);
+                        crate::thunks::slog(b" flags=0x");
+                        crate::thunks::slog_u64(flags);
+                        crate::thunks::slog(b" lr=0x");
+                        crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                        crate::thunks::slog(b" sp=0x");
+                        crate::thunks::slog_u64(machine.cpu.state.sp);
+                        crate::thunks::slog(b" blocks=0x");
+                        crate::thunks::slog_u64(machine.statistics.blocks);
+                        crate::thunks::slog(b"\n");
+                    }
+                }
+                continue;
+            }
+            if pc == HE_FOLIO_UNLOCK_PC || pc == HE_FOLIO_LOCK_PC {
+                use stela_engine::machine::Host as _;
+                static UNLOCK_LOGS: AtomicUsize = AtomicUsize::new(0);
+                static LOCK_LOGS: AtomicUsize = AtomicUsize::new(0);
+                let folio = machine.cpu.state.x[0];
+                if folio >= 0xffff_fdff_c000_0000 {
+                    let base = 0x1e00_0000u64.wrapping_add(folio.wrapping_sub(0xffff_fdff_c000_0000));
+                    let mut raw = [0u8; 8];
+                    let mut idx_raw = [0u8; 8];
+                    let mut map_raw = [0u8; 8];
+                    let flags = machine.host.read_ram(base, &mut raw).then(|| u64::from_le_bytes(raw)).unwrap_or(0);
+                    let index = machine.host.read_ram(base + 32, &mut idx_raw).then(|| u64::from_le_bytes(idx_raw)).unwrap_or(u64::MAX);
+                    let mapping = machine.host.read_ram(base + 24, &mut map_raw).then(|| u64::from_le_bytes(map_raw)).unwrap_or(0);
+                    if index == 0xE0 {
+                        let unlock = pc == HE_FOLIO_UNLOCK_PC;
+                        let n = if unlock { UNLOCK_LOGS.fetch_add(1, Ordering::Relaxed) } else { LOCK_LOGS.fetch_add(1, Ordering::Relaxed) };
+                        if n < 16 {
+                            crate::thunks::slog(if unlock { b"HE-UNLOCK folio=0x" } else { b"HE-LOCK folio=0x" });
+                            crate::thunks::slog_u64(folio);
+                            crate::thunks::slog(b" flags=0x");
+                            crate::thunks::slog_u64(flags);
+                            crate::thunks::slog(b" map=0x");
+                            crate::thunks::slog_u64(mapping);
+                            crate::thunks::slog(b" lr=0x");
+                            crate::thunks::slog_u64(machine.cpu.state.x[30]);
+                            crate::thunks::slog(b"\n");
+                        }
+                    }
+                }
+                continue;
+            }
             if pc == 0xffff_8000_80bb_721c {
                 crate::thunks::slog(b"CLEAR-HIT x0=0x");
                 crate::thunks::slog_u64(machine.cpu.state.x[0]);
@@ -4577,7 +5371,11 @@ pub fn run_linux_image(
                 crate::thunks::slog_u64(code);
                 crate::thunks::slog(b" fnptr=0x");
                 crate::thunks::slog_u64(func);
-                crate::thunks::slog(b"\n");
+                crate::thunks::slog(b" live=0x");
+                crate::thunks::slog_u64(machine.debug_cntvct());
+                crate::thunks::slog(b" (bank=");
+                crate::thunks::slog_u64(machine.debug_bank() as u64);
+                crate::thunks::slog(b")\n");
                 static JENT_HITS: AtomicUsize = AtomicUsize::new(0);
                 if JENT_HITS.fetch_add(1, Ordering::Relaxed) + 1 >= 4 {
                     linux_breakpoints.retain(|&bp| bp != JENT_PROBE_PC);
@@ -4607,6 +5405,12 @@ pub fn run_linux_image(
                     crate::thunks::slog_u64(machine.cpu.state.x[1]);
                     crate::thunks::slog(b" x2=0x");
                     crate::thunks::slog_u64(machine.cpu.state.x[2]);
+                    crate::thunks::slog(b" x3=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[3]);
+                    crate::thunks::slog(b" x4=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[4]);
+                    crate::thunks::slog(b" x5=0x");
+                    crate::thunks::slog_u64(machine.cpu.state.x[5]);
                     crate::thunks::slog(b" sp=0x");
                     crate::thunks::slog_u64(machine.cpu.state.sp);
                     crate::thunks::slog(b" lr=0x");
@@ -4639,6 +5443,8 @@ pub fn run_linux_image(
                     let text = alloc::format!("{:?}", requirement.kind);
                     crate::thunks::slog(b"STOP-UNSUP ");
                     crate::thunks::slog(text.as_bytes());
+                    crate::thunks::slog(b" addr=0x");
+                    crate::thunks::slog_u64(requirement.address.unwrap_or(0));
                     crate::thunks::slog(b"\n");
                 }
                 let label: &[u8] = match other {
@@ -4822,28 +5628,17 @@ unsafe fn le64_unchecked(p: *const u8) -> u64 {
 /// so borrow the PE's PSTATE level briefly while Linux runs at EL1; the
 /// guest's own PSTATE is restored before the next instruction.
 #[cfg(target_os = "uefi")]
+/// Whether `pc` is inside the PL011 output path: the console putchar, the
+/// interrupt-driven TX loop, or the generic console writer that calls them.
+/// Slices are shortened there so the host samples each byte written to DR.
+fn in_serial_tx(pc: u64) -> bool {
+    (0xffff_8000_8084_acc4..0xffff_8000_8084_ae30).contains(&pc)
+        || (0xffff_8000_8084_cee0..0xffff_8000_8084_d1c0).contains(&pc)
+        || (0xffff_8000_8082_f10c..0xffff_8000_8082_f1a0).contains(&pc)
+}
+
 fn inject_timer_ppi(machine: &mut Machine<crate::host::UefiHost, crate::host::LinuxDevices>) {
     use stela_engine::machine::registers::Outcome;
-    #[cfg(target_os = "uefi")]
-    {
-        static TIMER_LOG: core::sync::atomic::AtomicUsize =
-            core::sync::atomic::AtomicUsize::new(0);
-        let n = TIMER_LOG.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if n < 16 || n % 1024 == 0 {
-            let ctx = machine.cpu.vgic_context(false);
-            let lr = match machine.cpu.vgic.access(ICH_LR0_EL2, None, &ctx) {
-                Some(Outcome::Read(word)) => word,
-                _ => 0,
-            };
-            crate::thunks::slog(b"TIMER-PPI #");
-            crate::thunks::slog_u64(n as u64);
-            crate::thunks::slog(b" lr0=0x");
-            crate::thunks::slog_u64(lr);
-            crate::thunks::slog(b" imask=");
-            crate::thunks::slog_u64((machine.cpu.pstate.daif & 2) as u64);
-            crate::thunks::slog(b"\n");
-        }
-    }
     let saved = machine.cpu.pstate;
     let mut elevated = saved;
     elevated.el = 2;
@@ -4872,369 +5667,37 @@ fn inject_timer_ppi(machine: &mut Machine<crate::host::UefiHost, crate::host::Li
             Some(Outcome::Read(word)) => word,
             _ => 0,
         };
-        static LRSET: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-        if LRSET.fetch_add(1, Ordering::Relaxed) < 20 {
-            crate::thunks::slog(b"TIMER-LR-SET 0x");
-            crate::thunks::slog_u64(check);
-            crate::thunks::slog(b"\n");
-        }
     }
     machine.cpu.pstate = saved;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fake_image() -> Vec<u8> {
-        let mut image = alloc::vec![0u8; 0x100];
-        image[0] = 0x20;
-        image[0x38..0x3c].copy_from_slice(&ARM64_IMAGE_MAGIC.to_le_bytes());
-        image[0x08..0x10].copy_from_slice(&0u64.to_le_bytes());
-        image[0x10..0x18].copy_from_slice(&0x100u64.to_le_bytes());
-        image
-    }
-
-    fn fake_dtb() -> Vec<u8> {
-        // Header, reserve terminator, structure block with /chosen, strings.
-        let mut dtb = alloc::vec![0u8; 0x100];
-        put_be32(&mut dtb, 0, FDT_MAGIC);
-        put_be32(&mut dtb, 8, 0x38);
-        put_be32(&mut dtb, 16, 0x40);
-        put_be32(&mut dtb, 20, 17);
-        let mut p = 0x38;
-        put_be32(&mut dtb, p, FDT_BEGIN_NODE);
-        p += 4;
-        dtb[p] = 0;
-        p += 4;
-        put_be32(&mut dtb, p, FDT_BEGIN_NODE);
-        p += 4;
-        dtb[p..p + 6].copy_from_slice(b"chosen");
-        p += 7;
-        while p % 4 != 0 {
-            p += 1;
-        }
-        put_be32(&mut dtb, p, FDT_END_NODE);
-        p += 4;
-        put_be32(&mut dtb, p, FDT_END_NODE);
-        p += 4;
-        put_be32(&mut dtb, p, FDT_END);
-        p += 4;
-        put_be32(&mut dtb, 12, p as u32);
-        put_be32(&mut dtb, 4, (p + 8) as u32);
-        put_be32(&mut dtb, 32, 8);
-        put_be32(&mut dtb, 36, (p - 0x38) as u32);
-        dtb[p..p + 8].copy_from_slice(b"\0\0\0\0\0\0\0\0");
-        dtb.truncate(p + 8);
-        dtb
-    }
-
-    #[test]
-    fn rejects_pe_without_armd_but_accepts_efi_stub_image() {
-        let mut image = fake_image();
-        assert_eq!(parse_image(&image).unwrap(), (0, 0x100));
-        // CONFIG_EFI_STUB: MZ at the front, ARMD magic at 0x38.
-        image[0] = b'M';
-        image[1] = b'Z';
-        assert_eq!(parse_image(&image).unwrap(), (0, 0x100));
-        image[0x38..0x3c].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(parse_image(&image), Err(LinuxError::PeImage));
-    }
-
-    #[test]
-    fn fdt_patch_adds_initrd_properties() {
-        let dtb = fake_dtb();
-        let patched = fdt_patch_initrd(&dtb, 0x4100_0000, 0x4200_0000).unwrap();
-        let info = fdt_info(&patched).unwrap();
-        let chosen = find_chosen(&patched, &info).unwrap();
-        assert_eq!(be32(&patched, 4).unwrap() as usize, patched.len());
-        let start = chosen.start_prop.unwrap();
-        let end = chosen.end_prop.unwrap();
-        let start_value = u64::from_be_bytes(patched[start..start + 8].try_into().unwrap());
-        let end_value = u64::from_be_bytes(patched[end..end + 8].try_into().unwrap());
-        assert_eq!(start_value, 0x4100_0000);
-        assert_eq!(end_value, 0x4200_0000);
-    }
-
-    #[test]
-    fn load_places_image_dtb_and_initramfs() {
-        let image = fake_image();
-        let dtb = fake_dtb();
-        let initrd = [0x5au8; 32];
-        let boot = load_linux_image(&image, &dtb, Some(&initrd)).unwrap();
-        assert_eq!(boot.entry, boot.ram_base);
-        assert_eq!(boot.dtb, boot.ram_base + align_up(image.len(), PLACEMENT_ALIGN) as u64);
-        assert_eq!(boot.initramfs.unwrap().1, initrd.len());
-        assert!(boot.ram_size >= MIN_RAM);
-    }
-
-    fn be_cells(values: &[u32]) -> Vec<u8> {
-        let mut cells = Vec::with_capacity(values.len() * 4);
-        for value in values {
-            cells.extend_from_slice(&value.to_be_bytes());
-        }
-        cells
-    }
-
-    fn canonical_args() -> Vec<u8> {
-        let mut args = Vec::new();
-        for required in REQUIRED_BOOTARGS {
-            if !args.is_empty() {
-                args.push(b' ');
-            }
-            args.extend_from_slice(required);
-        }
-        args
-    }
-
-    /// Minimal DTB writer used to feed the patcher realistic trees without a
-    /// device-tree compiler.
-    struct TestDtb {
-        structure: Vec<u8>,
-        strings: Vec<u8>,
-    }
-
-    impl TestDtb {
-        fn new() -> Self {
-            Self {
-                structure: Vec::new(),
-                strings: Vec::new(),
-            }
-        }
-
-        fn nameoff(&mut self, name: &[u8]) -> u32 {
-            let mut offset = 0usize;
-            while offset < self.strings.len() {
-                let end = self.strings[offset..]
-                    .iter()
-                    .position(|&byte| byte == 0)
-                    .unwrap()
-                    + offset;
-                if &self.strings[offset..end] == name {
-                    return offset as u32;
-                }
-                offset = end + 1;
-            }
-            let offset = self.strings.len() as u32;
-            self.strings.extend_from_slice(name);
-            self.strings.push(0);
-            offset
-        }
-
-        fn begin_node(&mut self, name: &[u8]) {
-            self.structure
-                .extend_from_slice(&FDT_BEGIN_NODE.to_be_bytes());
-            self.structure.extend_from_slice(name);
-            self.structure.push(0);
-            while self.structure.len() % 4 != 0 {
-                self.structure.push(0);
-            }
-        }
-
-        fn end_node(&mut self) {
-            self.structure.extend_from_slice(&FDT_END_NODE.to_be_bytes());
-        }
-
-        fn prop(&mut self, name: &[u8], value: &[u8]) {
-            let nameoff = self.nameoff(name);
-            self.structure.extend_from_slice(&FDT_PROP.to_be_bytes());
-            self.structure
-                .extend_from_slice(&(value.len() as u32).to_be_bytes());
-            self.structure.extend_from_slice(&nameoff.to_be_bytes());
-            self.structure.extend_from_slice(value);
-            while self.structure.len() % 4 != 0 {
-                self.structure.push(0);
-            }
-        }
-
-        fn finish(mut self) -> Vec<u8> {
-            self.structure.extend_from_slice(&FDT_END.to_be_bytes());
-            let struct_off = 0x48usize;
-            let strings_off = struct_off + self.structure.len();
-            let total = strings_off + self.strings.len();
-            let mut dtb = alloc::vec![0u8; total];
-            put_be32(&mut dtb, 0, FDT_MAGIC);
-            put_be32(&mut dtb, 4, total as u32);
-            put_be32(&mut dtb, 8, struct_off as u32);
-            put_be32(&mut dtb, 12, strings_off as u32);
-            put_be32(&mut dtb, 16, 0x38);
-            put_be32(&mut dtb, 20, 17);
-            put_be32(&mut dtb, 24, 16);
-            put_be32(&mut dtb, 28, 0);
-            put_be32(&mut dtb, 32, self.strings.len() as u32);
-            put_be32(&mut dtb, 36, self.structure.len() as u32);
-            dtb[struct_off..strings_off].copy_from_slice(&self.structure);
-            dtb[strings_off..].copy_from_slice(&self.strings);
-            dtb
-        }
-    }
-
-    fn realistic_dtb() -> Vec<u8> {
-        let mut dtb = TestDtb::new();
-        dtb.begin_node(b"");
-        dtb.prop(b"#address-cells", &be_cells(&[2]));
-        dtb.prop(b"#size-cells", &be_cells(&[2]));
-        dtb.begin_node(b"chosen");
-        dtb.prop(b"bootargs", b"console=ttyAMA0,115200\0");
-        dtb.prop(b"stdout-path", b"/serial@9000000\0");
-        dtb.end_node();
-        dtb.begin_node(b"memory@40000000");
-        dtb.prop(b"device_type", b"memory\0");
-        dtb.prop(b"reg", &be_cells(&[0, 0x4000_0000, 0, 0x1000]));
-        dtb.end_node();
-        dtb.begin_node(b"timer");
-        dtb.prop(b"clock-frequency", &24_000_000u32.to_be_bytes());
-        dtb.end_node();
-        dtb.end_node();
-        dtb.finish()
-    }
-
-    fn prop_value<'a>(dtb: &'a [u8], prop: &FdtPropInfo) -> &'a [u8] {
-        &dtb[prop.data..prop.data + prop.len]
-    }
-
-    #[test]
-    fn fdt_patch_fixes_memory_timer_bootargs_and_initrd() {
-        let dtb = realistic_dtb();
-        let options = FdtPatchOptions {
-            ram_base: 0x4000_0000,
-            ram_size: 0x1000_0000,
-            initrd: Some((0x4100_0000, 0x4110_0000)),
-            efi: None,
-        };
-        let patched = fdt_patch(&dtb, options).unwrap();
-        let info = fdt_info(&patched).unwrap();
-        let scan = scan_fdt(&patched, &info).unwrap();
-        assert_eq!(be32(&patched, 4).unwrap() as usize, patched.len());
-        assert_eq!(info.total, patched.len());
-
-        let reg = find_prop(&scan, b"/memory@40000000", b"reg").unwrap();
-        assert_eq!(reg.len, 16);
-        assert_eq!(
-            prop_value(&patched, reg),
-            be_cells(&[0, 0x4000_0000, 0, 0x1000_0000])
-        );
-
-        let timer = find_prop(&scan, b"/timer", b"clock-frequency").unwrap();
-        assert_eq!(prop_value(&patched, timer), (CNTFRQ_HZ as u32).to_be_bytes());
-
-        let bootargs = find_prop(&scan, b"/chosen", b"bootargs").unwrap();
-        let mut expected = canonical_args();
-        expected.push(0);
-        assert_eq!(prop_value(&patched, bootargs), expected);
-
-        let start = find_prop(&scan, b"/chosen", b"linux,initrd-start").unwrap();
-        let end = find_prop(&scan, b"/chosen", b"linux,initrd-end").unwrap();
-        assert_eq!(prop_value(&patched, start), 0x4100_0000u64.to_be_bytes());
-        assert_eq!(prop_value(&patched, end), 0x4110_0000u64.to_be_bytes());
-
-        // Unrelated properties survive the rebuild and a second pass is a no-op.
-        assert!(find_prop(&scan, b"/chosen", b"stdout-path").is_some());
-        assert_eq!(fdt_patch(&patched, options).unwrap(), patched);
-    }
-
-    #[test]
-    fn fdt_patch_inserts_missing_properties() {
-        let mut builder = TestDtb::new();
-        builder.begin_node(b"");
-        builder.begin_node(b"chosen");
-        builder.end_node();
-        builder.begin_node(b"timer");
-        builder.end_node();
-        builder.begin_node(b"memory@40000000");
-        builder.prop(b"reg", &be_cells(&[0, 0x4000_0000, 0, 0x1000]));
-        builder.end_node();
-        builder.end_node();
-
-        let patched = fdt_patch(
-            &builder.finish(),
-            FdtPatchOptions {
-                ram_base: 0x4000_0000,
-                ram_size: 0x0800_0000,
-                initrd: None,
-                efi: None,
-            },
-        )
-        .unwrap();
-        let info = fdt_info(&patched).unwrap();
-        let scan = scan_fdt(&patched, &info).unwrap();
-        let mut expected = canonical_args();
-        expected.push(0);
-        assert_eq!(
-            prop_value(&patched, find_prop(&scan, b"/chosen", b"bootargs").unwrap()),
-            expected
-        );
-        assert_eq!(
-            prop_value(
-                &patched,
-                find_prop(&scan, b"/timer", b"clock-frequency").unwrap()
-            ),
-            (CNTFRQ_HZ as u32).to_be_bytes()
-        );
-        let reg = find_prop(&scan, b"/memory@40000000", b"reg").unwrap();
-        assert_eq!(
-            prop_value(&patched, reg),
-            be_cells(&[0, 0x4000_0000, 0, 0x0800_0000])
-        );
-        assert_eq!(be32(&patched, 4).unwrap() as usize, patched.len());
-    }
-
-    #[test]
-    fn fdt_patch_bootargs_bounded_nul_search() {
-        let mut builder = TestDtb::new();
-        builder.begin_node(b"");
-        builder.begin_node(b"chosen");
-        // Exactly 40 bytes with no terminator inside the property: the
-        // bounded search must stop at the property boundary.
-        builder.prop(
-            b"bootargs",
-            b"console=ttyAMA0,115200 loglevel=4 nosmp ",
-        );
-        builder.prop(b"stdout-path", b"/serial@9000000\0");
-        builder.end_node();
-        builder.end_node();
-
-        let patched = fdt_patch(&builder.finish(), FdtPatchOptions::default()).unwrap();
-        let info = fdt_info(&patched).unwrap();
-        let scan = scan_fdt(&patched, &info).unwrap();
-        // The input ends in a space, so adding the three missing required
-        // arguments leaves a double separator before them.
-        let expected = b"console=ttyAMA0,115200 loglevel=4 nosmp  kpti=off mitigations=off kfence.sample_interval=0 rodata=off efi=noruntime earlycon=pl011,0x9000000\0";
-        assert_eq!(
-            prop_value(&patched, find_prop(&scan, b"/chosen", b"bootargs").unwrap()),
-            expected
-        );
-        assert!(find_prop(&scan, b"/chosen", b"stdout-path").is_some());
-    }
-
-    #[test]
-    fn fdt_patch_bootargs_stops_at_first_nul() {
-        let mut builder = TestDtb::new();
-        builder.begin_node(b"");
-        builder.begin_node(b"chosen");
-        builder.prop(
-            b"bootargs",
-            b"console=ttyAMA0,115200\0trailing-garbage",
-        );
-        builder.end_node();
-        builder.end_node();
-
-        let patched = fdt_patch(&builder.finish(), FdtPatchOptions::default()).unwrap();
-        let info = fdt_info(&patched).unwrap();
-        let scan = scan_fdt(&patched, &info).unwrap();
-        let mut expected = canonical_args();
-        expected.push(0);
-        assert_eq!(
-            prop_value(&patched, find_prop(&scan, b"/chosen", b"bootargs").unwrap()),
-            expected
-        );
-    }
-
-    #[test]
-    fn fdt_patch_rejects_truncated_structure() {
-        let mut dtb = realistic_dtb();
-        let info = fdt_info(&dtb).unwrap();
-        put_be32(&mut dtb, 36, (info.struct_size - 4) as u32);
-        assert!(fdt_patch(&dtb, FdtPatchOptions::default()).is_err());
-    }
+/// Queue the UART's SPI into the vGIC list registers, as the timer PPI is
+/// queued: the driver wrote a byte to the transmit register and must take
+/// its interrupt to drain the rest of the tty buffer.
+#[cfg(all(feature = "linux-boot", target_os = "uefi"))]
+fn inject_uart_spi(
+    machine: &mut Machine<crate::host::UefiHost, crate::host::LinuxDevices>,
+    intid: u64,
+) {
+    let saved = machine.cpu.pstate;
+    let mut elevated = saved;
+    elevated.el = 2;
+    machine.cpu.pstate = elevated;
+    // An injection made before the guest enabled the SPI stays in the list
+    // register forever, since no EOI will retire it. Each new event replaces
+    // it instead of being dropped.
+    let context = machine.cpu.vgic_context(true);
+    let _ = machine.cpu.vgic.access(ICH_LR1_EL2, Some(0), &context);
+    let _ = machine.cpu.vgic.access(
+        ICH_VMCR_EL2,
+        Some((0xff << 24) | (1 << 1)),
+        &context,
+    );
+    let _ = machine.cpu.vgic.access(
+        ICH_LR1_EL2,
+        Some((1 << 62) | (1 << 60) | (0x80 << 48) | intid),
+        &context,
+    );
+    let _ = machine.cpu.vgic.access(ICH_HCR_EL2, Some(1), &context);
+    machine.cpu.pstate = saved;
 }

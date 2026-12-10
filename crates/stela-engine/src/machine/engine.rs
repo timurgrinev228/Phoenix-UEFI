@@ -218,6 +218,11 @@ const JUMP_CACHE: usize = 4096;
 /// anyway). Each run that reaches it costs an exit to the engine, which
 /// at 256 caused frequent exits in measured workloads.
 const CHAIN_LIMIT: u64 = 4096;
+/// Runtime override of [`CHAIN_LIMIT`]: a host that must observe each native
+/// block (the UEFI Linux boot sampling an emulated UART) stores a small value
+/// here while it does. Zero keeps the compiled limit.
+pub static CHAIN_LIMIT_OVERRIDE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 /// The fewest blocks a machine releases for low memory: fewer hold too
 /// little metadata to relieve it, and releasing them only compiles them
 /// again (`Machine::memory_release_blocks`).

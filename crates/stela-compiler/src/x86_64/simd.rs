@@ -215,6 +215,60 @@ fn read_vector(code: &mut Code, vector: u8, xmm: u8) {
     Host::LoadUnaligned.emit(code, xmm, vector_memory(vector), crate::TargetCpu::Baseline);
 }
 
+/// A physical pair access in the translated variant: each element's address
+/// gets its own translated check. A pair whose two elements straddle a page
+/// the guest has not mapped yet must fault on the second element, exactly as
+/// the guest's two element accesses would. One check for both elements asks
+/// the host helper to translate a 2-element access spanning an unmapped page,
+/// which the helper refuses; the access then faults at an address the guest
+/// does map, and the engine stops instead of delivering the guest's abort.
+#[allow(clippy::too_many_arguments)]
+fn translated_pair(
+    code: &mut Code,
+    checks: MemoryChecks,
+    load: bool,
+    bytes: u8,
+    vectors: [u8; 2],
+    base: crate::aarch64::Register,
+    displacement: i32,
+    mode: crate::aarch64::AddressMode,
+) {
+    use crate::x86_64::asm::Size;
+    let access = super::Access::of(!load, u16::from(bytes));
+    // First element: guest address in R10, pending writeback in RDX.
+    super::load(code, base);
+    super::address_add(code, displacement, mode);
+    code.asm().mov(Size::Qword, Gpr::R10, Gpr::Rax);
+    super::address_checks(code, checks, bytes, access);
+    code.asm().mov(Size::Qword, Gpr::R11, Gpr::Rax);
+    // Second element: its own address, translated (or faulted) on its own.
+    code.asm()
+        .lea(Size::Qword, Gpr::Rax, Mem::base(Gpr::R10, i32::from(bytes)));
+    super::address_checks(code, checks, bytes, access);
+    code.asm().mov(Size::Qword, Gpr::R10, Gpr::Rax);
+    // Both helper calls are behind us: read or write each element at its own
+    // host address, and only then write the base back.
+    if load {
+        code.asm().mov(Size::Qword, Gpr::Rax, Gpr::R11);
+        memory::wide_transfer(code, true, bytes, 0, 0);
+        code.asm().mov(Size::Qword, Gpr::Rax, Gpr::R10);
+        memory::wide_transfer(code, true, bytes, 1, 0);
+        // Neither guest destination changes if either load faults.
+        commit(code, vectors[0], 0);
+        commit(code, vectors[1], 1);
+    } else {
+        read_vector(code, vectors[0], 0);
+        read_vector(code, vectors[1], 1);
+        code.asm().mov(Size::Qword, Gpr::Rax, Gpr::R11);
+        memory::wide_transfer(code, false, bytes, 0, 0);
+        code.asm().mov(Size::Qword, Gpr::Rax, Gpr::R10);
+        memory::wide_transfer(code, false, bytes, 1, 0);
+    }
+    // The first element stays written if the second faults. Base writeback
+    // requires both to complete.
+    memory_writeback(code, base, mode);
+}
+
 /// A register that holds guest vector `vector` for reading only: its
 /// home, which it gets here where the block keeps vectors in registers
 /// ([`super::vector_cache`]), else `scratch` loaded from the state. The
@@ -1062,6 +1116,10 @@ pub(super) fn emit_after(
             displacement,
             mode,
         } => {
+            if checks.translated {
+                translated_pair(code, checks, load, bytes, vectors, base, displacement, mode);
+                return;
+            }
             let access = super::Access::of(!load, 2 * u16::from(bytes));
             memory_address(
                 code,

@@ -12,6 +12,9 @@ default = ["linux-boot"]
 hw-real = []
 linux-boot = []
 diag = []
+# Verbose host-side tracing over COM1. Off by default: the port carries the
+# guest console byte stream.
+trace = []
 # Original vmlinuz-virt EFI-stub execution; disabled by default. The default
 # path is the proven raw Image handoff of the same original kernel.
 efi-stub-boot = []

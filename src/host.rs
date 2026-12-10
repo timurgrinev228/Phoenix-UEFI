@@ -280,12 +280,6 @@ impl Devices for LinuxDevices {
                 if FORWARDED.fetch_add(1, Ordering::Relaxed) < 4096 {
                     con().puts(&[(value & 0xff) as u8]);
                 }
-                static MIRRORED: AtomicUsize = AtomicUsize::new(0);
-                if MIRRORED.fetch_add(1, Ordering::Relaxed) < 65536 {
-                    crate::thunks::slog(b"UART ");
-                    crate::thunks::slog_u64(value & 0xff);
-                    crate::thunks::slog(b"\n");
-                }
             }
             return Ok(());
         }
@@ -330,6 +324,22 @@ const HIGH_VA: u64 = 0xffff_8000_0000_0000;
 /// the guest image/vmalloc range that starts at `HIGH_VA + 2 GiB`.
 #[cfg(feature = "linux-boot")]
 const LINEAR_ALIAS_BASE: u64 = 0xffff_8000_0000_0000;
+
+/// A two-page window whose PTEs the user translation helper repoints at the
+/// two guest pages of an access that crosses a page boundary but whose
+/// leaves are not physically adjacent. A single host access then reaches
+/// both guest pages.
+#[cfg(feature = "linux-boot")]
+const CROSS_BASE: u64 = 0xffff_8000_c000_0000;
+#[cfg(feature = "linux-boot")]
+static CROSS_PT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "linux-boot")]
+unsafe fn invalidate_host_page(va: u64) {
+    unsafe {
+        core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+    }
+}
 /// Guest VAs below this are the statically mapped image.
 #[cfg(feature = "linux-boot")]
 const IMAGE_VA_END: u64 = 0xffff_8000_8212_0000;
@@ -610,6 +620,18 @@ fn guest_va_phys(ttbr1: u64, va: u64) -> Option<u64> {
     (pte & 1 != 0).then_some(pte & 0x0000_ffff_ffff_f000)
 }
 
+/// Read a guest kernel VA through the guest's TTBR1 tables, for diagnostics
+/// that run on the host side.
+#[cfg(feature = "linux-boot")]
+pub fn read_guest_va(va: u64) -> Option<u64> {
+    let ttbr1 = GUEST_TTBR1.load(Ordering::Relaxed);
+    let physical = guest_va_phys(ttbr1, va)?;
+    if physical >= 0x1_0000_0000 {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(physical as *const u64) })
+}
+
 /// Host PTE slot backing `va` in the demand-mapped vmalloc window.
 #[cfg(feature = "linux-boot")]
 fn host_pte_slot(va: u64) -> Option<*mut u64> {
@@ -672,7 +694,7 @@ pub fn resolve_vmalloc_page(va: u64) -> bool {
 
 /// Host bounce frame backing a device MMIO physical address, if any.
 #[cfg(feature = "linux-boot")]
-fn device_bounce_phys(physical: u64) -> Option<u64> {
+pub(crate) fn device_bounce_phys(physical: u64) -> Option<u64> {
     let base = BOUNCE_PTR.load(Ordering::Relaxed) as u64;
     if base == 0 {
         return None;
@@ -739,9 +761,13 @@ const BM_PMD_VA: u64 = 0xffff_8000_817f_e000;
 const BM_PTE_VA: u64 = 0xffff_8000_817f_f000;
 #[cfg(feature = "linux-boot")]
 const UART_BLOCK_OFFSET: usize = 96 * 4096;
+/// Offset inside the bounce UART page the kernel's receive load is patched
+/// to read. TX keeps using the real DR at 0x00, so an echoed byte can never
+/// overwrite a staged receive byte.
+const UART_RX_OFFSET: usize = 0xf00;
 const GICR_BLOCK_OFFSET: usize = 64 * 4096;
 const BOUNCE_PAGES: usize = 97;
-const TABLE_PAGES: usize = 16;
+const TABLE_PAGES: usize = 24;
 #[cfg(feature = "linux-boot")]
 static HOST_BOOT_SERVICES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "linux-boot")]
@@ -752,20 +778,25 @@ static LINUX_MMU_READY: AtomicUsize = AtomicUsize::new(0);
 static LINUX_RAM_BASE: AtomicUsize = AtomicUsize::new(0);
 static LINUX_RAM_SIZE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "linux-boot")]
-/// Host 4 KiB tables and guest `bm_pte` tables for the three 2 MiB blocks
-/// that hold the arm64 fixmap (`pd_fix` indices 506..508).
+/// Host 4 KiB tables and guest `bm_pte` tables for the six 2 MiB blocks
+/// that hold the arm64 fixmap (`pd_fix` indices 506..511).
 #[cfg(feature = "linux-boot")]
 const FIX_PD_FIRST: usize = 506;
 #[cfg(feature = "linux-boot")]
-static HOST_FIXMAP_PTS: [AtomicUsize; 3] = [
+const FIX_SLOTS: usize = 6;
+#[cfg(feature = "linux-boot")]
+static HOST_FIXMAP_PTS: [AtomicUsize; FIX_SLOTS] = [
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
     AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
 ];
 #[cfg(feature = "linux-boot")]
-static GUEST_FIXMAP_PTES: [AtomicUsize; 3] = [
+static GUEST_FIXMAP_PTES: [AtomicUsize; FIX_SLOTS] = [
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
     AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
 ];
 #[cfg(feature = "linux-boot")]
-static HOST_FIXMAP_BACKING: [AtomicUsize; 3] = [
+static HOST_FIXMAP_BACKING: [AtomicUsize; FIX_SLOTS] = [
+    AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
     AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
 ];
 
@@ -796,16 +827,321 @@ const ARM_PHYS_MASK_2M: u64 = 0x0000_ffff_ffe0_0000;
 const SHADOW_PENDING_LEN: usize = 64;
 #[cfg(feature = "linux-boot")]
 const SHADOW_PT_SLOTS: usize = 3;
+/// Last user syscalls seen by the exception reporter.
+#[cfg(feature = "linux-boot")]
+static SVC_RING: [AtomicU64; 48] = [const { AtomicU64::new(0) }; 48];
+
+/// write(2)-family syscalls seen; the run loop watches it to shorten its
+/// slices while the kernel drains the tty onto the emulated PL011.
+#[cfg(feature = "linux-boot")]
+pub static CONSOLE_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// Print the last eight syscalls (pc, nr, x0..x3) to the serial log.
+#[cfg(feature = "linux-boot")]
+pub fn dump_svc_ring() {
+    crate::thunks::slog(b"SVC-RING\n");
+    for slot in 0..8usize {
+        crate::thunks::slog(b" SVC pc=0x");
+        crate::thunks::slog_u64(SVC_RING[slot * 6].load(Ordering::Relaxed));
+        crate::thunks::slog(b" nr=");
+        crate::thunks::slog_u64(SVC_RING[slot * 6 + 1].load(Ordering::Relaxed));
+        for i in 2..6usize {
+            crate::thunks::slog(b" a");
+            crate::thunks::slog_u64((i - 2) as u64);
+            crate::thunks::slog(b"=0x");
+            crate::thunks::slog_u64(SVC_RING[slot * 6 + i].load(Ordering::Relaxed));
+        }
+        crate::thunks::slog(b"\n");
+    }
+}
+
+/// Forward bytes the guest's ttyAMA0 console driver wrote into the UART/// bounce page. After `ExitBootServices` firmware ConOut is gone, so guest
+/// console text reaches the serial log through the same `slog` path as host
+/// diagnostics. The driver polls TXFF, which stays clear, and writes DR; a
+/// sentinel after each forwarded byte makes repeated characters visible.
+#[cfg(feature = "linux-boot")]
+pub fn poll_console() {
+    let base = BOUNCE_PTR.load(Ordering::Relaxed) as u64;
+    if base == 0 {
+        return;
+    }
+    let uart = base.wrapping_add(UART_BLOCK_OFFSET as u64);
+    // The driver clears the interrupt by writing ICR. Mirror that into the
+    // status registers and, for RXINTR, back into FR's RXFE bit so the next
+    // `pl011_rx_chars` loop stops when the FIFO is drained.
+    unsafe {
+        let icr = core::ptr::read_unaligned((uart + 0x44) as *const u32);
+        if icr != 0 {
+            let ris = core::ptr::read_unaligned((uart + 0x3c) as *const u32);
+            let mis = core::ptr::read_unaligned((uart + 0x40) as *const u32);
+            core::ptr::write_unaligned((uart + 0x3c) as *mut u32, (ris & !icr).to_le());
+            core::ptr::write_unaligned((uart + 0x40) as *mut u32, (mis & !icr).to_le());
+            core::ptr::write_unaligned((uart + 0x44) as *mut u32, 0u32.to_le());
+            if icr & 0x10 != 0 {
+                let fr = core::ptr::read_unaligned((uart + 0x18) as *const u32);
+                core::ptr::write_unaligned((uart + 0x18) as *mut u32, (fr | 0x10).to_le());
+            }
+        }
+    }
+    let dr = uart as *mut u8;
+    // SAFETY: the bounce block is host-owned RAM.
+    let byte = unsafe { core::ptr::read_volatile(dr) };
+    if byte == 0 || byte == 0xff {
+        return;
+    }
+    unsafe { core::ptr::write_volatile(dr, 0xff) };
+    // The driver wrote one byte into the transmit holding register. Mark
+    // TXINTR in the raw and masked status registers of the bounce PL011 so
+    // its interrupt handler drains the rest of the tty buffer, and ask the
+    // run loop to inject the UART's SPI into the virtual GIC.
+    unsafe {
+        let ris = core::ptr::read_unaligned((uart + 0x3c) as *const u32);
+        let mis = core::ptr::read_unaligned((uart + 0x40) as *const u32);
+        core::ptr::write_unaligned((uart + 0x3c) as *mut u32, (ris | 0x20).to_le());
+        core::ptr::write_unaligned((uart + 0x40) as *mut u32, (mis | 0x20).to_le());
+    }
+    UART_PENDING.store(1, Ordering::Relaxed);
+    note_console_tx(byte);
+    crate::thunks::console_putc(byte);
+}
+
+/// Track the console byte stream and answer the line editor's `ESC[6n`
+/// cursor-position query, which it sends at every prompt and waits on
+/// before reading a line. Called for every byte the guest transmits,
+/// whether sampled from DR or forwarded at its store.
+#[cfg(feature = "linux-boot")]
+pub fn note_console_tx(byte: u8) {
+    static WINDOW: AtomicUsize = AtomicUsize::new(0);
+    let window = ((WINDOW.load(Ordering::Relaxed) << 8) | byte as usize) & 0xffff_ffff;
+    WINDOW.store(window, Ordering::Relaxed);
+    if window == 0x1b5b_366e {
+        SHELL_READY.store(1, Ordering::Relaxed);
+        push_terminal_response();
+    }
+}
+
+/// Reply bytes for the line editor's `ESC[6n` cursor-position query.
+#[cfg(feature = "linux-boot")]
+static TERM_REPLY: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "linux-boot")]
+static TERM_REPLY_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Queue `ESC[1;1R` for the guest's receive FIFO.
+#[cfg(feature = "linux-boot")]
+fn push_terminal_response() {
+    if TERM_REPLY_LEN.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let mut packed = 0u64;
+    for (i, b) in b"\x1b[1;1R".iter().enumerate() {
+        packed |= (*b as u64) << (i * 8);
+    }
+    TERM_REPLY.store(packed, Ordering::Relaxed);
+    TERM_REPLY_LEN.store(6, Ordering::Relaxed);
+}
+
+/// A terminal reply is being drained by the receive ISR. The poll must not
+/// stage a user byte into the single mailbox slot while that sequence is in
+/// flight, or the reply would be delivered with gaps and the line editor's
+/// 50 ms `ESC [ row ; col R` parser would time out.
+#[cfg(feature = "linux-boot")]
+static TERM_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Next queued terminal reply byte, if any. Only used to stage the first
+/// byte of a reply; the rest are fed directly at the receive breakpoint.
+#[cfg(feature = "linux-boot")]
+pub fn take_terminal_response() -> Option<u8> {
+    if RX_PENDING.load(Ordering::Relaxed) != 0 {
+        // A user byte is already staged. Consuming the reply here would
+        // lose its first byte when the single mailbox slot refuses the
+        // stage; wait until that byte drains.
+        return None;
+    }
+    let len = TERM_REPLY_LEN.load(Ordering::Relaxed);
+    if len == 0 || TERM_ACTIVE.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
+    let packed = TERM_REPLY.load(Ordering::Relaxed);
+    let index = 6 - len;
+    TERM_REPLY_LEN.store(len - 1, Ordering::Relaxed);
+    TERM_ACTIVE.store(1, Ordering::Relaxed);
+    Some(((packed >> (index * 8)) & 0xff) as u8)
+}
+
+/// A reply sequence is being delivered inside one receive interrupt.
+#[cfg(feature = "linux-boot")]
+pub fn term_reply_active() -> bool {
+    TERM_ACTIVE.load(Ordering::Relaxed) != 0
+}
+
+/// More reply bytes remain after the staged first one.
+#[cfg(feature = "linux-boot")]
+pub fn terminal_reply_pending() -> bool {
+    TERM_REPLY_LEN.load(Ordering::Relaxed) != 0
+}
+
+/// Next reply byte for the receive ISR. Returns the byte and whether it is
+/// the last one; the caller keeps the FIFO marked non-empty until then so
+/// the whole sequence arrives within the line editor's poll window.
+#[cfg(feature = "linux-boot")]
+pub fn take_terminal_reply_byte() -> Option<(u8, bool)> {
+    let len = TERM_REPLY_LEN.load(Ordering::Relaxed);
+    if len == 0 {
+        TERM_ACTIVE.store(0, Ordering::Relaxed);
+        return None;
+    }
+    let packed = TERM_REPLY.load(Ordering::Relaxed);
+    let index = 6 - len;
+    TERM_REPLY_LEN.store(len - 1, Ordering::Relaxed);
+    let byte = ((packed >> (index * 8)) & 0xff) as u8;
+    let last = len == 1;
+    if last {
+        TERM_ACTIVE.store(0, Ordering::Relaxed);
+    }
+    Some((byte, last))
+}
+
+/// A byte reached the PL011 transmit register: the run loop delivers the
+/// UART's SPI so the driver's interrupt handler drains the rest.
+#[cfg(feature = "linux-boot")]
+pub static UART_PENDING: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// The interactive line editor asked the terminal for its cursor position
+/// (`ESC [ 6 n`). At this point the kernel's IRQ vectors and tty layer are
+/// live, so the run loop can start delivering virtual interrupts.
+#[cfg(feature = "linux-boot")]
+pub static SHELL_READY: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// A receive byte is sitting in the bounce DR. The transmit drainer must not
+/// mistake it for console output and replace it with its sentinel.
+#[cfg(feature = "linux-boot")]
+pub static RX_PENDING: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Host COM1 (the QEMU `-serial pty` backend) has a byte for the guest's
+/// emulated PL011 receive FIFO.
+#[cfg(feature = "linux-boot")]
+pub fn host_serial_read() -> Option<u8> {
+    if RX_PENDING.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
+    unsafe {
+        let lsr: u8;
+        core::arch::asm!("in al, dx", in("dx") 0x3fdu16, out("al") lsr,
+            options(nostack, preserves_flags));
+        if lsr & 1 == 0 {
+            return None;
+        }
+        let byte: u8;
+        core::arch::asm!("in al, dx", in("dx") 0x3f8u16, out("al") byte,
+            options(nostack, preserves_flags));
+        crate::thunks::slog(b"COM1-RX 0x");
+        crate::thunks::slog_u64(byte as u64);
+        crate::thunks::slog(b"\n");
+        Some(byte)
+    }
+}
+
+/// Stage `byte` in the bounce PL011 receive register and mark RXINTR so the
+/// driver's interrupt handler takes it. Returns false before the bounce page
+/// exists.
+#[cfg(feature = "linux-boot")]
+pub fn stage_guest_rx(byte: u8) -> bool {
+    let base = BOUNCE_PTR.load(Ordering::Relaxed) as u64;
+    if base == 0 {
+        return false;
+    }
+    if RX_PENDING.load(Ordering::Relaxed) != 0 {
+        return false;
+    }
+    let slot = base.wrapping_add(UART_BLOCK_OFFSET as u64);
+    RX_PENDING.store(1, Ordering::Relaxed);
+    unsafe {
+        core::ptr::write_volatile((slot + UART_RX_OFFSET as u64) as *mut u8, byte);
+        // RXFE must read clear while a byte is available.
+        let fr = core::ptr::read_unaligned((slot + 0x18) as *const u32);
+        core::ptr::write_unaligned((slot + 0x18) as *mut u32, (fr & !0x10u32).to_le());
+        let ris = core::ptr::read_unaligned((slot + 0x3c) as *const u32);
+        let mis = core::ptr::read_unaligned((slot + 0x40) as *const u32);
+        core::ptr::write_unaligned((slot + 0x3c) as *mut u32, (ris | 0x10).to_le());
+        core::ptr::write_unaligned((slot + 0x40) as *mut u32, (mis | 0x10).to_le());
+    }
+    true
+}
+
+/// The staged byte in the bounce PL011 receive mailbox, if one is pending.
+#[cfg(feature = "linux-boot")]
+pub fn pending_guest_rx() -> Option<u8> {
+    if RX_PENDING.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let base = BOUNCE_PTR.load(Ordering::Relaxed) as u64;
+    if base == 0 {
+        return None;
+    }
+    let slot = base.wrapping_add(UART_BLOCK_OFFSET as u64);
+    Some(unsafe { core::ptr::read_volatile((slot + UART_RX_OFFSET as u64) as *const u8) })
+}
+
+/// The guest drained one RX byte from the bounce PL011: mark the FIFO empty
+/// again so the driver's `pl011_fifo_to_tty` loop stops after this char.
+#[cfg(feature = "linux-boot")]
+pub fn uart_rx_drained() {
+    let base = BOUNCE_PTR.load(Ordering::Relaxed) as u64;
+    if base == 0 {
+        return;
+    }
+    let slot = base.wrapping_add(UART_BLOCK_OFFSET as u64);
+    RX_PENDING.store(0, Ordering::Relaxed);
+    unsafe {
+        core::ptr::write_volatile((slot + UART_RX_OFFSET as u64) as *mut u8, 0u8);
+        let fr = core::ptr::read_unaligned((slot + 0x18) as *const u32);
+        core::ptr::write_unaligned((slot + 0x18) as *mut u32, (fr | 0x10u32).to_le());
+        let ris = core::ptr::read_unaligned((slot + 0x3c) as *const u32);
+        let mis = core::ptr::read_unaligned((slot + 0x40) as *const u32);
+        core::ptr::write_unaligned((slot + 0x3c) as *mut u32, (ris & !0x10u32).to_le());
+        core::ptr::write_unaligned((slot + 0x40) as *mut u32, (mis & !0x10u32).to_le());
+    }
+}
+
+/// Keep the guest's PL011 FIFO flagged non-empty between the bytes of a
+/// terminal reply, or end the loop after the last one. The driver's ISR
+/// re-reads FR before every character, so this is what lets all six reply
+/// bytes arrive inside one interrupt and one 50 ms parser window.
+#[cfg(feature = "linux-boot")]
+pub fn uart_rx_reply_available(available: bool) {
+    let base = BOUNCE_PTR.load(Ordering::Relaxed) as u64;
+    if base == 0 {
+        return;
+    }
+    let slot = base.wrapping_add(UART_BLOCK_OFFSET as u64);
+    RX_PENDING.store(0, Ordering::Relaxed);
+    unsafe {
+        core::ptr::write_volatile((slot + UART_RX_OFFSET as u64) as *mut u8, 0u8);
+        let fr = core::ptr::read_unaligned((slot + 0x18) as *const u32);
+        let fr = if available { fr & !0x10u32 } else { fr | 0x10u32 };
+        core::ptr::write_unaligned((slot + 0x18) as *mut u32, fr.to_le());
+        if !available {
+            let ris = core::ptr::read_unaligned((slot + 0x3c) as *const u32);
+            let mis = core::ptr::read_unaligned((slot + 0x40) as *const u32);
+            core::ptr::write_unaligned((slot + 0x3c) as *mut u32, (ris & !0x10u32).to_le());
+            core::ptr::write_unaligned((slot + 0x40) as *mut u32, (mis & !0x10u32).to_le());
+        }
+    }
+}
+
 /// Page in the UEFI allocation used to store the global `ShadowMmu` object.
 #[cfg(feature = "linux-boot")]
-const SHADOW_OBJ_PAGE: usize = 15;
+const SHADOW_OBJ_PAGE: usize = 23;
 /// Canonical VA of the first 2 MiB fixmap block (PML4/PDPT index 511, PD
 /// index `FIX_PD_FIRST`). Shifts alone give the non-canonical low-half form;
 /// `contains()` needs the real high-half address the guest uses.
 #[cfg(feature = "linux-boot")]
 const FIX_WINDOW_BASE: u64 = 0xffff_ffff_ff40_0000;
 #[cfg(feature = "linux-boot")]
-const FIX_WINDOW_SIZE: u64 = 3 * TWO_MIB;
+const FIX_WINDOW_SIZE: u64 = 6 * TWO_MIB;
 
 /// Build one host x86 4 KiB PTE. ARM attributes, x86-reserved high bits and
 /// caller-supplied flags are all discarded: only the physical frame and
@@ -974,9 +1310,23 @@ impl ShadowMmu {
     /// selects the 2 MiB PS bit. Returns false for an out-of-window VA or a
     /// missing PT page.
     pub fn map_page(&mut self, guest_va: u64, guest_phys: u64, flags: u64) -> bool {
+        static MAPLOG: core::sync::atomic::AtomicUsize =
+            core::sync::atomic::AtomicUsize::new(0);
+        if MAPLOG.fetch_add(1, Ordering::Relaxed) < 12 {
+            crate::thunks::slog(b"MAP-PAGE va=0x");
+            crate::thunks::slog_u64(guest_va);
+            crate::thunks::slog(b" pa=0x");
+            crate::thunks::slog_u64(guest_phys);
+            crate::thunks::slog(b"\n");
+        }
         if !self.contains(guest_va) {
             return false;
         }
+        // Device MMIO (GIC/UART) has no host MMIO behind it: every host
+        // mapping of that physical range must reach the bounce frames the
+        // device emulation and `poll_console` read, including the fixmap
+        // slot the early console writes through before ioremap exists.
+        let guest_phys = device_bounce_phys(guest_phys).unwrap_or(guest_phys);
         let pml4_i = ((guest_va >> 39) & 0x1ff) as usize;
         let pdpt_i = ((guest_va >> 30) & 0x1ff) as usize;
         let pd_i = ((guest_va >> 21) & 0x1ff) as usize;
@@ -1136,6 +1486,20 @@ unsafe fn init_device_bounce(base: *mut u8) {
     poke_u32(base, GICR_BLOCK_OFFSET + 0xffe8, 0x3b);
     // PL011 UARTFR: TXFE | RXFE.
     poke_u32(base, UART_BLOCK_OFFSET + 0x18, (1 << 7) | (1 << 4));
+    // PL011 PrimeCell/Cell IDs, matching the QEMU virt UART (0x00041011).
+    // Without them the AMBA bus binds no driver and there is no ttyAMA0.
+    for (offset, value) in [
+        (0xfe0, 0x11),
+        (0xfe4, 0x10),
+        (0xfe8, 0x04),
+        (0xfec, 0x00),
+        (0xff0, 0x0d),
+        (0xff4, 0xf0),
+        (0xff8, 0x05),
+        (0xffc, 0xb1),
+    ] {
+        poke_u32(base, UART_BLOCK_OFFSET + offset, value);
+    }
 }
 
 /// Install an x86 mapping for the ARM kernel's high-half linear window.
@@ -1159,7 +1523,8 @@ pub unsafe fn install_linux_mmu(
     // covers the whole bank, so a translated linear access would otherwise
     // zero host page tables stored in the DTB-reserved pool.
     const VMALLOC_PT_PAGES: usize = 512 - 16;
-    let total_pages = TABLE_PAGES + BOUNCE_PAGES + VMALLOC_PT_PAGES;
+    const CROSS_PAGES: usize = 2;
+    let total_pages = TABLE_PAGES + BOUNCE_PAGES + VMALLOC_PT_PAGES + CROSS_PAGES;
     let mut tables = 0u64;
     if allocate(0, 2, total_pages, &mut tables) != SUCCESS || tables == 0 {
         con.puts(b"LINUX MMU: AllocatePages failed\r\n");
@@ -1169,20 +1534,38 @@ pub unsafe fn install_linux_mmu(
     let pdpt = tables + 4096;
     let pd_gic = tables + 8192;
     let pd_ram = tables + 12288;
-    // Second 1 GiB of RAM leaves (512 × 2 MiB per PD page).
-    let pd_ram_spill = tables + 14 * 4096;
-    let pt_gic = tables + 16384;
-    let pt_uart = tables + 20480;
-    let pdpt_low = tables + 24576;
-    let pt_fix0 = tables + 32768;
-    let pt_fix1 = tables + 36864;
-    let pt_fix2 = tables + 40960;
-    let pd_fix = tables + 45056;
-    let fix_backing = tables + 49152;
+    let pd_ram_spill = tables + 4 * 4096;
+    let pt_gic = tables + 5 * 4096;
+    let pt_uart = tables + 6 * 4096;
+    let pdpt_low = tables + 7 * 4096;
+    let pt_fix = [
+        tables + 8 * 4096,
+        tables + 9 * 4096,
+        tables + 10 * 4096,
+        tables + 11 * 4096,
+        tables + 12 * 4096,
+        tables + 13 * 4096,
+    ];
+    let pd_fix = tables + 14 * 4096;
+    let fix_backing = tables + 15 * 4096;
     let shadow_ptr = tables.wrapping_add(SHADOW_OBJ_PAGE as u64 * 4096);
     let bounce = tables + (TABLE_PAGES as u64) * 4096;
     let vm_pts = bounce + (BOUNCE_PAGES as u64) * 4096;
+    let cross_pd = vm_pts + (VMALLOC_PT_PAGES as u64) * 4096;
+    let cross_pt = cross_pd + 4096;
     BOUNCE_PTR.store(bounce as usize, Ordering::Relaxed);
+    crate::thunks::slog(b"MMU-TABLES=0x");
+    crate::thunks::slog_u64(tables);
+    crate::thunks::slog(b" pd_fix=0x");
+    crate::thunks::slog_u64(pd_fix);
+    crate::thunks::slog(b" pt0=0x");
+    crate::thunks::slog_u64(pt_fix[0]);
+    crate::thunks::slog(b" pt5=0x");
+    crate::thunks::slog_u64(pt_fix[5]);
+    crate::thunks::slog(b"\n");
+    crate::thunks::slog(b"BOUNCE-PTR=0x");
+    crate::thunks::slog_u64(bounce);
+    crate::thunks::slog(b"\n");
     core::ptr::write_bytes(tables as *mut u8, 0, total_pages * 4096);
 
     let mut cr3: u64 = 0;
@@ -1223,6 +1606,11 @@ pub unsafe fn install_linux_mmu(
     set(pdpt, 0, pd_gic | 0x7);
     set(pdpt, 1, pd_ram_spill | 0x7);
     set(pdpt, pdpt_ram_index, pd_ram | 0x7);
+    // pdpt[3] normally stays empty, above the 1 GiB vmalloc window. Its
+    // first two pages are the translation helper's crossing window.
+    set(pdpt, 3, cross_pd | 0x7);
+    set(cross_pd, 0, cross_pt | 0x7);
+    CROSS_PT.store(cross_pt, Ordering::Relaxed);
     for i in 0..512usize {
         set(pd_gic, i, host_huge_pte_word(i as u64 * TWO_MIB, 0));
         set(
@@ -1260,11 +1648,10 @@ pub unsafe fn install_linux_mmu(
     // guest installs its own PTE later; a private zeroed host page keeps the
     // first native access from faulting while staying off guest RAM.
     const VM2_VA: u64 = 0xffff_ffff_c20d_0500;
-    let mut vm2_backing = 0u64;
     // Fixed 2 MiB-aligned frame outside guest RAM. It must stay below
     // POST_EBS_BASE: the JIT arena grows upward from there and overwrites
     // any fixed window inside [0x30000000, 0x40000000) with native code.
-    vm2_backing = 0x2000_0000;
+    let vm2_backing = 0x2000_0000u64;
     {
         core::ptr::write_bytes(vm2_backing as *mut u8, 0, 0x20_0000);
         let vm2_pte = vm2_backing | 0x8f;
@@ -1356,7 +1743,7 @@ pub unsafe fn install_linux_mmu(
         crate::thunks::slog_u64(huge as u64);
         crate::thunks::slog(b"\n");
     }
-    for (slot, table) in [pt_fix0, pt_fix1, pt_fix2].into_iter().enumerate() {
+    for (slot, table) in pt_fix.into_iter().enumerate() {
         HOST_FIXMAP_PTS[slot].store(table as usize, Ordering::Relaxed);
         set(pd_fix, FIX_PD_FIRST + slot, table | 0x7);
         // Until the guest installs a PTE for a slot, keep it backed by a
@@ -1373,7 +1760,7 @@ pub unsafe fn install_linux_mmu(
         pml4,
         pdpt,
         pd_fix,
-        &[pt_fix0, pt_fix1, pt_fix2],
+        &pt_fix,
         FIX_WINDOW_BASE,
         FIX_WINDOW_SIZE,
         ShadowGranule::FourKiB,
@@ -1680,7 +2067,7 @@ impl UefiHost {
     #[cfg(feature = "linux-boot")]
     fn discover_fixmap(&mut self, cpu: &stela_engine::machine::Cpu) {
         use stela_engine::machine::Host as _;
-        for slot in 0..3usize {
+        for slot in 0..FIX_SLOTS {
             let pd = FIX_PD_FIRST + slot;
             let va = if slot == 0 {
                 0xffff_ffff_ff5f_c000u64
@@ -1712,7 +2099,7 @@ impl UefiHost {
     /// kernel if it replaces `swapper_pg_dir` during boot.
     #[cfg(feature = "linux-boot")]
     pub fn sync_fixmap(&mut self) {
-        self.sync_fixmap_slots(&[0, 1, 2]);
+        self.sync_fixmap_slots(&[0, 1, 2, 3, 4, 5]);
     }
 
     /// Mirror only the requested fixmap blocks. Page-table code writes one
@@ -1773,7 +2160,7 @@ impl UefiHost {
                 // Only the PFN crosses into the host PTE; ARM attribute bits
                 // are x86-reserved and would fault.
                 let desired = if arm & 1 != 0 {
-                    host_pte_word(arm_pte_phys_4k(arm), 0)
+                    host_pte_word(device_bounce_phys(arm_pte_phys_4k(arm)).unwrap_or(arm_pte_phys_4k(arm)), 0)
                 } else {
                     host_pte_word(backing, 0)
                 };
@@ -1928,8 +2315,22 @@ impl Host for UefiHost {
     }
     fn arm_timer(&mut self, _deadline: Option<u64>) {}
     fn wait_for_interrupt(&mut self) { core::hint::spin_loop(); }
-    fn set_regime(&mut self, _regime: &Regime) {}
-    fn invalidate_translations(&mut self) {}
+    fn set_regime(&mut self, regime: &Regime) {
+        let controls = regime.controls;
+        let previous = USER_TTBR0.swap(controls.ttbr0, Ordering::Relaxed);
+        let previous_tcr = USER_TCR.swap(controls.tcr, Ordering::Relaxed);
+        if previous != controls.ttbr0 || previous_tcr != controls.tcr {
+            // A new TTBR0 (a context switch) or new walk geometry: cached
+            // host addresses no longer describe the guest's mappings.
+            user_tlb_clear();
+        }
+        USER_EL.store(regime.requester.el as u64, Ordering::Relaxed);
+        USER_PAN.store(regime.requester.pan as u64, Ordering::Relaxed);
+        USER_UNPRIV.store(regime.requester.unprivileged as u64, Ordering::Relaxed);
+    }
+    fn invalidate_translations(&mut self) {
+        user_tlb_clear();
+    }
 
     fn placement(&self) -> Placement { Placement::SplitLowerWindow }
 
@@ -2824,15 +3225,17 @@ impl Host for UefiHost {
         let exit = unsafe { uefi_enter_block(guest, code.0) };
         if exit.kind == FAULT_KIND {
             let fault = take_fault();
-            NAT_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
+            let faults = NAT_FAULT_COUNT.fetch_add(1, Ordering::Relaxed);
             let offset = fault.rip.wrapping_sub(code.0 as u64) as usize;
-            crate::thunks::slog(b"NAT-FAULT rip=0x");
-            crate::thunks::slog_u64(fault.rip);
-            crate::thunks::slog(b" off=0x");
-            crate::thunks::slog_u64(offset as u64);
-            crate::thunks::slog(b" trap=");
-            crate::thunks::slog_u64(fault.trap);
-            crate::thunks::slog(b"\n");
+            if faults < 64 || faults % 4096 == 0 {
+                crate::thunks::slog(b"NAT-FAULT rip=0x");
+                crate::thunks::slog_u64(fault.rip);
+                crate::thunks::slog(b" off=0x");
+                crate::thunks::slog_u64(offset as u64);
+                crate::thunks::slog(b" trap=");
+                crate::thunks::slog_u64(fault.trap);
+                crate::thunks::slog(b"\n");
+            }
             // Diagnostic: the fault's host GPRs settled into a guest frame.
             static REGS_LOG: AtomicUsize = AtomicUsize::new(0);
             if REGS_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -2975,15 +3378,85 @@ impl Host for UefiHost {
             let class = *syndrome >> 26;
             #[cfg(feature = "linux-boot")]
             {
-                crate::thunks::slog(b"FAULT class=");
-                crate::thunks::slog_u64(class);
-                crate::thunks::slog(b" iss=");
-                crate::thunks::slog_u64(*syndrome & 0x00ff_ffff);
-                crate::thunks::slog(b" pc=");
-                crate::thunks::slog_u64(*return_address);
-                crate::thunks::slog(b" far=");
-                crate::thunks::slog_u64(fault_address.unwrap_or(0));
-                crate::thunks::slog(b"\n");
+                if class == 0x15 {
+                    // Keep the last syscalls in a small ring; the PC-HB dump
+                    // shows where userspace stopped when the machine idles.
+                    static SVC_AT: AtomicUsize = AtomicUsize::new(0);
+                    let at = SVC_AT.fetch_add(1, Ordering::Relaxed);
+                    if !self.cpu.is_null() {
+                        let cpu = unsafe { &*self.cpu };
+                        let slot = at & 7;
+                        SVC_RING[slot * 6].store(*return_address, Ordering::Relaxed);
+                        SVC_RING[slot * 6 + 1].store(cpu.state.x[8], Ordering::Relaxed);
+                        SVC_RING[slot * 6 + 2].store(cpu.state.x[0], Ordering::Relaxed);
+                        SVC_RING[slot * 6 + 3].store(cpu.state.x[1], Ordering::Relaxed);
+                        SVC_RING[slot * 6 + 4].store(cpu.state.x[2], Ordering::Relaxed);
+                        SVC_RING[slot * 6 + 5].store(cpu.state.x[3], Ordering::Relaxed);
+                        // write(2), writev(2), pwrite64(2): the console
+                        // output path follows, and the run loop shortens
+                        // slices so every byte written to UART DR is seen.
+                        if matches!(cpu.state.x[8], 64 | 66 | 68) {
+                            CONSOLE_WRITES.fetch_add(1, Ordering::Relaxed);
+                            // User space writes to the console: IRQ vectors
+                            // and the tty layer are live, arm the UART.
+                            SHELL_READY.store(1, Ordering::Relaxed);
+                        }
+                        // A process is waiting on stdin: the line editor,
+                        // getty or the shell is up. Arm the receive path.
+                        if cpu.state.x[8] == 63 && (cpu.state.x[0] as i64) <= 0 {
+                            SHELL_READY.store(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                // A fault taken from EL0: the user PC, its code and the
+                // registers it read identify the failing access.
+                if *return_address < 0x0001_0000_0000_0000
+                    && (class == 0x20 || class == 0x24)
+                {
+                    static UFAULTS: core::sync::atomic::AtomicUsize =
+                        core::sync::atomic::AtomicUsize::new(0);
+                    if UFAULTS.fetch_add(1, Ordering::Relaxed) < 6 && !self.cpu.is_null() {
+                        let cpu = unsafe { &*self.cpu };
+                        let pc = *return_address;
+                        crate::thunks::slog(b"UFAULT pc=0x");
+                        crate::thunks::slog_u64(pc);
+                        crate::thunks::slog(b" sp=0x");
+                        crate::thunks::slog_u64(cpu.state.sp);
+                        for i in 0..8usize {
+                            crate::thunks::slog(b" x");
+                            crate::thunks::slog_u64(i as u64);
+                            crate::thunks::slog(b"=0x");
+                            crate::thunks::slog_u64(cpu.state.x[i]);
+                        }
+                        crate::thunks::slog(b" x29=0x");
+                        crate::thunks::slog_u64(cpu.state.x[29]);
+                        crate::thunks::slog(b" x30=0x");
+                        crate::thunks::slog_u64(cpu.state.x[30]);
+                        crate::thunks::slog(b" tcr=0x");
+                        crate::thunks::slog_u64(USER_TCR.load(Ordering::Relaxed));
+                        crate::thunks::slog(b" ttbr0=0x");
+                        crate::thunks::slog_u64(USER_TTBR0.load(Ordering::Relaxed));
+                        crate::thunks::slog(b"\n");
+                        let ttbr0 = USER_TTBR0.load(Ordering::Relaxed);
+                        let tcr = USER_TCR.load(Ordering::Relaxed);
+                        if let Some((pa, ap1, ap2)) = user_walk(ttbr0, tcr, pc) {
+                            let base = pa | (pc & 0xfff);
+                            let w0 = user_phys_word(base);
+                            let w1 = user_phys_word(base.wrapping_add(8));
+                            crate::thunks::slog(b"UCODE pa=0x");
+                            crate::thunks::slog_u64(base);
+                            crate::thunks::slog(b" ap=");
+                            crate::thunks::slog_u64(u64::from(ap1) | (u64::from(ap2) << 1));
+                            crate::thunks::slog(b" w0=0x");
+                            crate::thunks::slog_u64(w0);
+                            crate::thunks::slog(b" w1=0x");
+                            crate::thunks::slog_u64(w1);
+                            crate::thunks::slog(b"\n");
+                        } else {
+                            crate::thunks::slog(b"UCODE unmatched\n");
+                        }
+                    }
+                }
             }
             let iss = *syndrome & 0x00ff_ffff;
             let x0 = unsafe {
@@ -3098,18 +3571,6 @@ impl Host for UefiHost {
                     crate::thunks::slog(b"\n");
                 }
             }
-            con.puts(b"FAULT class=");
-            con.hex(class, 2);
-            con.puts(b" iss=0x");
-            con.hex(iss, 6);
-            con.puts(b" pc=0x");
-            con.hex(*return_address, 16);
-            con.puts(b" far=0x");
-            con.hex(fault_address.unwrap_or(0), 16);
-            con.puts(b" x0=0x");
-            con.hex(x0, 16);
-            con.puts(b" gpc=0x");
-            con.hex(gpc, 16);
             #[cfg(feature = "linux-boot")]
             if class == 0x3c
                 && iss == 0x800
@@ -3636,6 +4097,297 @@ static CTX_PTR: AtomicUsize = AtomicUsize::new(0);
 /// translated-variant check loads and calls.
 static TRANSLATION_HELPER_SLOT: AtomicU64 = AtomicU64::new(0);
 
+// ---- User-space translation for the translated variant ---------------------
+// Stela's SplitLowerWindow placement covers guest `[0, 2^47)` and
+// `[0xFFFF8000_0000_0000, 2^64)` natively. An arm64 48-bit kernel also maps
+// user space in `[2^47, 2^48)`, which x86 four-level paging cannot address.
+// The translated variant calls `phx_translation_helper` for those accesses;
+// it walks the guest's TTBR0 tables and returns the page through the host's
+// linear alias of guest RAM.
+
+/// The guest's TTBR0, TCR and requester, published by [`Host::set_regime`]
+/// for the helper, which cannot borrow the machine.
+static USER_TTBR0: AtomicU64 = AtomicU64::new(0);
+static USER_TCR: AtomicU64 = AtomicU64::new(0);
+static USER_EL: AtomicU64 = AtomicU64::new(0);
+static USER_PAN: AtomicU64 = AtomicU64::new(0);
+static USER_UNPRIV: AtomicU64 = AtomicU64::new(0);
+
+/// Direct-mapped cache of user translations: guest VA page -> host address
+/// (bit 0 set when the guest leaf is read-only).
+const USER_TLB_ENTRIES: usize = 4096;
+#[derive(Clone, Copy)]
+struct UserTlbEntry {
+    page: u64,
+    host: u64,
+}
+static mut USER_TLB: [UserTlbEntry; USER_TLB_ENTRIES] =
+    [UserTlbEntry { page: 0, host: 0 }; USER_TLB_ENTRIES];
+
+fn user_tlb_clear() {
+    // SAFETY: the engine is single-threaded and the helper only runs inside
+    // `Machine::run`, never while this clears.
+    unsafe {
+        for entry in (&raw mut USER_TLB).as_mut().unwrap().iter_mut() {
+            *entry = UserTlbEntry { page: 0, host: 0 };
+        }
+    }
+}
+
+fn user_tlb_lookup(page: u64) -> Option<u64> {
+    let slot = ((page >> 12) as usize) % USER_TLB_ENTRIES;
+    // SAFETY: as in `user_tlb_clear`.
+    let entry = unsafe { *(&raw const USER_TLB).as_ref().unwrap().get_unchecked(slot) };
+    (entry.page == page && entry.host != 0).then_some(entry.host)
+}
+
+fn user_tlb_fill(page: u64, host: u64) {
+    let slot = ((page >> 12) as usize) % USER_TLB_ENTRIES;
+    // SAFETY: as in `user_tlb_clear`.
+    unsafe {
+        let entry = (&raw mut USER_TLB).as_mut().unwrap().get_unchecked_mut(slot);
+        *entry = UserTlbEntry { page, host };
+    }
+}
+
+/// Read a guest physical word for the page-table walk.
+fn user_phys_word(physical: u64) -> u64 {
+    if physical >= 0x1_0000_0000 {
+        return 0;
+    }
+    // SAFETY: the host identity-maps all guest RAM below 4 GiB.
+    unsafe { core::ptr::read_volatile(physical as *const u64) }
+}
+
+/// The leaf a guest TTBR0 walk finds for `va`: (physical, EL0-accessible,
+/// read-only). `None` for a translation, access-flag or unsupported fault.
+fn user_walk(ttbr0: u64, tcr: u64, va: u64) -> Option<(u64, bool, bool)> {
+    // 4 KiB granule (TG0 = 0) only; the kernel runs 4 KiB pages.
+    if (tcr >> 14) & 3 != 0 {
+        return None;
+    }
+    let t0sz = (tcr & 0x3f) as u32;
+    let bits = 64 - t0sz;
+    let first = match bits {
+        48 => 39u32,
+        52 => 48,
+        _ => return None,
+    };
+    const MASK: u64 = 0x0000_ffff_ffff_f000;
+    let mut table = ttbr0 & MASK;
+    let mut shift = first;
+    while shift > 12 {
+        let entry = user_phys_word(table.wrapping_add(((va >> shift) & 0x1ff) * 8));
+        if entry & 1 == 0 {
+            return None;
+        }
+        if entry & 2 == 0 {
+            // A level 1 (1 GiB) or level 2 (2 MiB) block.
+            let (mask, offset) = match shift {
+                30 => (0x0000_ffff_c000_0000u64, 0x3fff_ffffu64),
+                21 => (0x0000_ffff_ffe0_0000u64, 0x1f_ffffu64),
+                _ => return None,
+            };
+            if entry & (1 << 10) == 0 {
+                return None;
+            }
+            let physical = (entry & mask) | (va & offset);
+            return Some((
+                physical & !0xfff,
+                entry & (1 << 6) != 0,
+                entry & (1 << 7) != 0,
+            ));
+        }
+        table = entry & MASK;
+        shift -= 9;
+    }
+    let entry = user_phys_word(table.wrapping_add(((va >> 12) & 0x1ff) * 8));
+    if entry & 1 == 0 || entry & (1 << 10) == 0 {
+        return None;
+    }
+    Some((
+        entry & MASK,
+        entry & (1 << 6) != 0,
+        entry & (1 << 7) != 0,
+    ))
+}
+
+/// Translate a guest user VA in `[2^47, 2^48)` for the translated variant.
+/// Returns the host address of the access, or 0 to let the access fault so
+/// the engine delivers the guest's own abort (unmapped, read-only write,
+/// PAN, privileged-only page).
+#[unsafe(no_mangle)]
+pub extern "C" fn phx_translate_user(va: u64, write: u64, bytes: u64) -> u64 {
+    let host = translate_user(va, write, bytes);
+    #[cfg(feature = "linux-boot")]
+    {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static FAILS: AtomicUsize = AtomicUsize::new(0);
+        let el = USER_EL.load(Ordering::Relaxed);
+        if host == 0 && (0x0000_8000_0000_0000..0x0001_0000_0000_0000).contains(&va) {
+            let n = FAILS.fetch_add(1, Ordering::Relaxed);
+            if n < 512 {
+                crate::thunks::slog(b"UFAIL va=0x");
+                crate::thunks::slog_u64(va);
+                crate::thunks::slog(b" w=");
+                crate::thunks::slog_u64(write);
+                crate::thunks::slog(b" b=");
+                crate::thunks::slog_u64(bytes);
+                crate::thunks::slog(b" el=");
+                crate::thunks::slog_u64(el);
+                if (va & 0xfff) + bytes > 0x1000 {
+                    crate::thunks::slog(b" xpage next=");
+                    if let Some((nleaf, _, nap2)) = user_walk(
+                        USER_TTBR0.load(Ordering::Relaxed),
+                        USER_TCR.load(Ordering::Relaxed),
+                        (va & !0xfff).wrapping_add(0x1000),
+                    ) {
+                        crate::thunks::slog_u64(nleaf);
+                        crate::thunks::slog(b" ap2=");
+                        crate::thunks::slog_u64(u64::from(nap2));
+                    } else {
+                        crate::thunks::slog(b"none");
+                    }
+                }
+                if let Some((leaf, ap1, ap2)) = user_walk(
+                    USER_TTBR0.load(Ordering::Relaxed),
+                    USER_TCR.load(Ordering::Relaxed),
+                    va,
+                ) {
+                    crate::thunks::slog(b" leaf=0x");
+                    crate::thunks::slog_u64(leaf);
+                    crate::thunks::slog(b" ap=");
+                    crate::thunks::slog_u64(u64::from(ap1) | (u64::from(ap2) << 1));
+                }
+                crate::thunks::slog(b"\n");
+            }
+        }
+        if el == 0 && (0x0000_ffff_0000_0000..0x0001_0000_0000_0000).contains(&va) {
+            let n = CALLS.fetch_add(1, Ordering::Relaxed);
+            if n < 32 {
+                crate::thunks::slog(b"UCALL va=0x");
+                crate::thunks::slog_u64(va);
+                crate::thunks::slog(b" w=");
+                crate::thunks::slog_u64(write);
+                crate::thunks::slog(b" b=");
+                crate::thunks::slog_u64(bytes);
+                crate::thunks::slog(b" host=0x");
+                crate::thunks::slog_u64(host);
+                crate::thunks::slog(b" ttbr0=0x");
+                crate::thunks::slog_u64(USER_TTBR0.load(Ordering::Relaxed));
+                if let Some((leaf, ap1, ap2)) = user_walk(
+                    USER_TTBR0.load(Ordering::Relaxed),
+                    USER_TCR.load(Ordering::Relaxed),
+                    va,
+                ) {
+                    crate::thunks::slog(b" leaf=0x");
+                    crate::thunks::slog_u64(leaf);
+                    crate::thunks::slog(b" ap=");
+                    crate::thunks::slog_u64(u64::from(ap1) | (u64::from(ap2) << 1));
+                    if host != 0 {
+                        let word = unsafe {
+                            core::ptr::read_volatile((host & !7) as *const u64)
+                        };
+                        crate::thunks::slog(b" word=0x");
+                        crate::thunks::slog_u64(word);
+                    }
+                }
+                crate::thunks::slog(b"\n");
+            }
+        }
+    }
+    host
+}
+
+fn translate_user(va: u64, write: u64, bytes: u64) -> u64 {
+    // Only the non-native low window; anything else the asm helper handles.
+    if va >= 0x0001_0000_0000_0000 || va < 0x0000_8000_0000_0000 {
+        return 0;
+    }
+    let ttbr0 = USER_TTBR0.load(Ordering::Relaxed);
+    let tcr = USER_TCR.load(Ordering::Relaxed);
+    if ttbr0 == 0 || tcr == 0 {
+        return 0;
+    }
+    let page = va & !0xfff;
+    let ro;
+    let physical;
+    if let Some(cached) = user_tlb_lookup(page) {
+        physical = cached & !0xfff;
+        ro = cached & 1 != 0;
+    } else {
+        let Some((leaf, ap1, ap2)) = user_walk(ttbr0, tcr, va) else {
+            return 0;
+        };
+        let el = USER_EL.load(Ordering::Relaxed);
+        let as_el0 = el == 0 || USER_UNPRIV.load(Ordering::Relaxed) != 0;
+        if as_el0 && !ap1 {
+            return 0;
+        }
+        if !as_el0 && USER_PAN.load(Ordering::Relaxed) != 0 && ap1 {
+            return 0;
+        }
+        if write != 0 && ap2 {
+            return 0;
+        }
+        physical = leaf;
+        ro = ap2;
+        user_tlb_fill(page, physical | u64::from(ro));
+    }
+    if write != 0 && ro {
+        return 0;
+    }
+    let offset = va & 0xfff;
+    let crossing = bytes != 0 && offset + bytes > 0x1000;
+    if crossing {
+        let Some((next, next_ap1, next_ap2)) = user_walk(ttbr0, tcr, page.wrapping_add(0x1000))
+        else {
+            return 0;
+        };
+        let el = USER_EL.load(Ordering::Relaxed);
+        let as_el0 = el == 0 || USER_UNPRIV.load(Ordering::Relaxed) != 0;
+        if as_el0 && !next_ap1 {
+            return 0;
+        }
+        if !as_el0 && USER_PAN.load(Ordering::Relaxed) != 0 && next_ap1 {
+            return 0;
+        }
+        if write != 0 && next_ap2 {
+            return 0;
+        }
+        if next != physical + 0x1000 || physical >= 0x8000_0000 {
+            // Two guest pages the linear alias cannot reach with one host
+            // access: point the crossing window's two PTEs at them.
+            let pt = CROSS_PT.load(Ordering::Relaxed);
+            if pt == 0 {
+                return 0;
+            }
+            // SAFETY: the window's PD/PT are host-owned tables installed by
+            // `install_linux_mmu`.
+            unsafe {
+                core::ptr::write_volatile(pt as *mut u64, physical | 0x3);
+                core::ptr::write_volatile((pt as *mut u64).add(1), next | 0x3);
+                invalidate_host_page(CROSS_BASE);
+                invalidate_host_page(CROSS_BASE + 0x1000);
+            }
+            return CROSS_BASE + offset;
+        }
+    } else if physical >= 0x8000_0000 {
+        // A single page above the alias: use the crossing window's first page.
+        let pt = CROSS_PT.load(Ordering::Relaxed);
+        if pt == 0 {
+            return 0;
+        }
+        // SAFETY: as above.
+        unsafe {
+            core::ptr::write_volatile(pt as *mut u64, physical | 0x3);
+            invalidate_host_page(CROSS_BASE);
+        }
+        return CROSS_BASE + offset;
+    }
+    LINEAR_ALIAS_BASE.wrapping_add(physical | offset)
+}
+
 core::arch::global_asm!(
     r#"
 .global phx_translation_helper
@@ -3644,13 +4396,21 @@ phx_translation_helper:
     # the caller placed after the call. The caller expects RAX to hold the
     # host address and every other register (and the flags) to survive:
     # RDX holds guest x2, so clobbering it corrupts the guest's pointer.
-    push r11
-    push rdx
+    # Every caller-saved register is saved: a Rust call may use all of them.
     pushfq
+    push rbx
+    push r11
+    push r10
+    push r9
+    push r8
+    push rdi
+    push rsi
+    push rdx
+    push rcx
     mov rax, rcx
     mov r11, 0xffff000000000000
     cmp rcx, r11
-    jb 2f
+    jb 3f
     mov r11, 0xffff800000000000
     cmp rcx, r11
     jae 2f
@@ -3659,14 +4419,42 @@ phx_translation_helper:
     # ram_base. ram_base is 1 GiB-aligned and fixed for this boot.
     mov r11, 0x0000800040000000
     add rax, r11
+    jmp 2f
+3:
+    # A low address outside the host's native windows: a user page in
+    # [2^47, 2^48) that x86 cannot address. Walk the guest's TTBR0 tables.
+    # UEFI uses the Windows x64 ABI: va in RCX, write in RDX, bytes in R8.
+    mov r11, [rsp + 80]
+    movzx edx, byte ptr [r11 + 1]
+    and edx, 1
+    movzx r8d, byte ptr [r11]
+    mov rbx, rsp
+    and rsp, -16
+    sub rsp, 32
+    cld
+    call phx_translate_user
+    mov rsp, rbx
+    test rax, rax
+    jnz 2f
+    # No host address: leave the guest address. The access faults and the
+    # engine delivers the guest's own abort. RCX may be clobbered by the
+    # call; the saved copy is at [rsp].
+    mov rax, [rsp]
 2:
     # Skip the descriptor bytes without touching the saved flags.
-    mov r11, [rsp + 24]
-    lea r11, [r11 + 2]
-    mov [rsp + 24], r11
-    popfq
+    mov r11, [rsp + 80]
+    add r11, 2
+    mov [rsp + 80], r11
+    pop rcx
     pop rdx
+    pop rsi
+    pop rdi
+    pop r8
+    pop r9
+    pop r10
     pop r11
+    pop rbx
+    popfq
     ret
 "#
 );

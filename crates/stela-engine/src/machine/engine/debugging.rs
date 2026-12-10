@@ -274,6 +274,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
             el: self.cpu.pstate.el,
             arguments: [x[0], x[1], x[2], x[3]],
             lr: x[30],
+            sp: self.cpu.state.sp,
+            fp: x[29],
+            x24: x[24],
+            x27: x[27],
+            x28: x[28],
             dropped: 0,
         });
     }

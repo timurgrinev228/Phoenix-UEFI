@@ -501,7 +501,10 @@ fn system_mode_blocks_check_every_access_against_the_guest_ranges() {
             (16, 0),
             (8, 1),
             (16, 0),
-            (32, 1),
+            // The translated pair checks each element on its own, so the
+            // 32-byte STP Q becomes two 16-byte checked stores.
+            (16, 1),
+            (16, 1),
         ]
     );
     assert_eq!(count(&all), 0);

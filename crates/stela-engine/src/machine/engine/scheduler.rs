@@ -234,7 +234,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
         // PSTATE.PACM applies to the one instruction after PACM.
         let pacm = self.cpu.pstate.pacm;
         let bypass = self.take_hle_bypass(pc);
-        let single = bypass || mode.breakpoints || mode.step || pacm;
+        let single = bypass
+            || mode.breakpoints
+            || mode.step
+            || pacm
+            || self.traces.binary_search(&pc).is_ok();
         let fetching = self.timing_start();
         let fetched = self.fetch_block(pc, single);
         let fetched_at = self.timing_charge(step_timing::Phase::Fetch, fetching);
@@ -380,7 +384,11 @@ impl<H: Host, D: Devices> Machine<H, D> {
 
     pub(super) fn chain_budget(&self) -> u64 {
         let next = self.statistics.blocks + 1;
-        CHAIN_LIMIT
+        let limit = match CHAIN_LIMIT_OVERRIDE.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => CHAIN_LIMIT,
+            set => set,
+        };
+        limit
             .min(self.slice_end.saturating_sub(next))
             .min(self.block_limit.saturating_sub(next))
     }

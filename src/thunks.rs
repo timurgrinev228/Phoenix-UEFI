@@ -336,15 +336,25 @@ pub fn set_stack_args(a9: u64, a10: u64) {
 
 #[cfg(feature = "linux-boot")]
 pub fn slog(msg: &[u8]) {
-    for &byte in msg {
-        unsafe {
-            core::arch::asm!(
-                "out dx, al",
-                in("dx") 0x3f8u16,
-                in("al") byte,
-                options(nostack),
-            );
+    if cfg!(feature = "trace") {
+        for &byte in msg {
+            console_putc(byte);
         }
+    } else {
+        let _ = msg;
+    }
+}
+
+/// Write one byte to the host COM1 port. Used for the guest's console
+/// output, which shares the serial line with the firmware.
+pub fn console_putc(byte: u8) {
+    unsafe {
+        core::arch::asm!(
+            "out dx, al",
+            in("dx") 0x3f8u16,
+            in("al") byte,
+            options(nostack),
+        );
     }
 }
 
@@ -1795,6 +1805,16 @@ pub unsafe fn call_native_uefi(f: usize, args: &[u64; 8]) -> u64 {
         crate::thunks::slog(b"\n");
         return 0x8000_0000_0000_0003; // EFI_UNSUPPORTED
     }
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    if cfg!(feature = "trace") && CALLS.fetch_add(1, Ordering::Relaxed) < 2000 {
+        slog(b"CALLN 0x");
+        slog_u64(f as u64);
+        slog(b" a0=0x");
+        slog_u64(args[0]);
+        slog(b" a1=0x");
+        slog_u64(args[1]);
+        slog(b"\n");
+    }
     let (a0, a1, a2, a3) = (args[0], args[1], args[2], args[3]);
     let stack_args = [
         args[4], args[5], args[6], args[7],
@@ -1860,15 +1880,132 @@ pub unsafe fn call_native_uefi(f: usize, args: &[u64; 8]) -> u64 {
 }
 
 /// JIT SVC handler entry. `imm` is the slot encoded in the thunk.
+/// Simple text output mode layout from the UEFI spec.
+#[repr(C)]
+struct TextMode {
+    max_mode: i32,
+    mode: i32,
+    attribute: i32,
+    cursor_column: i32,
+    cursor_row: i32,
+    cursor_visible: u8,
+}
+
+/// Handle a `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL` method on the host side. The
+/// firmware console is driven by a graphics driver on newer EDK II builds,
+/// which faults under `-display none`; text goes to COM1 instead, where the
+/// guest console and the QEMU serial line already meet.
+unsafe fn con_out_method(slot: usize, args: &[u64; 8]) -> u64 {
+    const SUCCESS: u64 = 0;
+    const UNSUPPORTED: u64 = 0x8000_0000_0000_0003;
+    match slot - CON_OUT_BASE {
+        // Reset
+        0 => SUCCESS,
+        // OutputString
+        1 => {
+            let mut text = args[1] as *const u16;
+            if text.is_null() {
+                return 0x8000_0000_0000_0002; // EFI_INVALID_PARAMETER
+            }
+            while let Some(unit) = text.as_ref().copied() {
+                if unit == 0 {
+                    break;
+                }
+                text = text.add(1);
+                let ch = if (0xd800..0xdc00).contains(&unit)
+                    && text.as_ref().is_some_and(|hi| (0xdc00..0xe000).contains(hi))
+                {
+                    let hi = *text;
+                    text = text.add(1);
+                    0x1_0000 + (((unit - 0xd800) as u32) << 10) + (hi - 0xdc00) as u32
+                } else {
+                    unit as u32
+                };
+                let mut buf = [0u8; 4];
+                let bytes = match ch {
+                    0..=0x7f => {
+                        buf[0] = ch as u8;
+                        1
+                    }
+                    0x80..=0x7ff => {
+                        buf[0] = 0xc0 | (ch >> 6) as u8;
+                        buf[1] = 0x80 | (ch & 0x3f) as u8;
+                        2
+                    }
+                    0x800..=0xffff => {
+                        buf[0] = 0xe0 | (ch >> 12) as u8;
+                        buf[1] = 0x80 | ((ch >> 6) & 0x3f) as u8;
+                        buf[2] = 0x80 | (ch & 0x3f) as u8;
+                        3
+                    }
+                    _ => {
+                        buf[0] = 0xf0 | (ch >> 18) as u8;
+                        buf[1] = 0x80 | ((ch >> 12) & 0x3f) as u8;
+                        buf[2] = 0x80 | ((ch >> 6) & 0x3f) as u8;
+                        buf[3] = 0x80 | (ch & 0x3f) as u8;
+                        4
+                    }
+                };
+                for &byte in &buf[..bytes] {
+                    console_putc(byte);
+                }
+            }
+            SUCCESS
+        }
+        // TestString
+        2 => SUCCESS,
+        // QueryMode
+        3 => {
+            let mode = args[1] as i64;
+            let out = args[2] as *mut TextMode;
+            if mode != 0 || out.is_null() {
+                return UNSUPPORTED;
+            }
+            *out = TextMode {
+                max_mode: 1,
+                mode: 0,
+                attribute: 0x0f,
+                cursor_column: 0,
+                cursor_row: 0,
+                cursor_visible: 1,
+            };
+            SUCCESS
+        }
+        // SetMode
+        4 => {
+            let mode = args[1] as i64;
+            if mode == 0 { SUCCESS } else { UNSUPPORTED }
+        }
+        // SetAttribute
+        5 => SUCCESS,
+        // ClearScreen
+        6 => {
+            for &byte in b"\x1b[2J\x1b[H" {
+                console_putc(byte);
+            }
+            SUCCESS
+        }
+        // SetCursorPosition and EnableCursor
+        7 | 8 => SUCCESS,
+        _ => UNSUPPORTED,
+    }
+}
+
 pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) -> u64 {
     let Some(slot) = slot_from_svc(imm) else { return usize::MAX as u64 };
     #[cfg(feature = "linux-boot")]
     {
         SVC_COUNT.fetch_add(1, Ordering::Relaxed);
         let log_n = SVC_LOG_COUNT.fetch_add(1, Ordering::Relaxed);
-        if slot != 6 && slot != 7 && log_n < 4000 {
+        if log_n < 4000 {
             slog(b"SVC ");
             slog_u64(slot as u64);
+            slog(b" of=");
+            slog_u64(tables.file_open_slot as u64);
+            slog(b" a0=0x");
+            slog_u64(args[0]);
+            slog(b" a1=0x");
+            slog_u64(args[1]);
             slog(b"\n");
         }
         if slot == 21 {
@@ -2042,6 +2179,9 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
             }
         }
     }
+    if (CON_OUT_BASE..CON_OUT_BASE + CON_OUT_METHODS).contains(&slot) {
+        return con_out_method(slot, args);
+    }
     if slot == 23 { return load_image(args); }
     if slot == 24 { return start_image(tables, args); }
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
@@ -2088,6 +2228,14 @@ pub unsafe fn svc_dispatch(tables: &mut GuestTables, imm: u16, args: &[u64; 8]) 
         }
     }
     if slot >= FILE_BASE && slot <= FILE_BASE + DUMMY_FILE_METHODS {
+    }
+    static NFWD: AtomicUsize = AtomicUsize::new(0);
+    if cfg!(feature = "trace") && NFWD.fetch_add(1, Ordering::Relaxed) < 400 {
+        slog(b"NATIVE fwd slot=");
+        slog_u64(slot as u64);
+        slog(b" f=0x");
+        slog_u64(f as u64);
+        slog(b"\n");
     }
     let ret = call_native_uefi(f, &forwarded);
     if slot >= FILE_BASE && slot <= FILE_BASE + DUMMY_FILE_METHODS {

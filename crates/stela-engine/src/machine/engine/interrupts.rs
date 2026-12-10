@@ -348,7 +348,13 @@ impl<H: Host, D: Devices> Machine<H, D> {
                 break;
             }
         }
-        if exception.is_none() && virtual_pending != 0 && !self.cpu.in_host() {
+        // A virtual interrupt is signaled to EL1 by HCR_EL2.VI/VF and by
+        // the vGIC; IMO/FMO/AMO route physical interrupts to EL2. The Apple
+        // chip profile marks E2H/TGE RES1, so `in_host()` stays true even
+        // for this EL1 guest; once the host sets IMO, the virtual interrupt
+        // is its own (EL1) and must still be taken.
+        let el1_guest = self.cpu.pstate.el == 1 && self.cpu.hcr(HCR_IMO);
+        if exception.is_none() && virtual_pending != 0 && (!self.cpu.in_host() || el1_guest) {
             for (vector, routing, virtual_bit, mask) in [
                 (Vector::Fiq, HCR_FMO, HCR_VF, DAIF_F),
                 (Vector::Irq, HCR_IMO, HCR_VI, DAIF_I),

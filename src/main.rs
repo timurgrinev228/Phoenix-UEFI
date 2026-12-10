@@ -26,7 +26,7 @@ use crate::thunks::{AllocatePagesFn, AllocatePoolFn, LocateProtocolFn};
 #[allow(unused_imports)]
 use efi::{
     BootServices, Con, File, Handle, SimpleFs, Status, SystemTable, SUCCESS,
-    ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, FILE_MODE_READ, SIMPLE_FILE_SYSTEM, FILE_INFO,
+    ALLOCATE_ANY_PAGES, ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, FILE_MODE_READ, SIMPLE_FILE_SYSTEM, FILE_INFO,
 };
 
 #[cfg(not(test))]
@@ -329,11 +329,73 @@ unsafe fn find_rsdp(st: &SystemTable) -> *const u8 {
 }
 
 #[cfg(not(test))]
+#[repr(C)]
+struct BootStackCtx {
+    image: Handle,
+    system_table: *mut SystemTable,
+}
+
+/// Entry point of the private-stack call; keeps the ABI simple for the asm
+/// trampoline in `efi_main`.
+#[cfg(not(test))]
+extern "efiapi" fn run_on_boot_stack(ctx: *mut BootStackCtx) -> Status {
+    let ctx = unsafe { &*ctx };
+    efi_main_inner(ctx.image, ctx.system_table)
+}
+
+/// UEFI's DxeCore stack is small (128 KiB in current EDK II builds). The
+/// translator recurses deeply enough to run past its base and silently zero
+/// firmware pool pages below it, which later surfaces as unrelated firmware
+/// faults. Run the whole loader on a private stack instead.
+#[cfg(not(test))]
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> Status {
     #[cfg(feature = "hw-real")]
     return hw_main(image, system_table);
 
+    let st = unsafe { &*system_table };
+    let bs = unsafe { &*st.boot_services };
+    let allocate: AllocatePagesFn = unsafe { core::mem::transmute(bs.slot(3)) };
+    const BOOT_STACK_PAGES: usize = 512; // 2 MiB
+    let mut base = 0u64;
+    let status = unsafe { allocate(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, BOOT_STACK_PAGES, &mut base) };
+    if status != SUCCESS || base == 0 {
+        return efi_main_inner(image, system_table);
+    }
+    {
+        let con = Con(st.con_out);
+        con.puts(b"BOOTSTACK base=0x");
+        con.hex(base, 16);
+        con.puts(b" top=0x");
+        con.hex(((base + (BOOT_STACK_PAGES as u64) * 4096) & !0xfu64), 16);
+        con.puts(b"\r\n");
+    }
+    let top = (base + (BOOT_STACK_PAGES as u64) * 4096) & !0xfu64;
+    let mut ctx = BootStackCtx { image, system_table };
+    let mut ctx_ptr = &mut ctx as *mut BootStackCtx;
+    let ret: Status;
+    unsafe {
+        core::arch::asm!(
+            "mov {saved}, rsp",
+            "mov rsp, {top}",
+            "call {target}",
+            "mov rsp, {saved}",
+            saved = out(reg) _,
+            top = in(reg) top as usize,
+            target = in(reg) run_on_boot_stack as usize,
+            inout("rcx") ctx_ptr,
+            lateout("rax") ret,
+            out("rdx") _, out("r8") _, out("r9") _,
+            out("r10") _, out("r11") _,
+            out("xmm0") _, out("xmm1") _, out("xmm2") _,
+            out("xmm3") _, out("xmm4") _, out("xmm5") _,
+        );
+    }
+    ret
+}
+
+#[cfg(not(test))]
+extern "efiapi" fn efi_main_inner(image: Handle, system_table: *mut SystemTable) -> Status {
     let st = unsafe { &*system_table };
     let con = Con(st.con_out);
     con.puts(b"\x0b");
@@ -346,7 +408,7 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     }
     con.puts(b"PHOENIX UEFI -> AARCH64 LOADER (draft)\r\n");
     con.puts(b"IMAGE efi_main=0x");
-    con.hex(efi_main as usize as u64, 16);
+    con.hex(efi_main_inner as usize as u64, 16);
     con.puts(b" panic=0x");
     con.hex(panic as *const () as usize as u64, 16);
     con.puts(b"\r\n");
@@ -376,16 +438,6 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
         }
     }
     unsafe { uefi_alloc::init(bs) };
-    con.puts(b"ALLOC init fn ");
-    con.hex(unsafe { uefi_alloc::ALLOC_FN.load(core::sync::atomic::Ordering::Relaxed) } as u64, 16);
-    con.puts(b"\r\n");
-    con.puts(b"BS signature ");
-    con.hex(bs.hdr.signature, 16);
-    con.puts(b" rev ");
-    con.u64dec(bs.hdr.revision as u64);
-    con.puts(b" slots ");
-    con.u64dec(bs.slots.len() as u64);
-    con.puts(b"\r\n");
     let _tsc = unsafe { clock::calibrate(&con, bs) };
 
     #[cfg(all(feature = "linux-boot", target_os = "uefi"))]
@@ -486,15 +538,7 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     con.hex(dest.wrapping_add(entry as u64), 16);
     con.puts(b"\r\n");
     // 3. Build guest-visible EFI tables with ARM64 thunks.
-    let mut conin_event: *mut core::ffi::c_void = core::ptr::null_mut();
-    {
-        type CreateEventFn = extern "efiapi" fn(
-            u32, usize, usize, *mut core::ffi::c_void, *mut *mut core::ffi::c_void,
-        ) -> usize;
-        let f: CreateEventFn =
-            unsafe { core::mem::transmute::<usize, CreateEventFn>(bs.slot(8)) };
-        let _ = f(0, 0, 0, core::ptr::null_mut(), &mut conin_event);
-    }
+    let conin_event: *mut core::ffi::c_void = core::ptr::null_mut();
     let arena = unsafe { core::ptr::addr_of_mut!(GUEST_ARENA).cast::<u8>() };
     let mut guest = unsafe { thunks::build(st, arena, conin_event as usize) };
     thunks::set_native_image(image as usize); // build() zeroes adjacent statics
@@ -523,9 +567,6 @@ extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> St
     };
     // 6. Re-arm the allocator (table construction zeroes adjacent statics).
     unsafe { uefi_alloc::init(bs) };
-    con.hex(uefi_alloc::ALLOC_FN.load(core::sync::atomic::Ordering::Relaxed) as u64, 16);
-    con.puts(b"\r\n");
-
     let stack_pages = 64usize;
     let mut stack_base = 0u64;
     let st = alloc_pages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, stack_pages, &mut stack_base);
@@ -1005,6 +1046,7 @@ unsafe fn run_image(
 
     host::set_con(con);
     let host = host::UefiHost::new(tables.code_base, tables.code_bytes, tables.tsc_hz);
+    con.puts(b"MACHINE new\r\n");
     let mut machine = Machine::new(cpu, host, NoDevices, profile, target);
     let cpu_ptr: *const Cpu = &machine.cpu;
     machine.host.cpu = cpu_ptr;

@@ -197,6 +197,7 @@ pub const FILE_INFO: Guid = Guid {
 
 pub const FILE_MODE_READ: u64 = 1;
 pub const ALLOCATE_ANY_PAGES: usize = 0;
+pub const ALLOCATE_MAX_ADDRESS: usize = 2;
 pub const EFI_LOADER_DATA: usize = 2;
 
 /// Tiny ConsoleOut wrapper: UTF-16 conversion and hex printing without alloc.

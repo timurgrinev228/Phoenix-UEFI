@@ -116,6 +116,9 @@ type FreePagesFn = extern "efiapi" fn(u64) -> Status;
 /// Reserve the arena and switch the global allocator over. Must be called
 /// after all staging and ConOut use, immediately before `run_linux_image`.
 pub unsafe fn activate_post_ebs() {
+    if POST_EBS_ACTIVE.load(Ordering::Acquire) != 0 {
+        return;
+    }
     let f_raw = PAGES_FN.load(Ordering::Relaxed);
     if f_raw == 0 {
         return;
@@ -271,6 +274,16 @@ pub struct UefiAlloc;
 unsafe impl GlobalAlloc for UefiAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+        {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            if cfg!(feature = "trace") && N.fetch_add(1, Ordering::Relaxed) < 3000 {
+                crate::thunks::slog(b"ALLOC sz=");
+                crate::thunks::slog_u64(layout.size() as u64);
+                crate::thunks::slog(b" al=");
+                crate::thunks::slog_u64(layout.align() as u64);
+                crate::thunks::slog(b"\n");
+            }
+        }
         if POST_EBS_ACTIVE.load(Ordering::Acquire) != 0 {
             return post_ebs_alloc(layout);
         }

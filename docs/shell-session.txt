@@ -1,0 +1,19 @@
+Phoenix-UEFI: ARM64 Alpine shell over the translated chain
+Captured from the QEMU serial port (-serial pty), system OVMF
+(/usr/share/edk2/x64/OVMF_CODE.4m.fd), 2026-12-10.
+
+Boot chain: x86-64 UEFI -> BOOTX64.EFI -> translated ARM64 rEFInd
+-> ARM64 Linux 6.12.115-0-virt -> /sbin/init -> /bin/sh on ttyAMA0.
+
+Time from QEMU start to the first prompt: about 69 seconds on this host.
+Control sequences (colour, ESC[6n) were stripped when saving this excerpt.
+
+~ # echo HELLO
+HELLO
+~ # uname -a
+Linux phoenix 6.12.115-0-virt #1-Alpine SMP PREEMPT_DYNAMIC 2026-11-01 10:34:06 aarch64 Linux
+~ # ls /
+bin      home     media    opt      run      sys      var
+dev      init     mnt      proc     sbin     tmp
+etc      lib      newroot  root     srv      usr
+~ #
