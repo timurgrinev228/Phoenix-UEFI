@@ -2146,6 +2146,12 @@ pub fn run_linux_image(
     if machine.set_idle_skip(true).is_err() {
         con.puts(b"LINUX idle skip refused\r\n");
     }
+    // Tier 2: hot blocks are recompiled as superblocks (locals stay in host
+    // registers across branches). Native execution is the largest remaining
+    // cost, and tier-1 blocks reload every guest register from the frame.
+    machine.set_tier2(Some(
+        stela_engine::machine::engine::tier2::Tier2Options::on(false),
+    ));
     crate::thunks::slog(b"HCR-INIT 0x");
     crate::thunks::slog_u64(machine.cpu.read(stela_engine::machine::system::Register::HCR_EL2));
     {
